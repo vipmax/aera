@@ -4,9 +4,9 @@ use serde::Serialize;
 
 use super::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ChatSessionModel, ListOp,
-    PersistedChatSession, SavedEditedFilesTurn, SavedTurnTimestamp, SavedUserCheckpoint,
-    SavedUserTurnImages, ToolBadge, ToolDiff, ToolStatus, decode_persisted_image,
-    strip_injected_system_instructions,
+    PersistedChatSession, PreparedToolBlob, SavedEditedFilesTurn, SavedTurnTimestamp,
+    SavedUserCheckpoint, SavedUserTurnImages, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus,
+    compact_and_extract_tool_blob, decode_persisted_image, strip_injected_system_instructions,
 };
 
 #[derive(Serialize)]
@@ -22,7 +22,103 @@ struct PersistedChatSessionRef<'a> {
     active_msg_key: Option<&'a str>,
 }
 
+fn clone_item_for_persistence(item: &ChatBlockItem) -> ChatBlockItem {
+    let payload = match &item.payload {
+        BlockPayload::ToolCall(tool)
+            if matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+                && tool.body_blob.is_some() =>
+        {
+            let stripped_diffs = tool
+                .diffs
+                .iter()
+                .map(|d| ToolDiff {
+                    path: d.path.clone(),
+                    old_text: None,
+                    new_text: String::new(),
+                    hunks: Vec::new(),
+                    added_lines: d.added_lines,
+                    deleted_lines: d.deleted_lines,
+                })
+                .collect();
+            BlockPayload::ToolCall(Box::new(ToolCallBlock {
+                tool_id: tool.tool_id.clone(),
+                badge: tool.badge,
+                status: tool.status,
+                title: tool.title.clone(),
+                detail: String::new(),
+                diffs: stripped_diffs,
+                body_blob: tool.body_blob.clone(),
+                content_revision: tool.content_revision,
+            }))
+        }
+        BlockPayload::Image(img) => {
+            let data = img.data.as_ref().map(|persisted| super::PersistedImage {
+                // Keep `img.image` (`Arc<gpui::Image>`) so `aera-db` reads raw bytes directly
+                // without cloning multi-MB base64 on the UI thread or decoding base64 again.
+                data: if img.image.is_some() {
+                    String::new()
+                } else {
+                    persisted.data.clone()
+                },
+                mime_type: persisted.mime_type.clone(),
+                hash: persisted.hash.clone(),
+            });
+            BlockPayload::Image(Box::new(super::ImageBlock {
+                image: img.image.clone(),
+                size: img.size,
+                data,
+                zoom: img.zoom,
+            }))
+        }
+        other => other.clone(),
+    };
+    ChatBlockItem {
+        id: item.id,
+        turn_id: item.turn_id,
+        group_id: item.group_id,
+        author: item.author,
+        is_first_in_turn: item.is_first_in_turn,
+        is_last_in_turn: item.is_last_in_turn,
+        expanded: item.expanded,
+        content_revision: item.content_revision,
+        payload,
+    }
+}
+
 impl ChatSessionModel {
+    /// Captures a structured persistence snapshot for background serialization on `aera-db`
+    /// without running `serde_json::to_string` synchronously on the UI thread.
+    pub fn to_persisted_session(&self) -> PersistedChatSession {
+        let items: Vec<ChatBlockItem> = self
+            .items
+            .iter()
+            .filter(|item| !item.is_loading())
+            .map(clone_item_for_persistence)
+            .collect();
+        let collapsed_groups: HashMap<i32, Vec<ChatBlockItem>> = self
+            .collapsed_groups
+            .iter()
+            .map(|(&gid, children)| {
+                (
+                    gid,
+                    children.iter().map(clone_item_for_persistence).collect(),
+                )
+            })
+            .collect();
+        let active_msg_key = self
+            .is_streaming
+            .then_some(self.active_msg_key.as_deref())
+            .flatten()
+            .map(ToString::to_string);
+        PersistedChatSession {
+            items,
+            checkpoints: self.checkpoints.clone(),
+            turn_timestamps: self.turn_timestamps.clone(),
+            collapsed_groups,
+            active_msg_key,
+        }
+    }
+
     pub fn serialize_items(&self) -> String {
         let persistable: Vec<&ChatBlockItem> = self
             .items
@@ -107,13 +203,18 @@ impl ChatSessionModel {
                         .zoom
                         .and_then(crate::inline_image::persisted_inline_zoom);
                     if img.image.is_none()
-                        && let Some(ref persisted) = img.data
+                        && let Some(ref mut persisted) = img.data
                     {
                         let (decoded, measured) =
                             decode_persisted_image(&persisted.data, &persisted.mime_type);
                         img.image = decoded;
                         if img.size.is_none() {
                             img.size = measured;
+                        }
+                        // Once decoded into `img.image`, already-hashed blobs live in
+                        // `agent_session_images`; drop the duplicate base64 string from RAM.
+                        if img.image.is_some() && persisted.hash.is_some() {
+                            persisted.data = String::new();
                         }
                     }
                 }
@@ -283,12 +384,12 @@ impl ChatSessionModel {
         }
     }
 
-    pub fn tool_diffs_snapshot(&self) -> Vec<Vec<ToolDiff>> {
+    pub fn tool_diffs_snapshot(&self) -> Vec<(Vec<ToolDiff>, Option<String>)> {
         let mut out = Vec::new();
         for item in &self.items {
             match &item.payload {
                 BlockPayload::ToolCall(tool) if tool.badge == ToolBadge::Edit => {
-                    out.push(tool.diffs.clone());
+                    out.push((tool.diffs.clone(), tool.body_blob.clone()));
                 }
                 BlockPayload::ToolGroup { .. } => {
                     if let Some(children) = self.collapsed_groups.get(&item.group_id) {
@@ -296,7 +397,7 @@ impl ChatSessionModel {
                             if let Some(tool) = child.as_tool_call()
                                 && tool.badge == ToolBadge::Edit
                             {
-                                out.push(tool.diffs.clone());
+                                out.push((tool.diffs.clone(), tool.body_blob.clone()));
                             }
                         }
                     }
@@ -307,7 +408,7 @@ impl ChatSessionModel {
         out
     }
 
-    pub fn restore_tool_diffs(&mut self, saved: &[Vec<ToolDiff>]) {
+    pub fn restore_tool_diffs(&mut self, saved: &[(Vec<ToolDiff>, Option<String>)]) {
         if saved.is_empty() {
             return;
         }
@@ -316,11 +417,19 @@ impl ChatSessionModel {
             let gid = item.group_id;
             match &mut item.payload {
                 BlockPayload::ToolCall(tool) if tool.badge == ToolBadge::Edit => {
-                    if let Some(diffs) = saved.get(ix)
+                    if let Some((diffs, body_blob)) = saved.get(ix)
                         && tool.diffs.is_empty()
                         && !diffs.is_empty()
                     {
+                        let restoring_offloaded_diffs =
+                            body_blob.is_some() && !diffs.iter().any(ToolDiff::has_content);
                         tool.diffs.clone_from(diffs);
+                        if restoring_offloaded_diffs {
+                            tool.body_blob.clone_from(body_blob);
+                            tool.detail.clear();
+                        } else {
+                            tool.body_blob = None;
+                        }
                         tool.bump_revision();
                     }
                     ix += 1;
@@ -335,11 +444,19 @@ impl ChatSessionModel {
                                 continue;
                             }
                             if tool.diffs.is_empty()
-                                && let Some(diffs) = saved.get(ix)
+                                && let Some((diffs, body_blob)) = saved.get(ix)
                                 && !diffs.is_empty()
                                 && let Some(tool) = child.as_tool_call_mut()
                             {
+                                let restoring_offloaded_diffs =
+                                    body_blob.is_some() && !diffs.iter().any(ToolDiff::has_content);
                                 tool.diffs.clone_from(diffs);
+                                if restoring_offloaded_diffs {
+                                    tool.body_blob.clone_from(body_blob);
+                                    tool.detail.clear();
+                                } else {
+                                    tool.body_blob = None;
+                                }
                                 tool.bump_revision();
                             }
                             ix += 1;
@@ -349,6 +466,186 @@ impl ChatSessionModel {
                 _ => {}
             }
         }
+    }
+
+    /// Compacts diffs to `-U3` hunks and populates deterministic `body_blob` hashes on newly
+    /// completed/failed tool calls (excluding an optional actively-streaming turn) right before
+    /// persisting to SQLite. Returns the newly extracted blobs so the DB queue preserves them
+    /// across coalesced upserts without re-serializing on the worker thread.
+    pub fn prepare_completed_tools_for_persistence(
+        &mut self,
+        skip_turn_id: Option<i32>,
+    ) -> Vec<PreparedToolBlob> {
+        let mut prepared = Vec::new();
+        for item in self
+            .items
+            .iter_mut()
+            .chain(self.collapsed_groups.values_mut().flatten())
+        {
+            if Some(item.turn_id) == skip_turn_id {
+                continue;
+            }
+            if let Some(tool) = item.as_tool_call_mut()
+                && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+                && tool.body_blob.is_none()
+                && tool.has_loaded_body()
+                && let Some(blob) = compact_and_extract_tool_blob(tool)
+            {
+                prepared.push(blob);
+            }
+        }
+        prepared
+    }
+
+    /// Evicts loaded bodies from collapsed completed/failed tool calls once backed by `body_blob`.
+    /// Returns evicted item IDs so UI multibuffer caches can be dropped.
+    pub fn offload_collapsed_tools(&mut self, skip_turn_id: Option<i32>) -> Vec<u64> {
+        let mut evicted_ids = Vec::new();
+        for item in &mut self.items {
+            if item.expanded || Some(item.turn_id) == skip_turn_id {
+                continue;
+            }
+            let item_id = item.id;
+            if let Some(tool) = item.as_tool_call_mut()
+                && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+                && tool.body_blob.is_some()
+                && tool.has_loaded_body()
+            {
+                tool.evict_body();
+                evicted_ids.push(item_id);
+            }
+        }
+        for children in self.collapsed_groups.values_mut() {
+            for item in children {
+                if Some(item.turn_id) == skip_turn_id {
+                    continue;
+                }
+                let item_id = item.id;
+                if let Some(tool) = item.as_tool_call_mut()
+                    && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+                    && tool.body_blob.is_some()
+                    && tool.has_loaded_body()
+                {
+                    tool.evict_body();
+                    evicted_ids.push(item_id);
+                }
+            }
+        }
+        evicted_ids
+    }
+
+    /// Releases duplicate base64 strings from live `ImageBlock`s that already have a decoded
+    /// `Arc<gpui::Image>` and content hash, reclaiming RAM once persisted.
+    pub fn release_persisted_image_base64(&mut self) {
+        for item in self
+            .items
+            .iter_mut()
+            .chain(self.collapsed_groups.values_mut().flatten())
+        {
+            if let Some(img) = item.as_image_mut()
+                && img.image.is_some()
+                && let Some(ref mut persisted) = img.data
+                && persisted.hash.is_some()
+                && !persisted.data.is_empty()
+            {
+                persisted.data = String::new();
+            }
+        }
+    }
+
+    /// Evicts a single tool call's body from RAM if it is collapsed and already backed by `body_blob`.
+    pub fn evict_tool_call_body_if_persisted(&mut self, item_id: u64) -> bool {
+        if let Some((_, _, expanded, tool)) = self.find_tool_call_mut_by_id(item_id)
+            && !expanded
+            && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+            && tool.body_blob.is_some()
+            && tool.has_loaded_body()
+        {
+            tool.evict_body();
+            return true;
+        }
+        false
+    }
+
+    /// Evicts loaded bodies of all persisted tools inside a collapsed `ToolGroup`,
+    /// returning all child item IDs in the group so UI multibuffer caches can be dropped.
+    pub fn evict_tool_group_children_bodies(&mut self, group_id: i32) -> Vec<u64> {
+        let Some(children) = self.collapsed_groups.get_mut(&group_id) else {
+            return Vec::new();
+        };
+        let mut child_ids = Vec::with_capacity(children.len());
+        for item in children {
+            let item_id = item.id;
+            child_ids.push(item_id);
+            if let Some(tool) = item.as_tool_call_mut()
+                && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+                && tool.body_blob.is_some()
+                && tool.has_loaded_body()
+            {
+                tool.evict_body();
+            }
+        }
+        child_ids
+    }
+
+    #[must_use]
+    pub fn expanded_offloaded_tool_calls(&self) -> Vec<(u64, String)> {
+        self.items
+            .iter()
+            .filter_map(|item| {
+                if !item.expanded {
+                    return None;
+                }
+                let tool = item.as_tool_call()?;
+                tool.is_body_offloaded()
+                    .then(|| tool.body_blob.clone().map(|hash| (item.id, hash)))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn find_tool_call_by_id(&self, item_id: u64) -> Option<(i32, bool, &ToolCallBlock)> {
+        for item in self
+            .items
+            .iter()
+            .chain(self.collapsed_groups.values().flatten())
+        {
+            if item.id == item_id
+                && let Some(tool) = item.as_tool_call()
+            {
+                return Some((item.turn_id, item.expanded, tool));
+            }
+        }
+        None
+    }
+
+    /// Finds a mutable `ToolCallBlock` by item ID across top-level items and collapsed groups.
+    /// Returns `(top_level_index, turn_id, expanded, tool)`.
+    pub fn find_tool_call_mut_by_id(
+        &mut self,
+        item_id: u64,
+    ) -> Option<(Option<usize>, i32, bool, &mut ToolCallBlock)> {
+        if let Some(idx) = self.items.iter().position(|b| b.id == item_id) {
+            let item = &mut self.items[idx];
+            let turn_id = item.turn_id;
+            let expanded = item.expanded;
+            if let Some(tool) = item.as_tool_call_mut() {
+                return Some((Some(idx), turn_id, expanded, tool));
+            }
+            return None;
+        }
+        for item in self.collapsed_groups.values_mut().flatten() {
+            if item.id == item_id {
+                let turn_id = item.turn_id;
+                let expanded = item.expanded;
+                if let Some(tool) = item.as_tool_call_mut() {
+                    return Some((None, turn_id, expanded, tool));
+                }
+                return None;
+            }
+        }
+        None
     }
 
     pub fn user_images_snapshot(&self) -> Vec<SavedUserTurnImages> {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallLocation, ToolCallStatus, ToolCallUpdateFields, ToolKind,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::markdown::{ParsedBlockKind, split_markdown_blocks, split_user_markdown_blocks};
 use crate::text_input::PromptPart;
@@ -177,12 +179,114 @@ impl SessionConfigOption {
     }
 }
 
+/// Compact unified hunk representation for a [`ToolDiff`] (only changed regions ±3 context lines).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDiffHunk {
+    pub old_start: usize,
+    pub new_start: usize,
+    /// Lines prefixed with `' '`, `'-'`, or `'+'`, separated by `'\n'`.
+    pub patch: String,
+}
+
+impl ToolDiffHunk {
+    #[must_use]
+    pub fn from_diff_hunk(hunk: &aera_multibuffer::DiffHunk) -> Self {
+        let mut patch = String::with_capacity(hunk.line_count().saturating_mul(48));
+        for (i, line) in hunk.lines().enumerate() {
+            if i > 0 {
+                patch.push('\n');
+            }
+            let prefix = match line.kind {
+                aera_multibuffer::DiffLineKind::Added => '+',
+                aera_multibuffer::DiffLineKind::Deleted => '-',
+                aera_multibuffer::DiffLineKind::Unchanged
+                | aera_multibuffer::DiffLineKind::Header => ' ',
+            };
+            patch.push(prefix);
+            patch.push_str(line.text);
+        }
+        Self {
+            old_start: hunk.old_range.start.max(1),
+            new_start: hunk.new_range.start.max(1),
+            patch,
+        }
+    }
+
+    #[must_use]
+    pub fn to_diff_hunk(&self) -> (aera_multibuffer::DiffHunk, usize, usize) {
+        use aera_multibuffer::{DiffHunk, DiffLineKind, DiffLineMeta, process_word_diffs_flat};
+
+        let old_start = self.old_start.max(1);
+        let new_start = self.new_start.max(1);
+        let mut cur_old = old_start;
+        let mut cur_new = new_start;
+        let mut added = 0usize;
+        let mut deleted = 0usize;
+        let mut flat_text = String::with_capacity(self.patch.len());
+        let mut metas = Vec::new();
+
+        if !self.patch.is_empty() {
+            for raw in self.patch.split('\n') {
+                let (kind, line_text) = match raw.as_bytes().first().copied() {
+                    Some(b'+') => (DiffLineKind::Added, &raw[1..]),
+                    Some(b'-') => (DiffLineKind::Deleted, &raw[1..]),
+                    Some(b' ') => (DiffLineKind::Unchanged, &raw[1..]),
+                    _ => continue,
+                };
+                let (old_lineno, new_lineno) = match kind {
+                    DiffLineKind::Added => {
+                        let n = cur_new;
+                        cur_new += 1;
+                        added += 1;
+                        (None, Some(n))
+                    }
+                    DiffLineKind::Deleted => {
+                        let o = cur_old;
+                        cur_old += 1;
+                        deleted += 1;
+                        (Some(o), None)
+                    }
+                    DiffLineKind::Unchanged | DiffLineKind::Header => {
+                        let o = cur_old;
+                        let n = cur_new;
+                        cur_old += 1;
+                        cur_new += 1;
+                        (Some(o), Some(n))
+                    }
+                };
+                let start = flat_text.len();
+                flat_text.push_str(line_text);
+                let end = flat_text.len();
+                metas.push(DiffLineMeta::new(
+                    kind,
+                    start..end,
+                    old_lineno,
+                    new_lineno,
+                    None,
+                ));
+            }
+        }
+
+        process_word_diffs_flat(&flat_text, &mut metas);
+        let hunk = DiffHunk::from_flat(
+            old_start..cur_old,
+            new_start..cur_new,
+            Arc::from(flat_text),
+            metas,
+        );
+        (hunk, added, deleted)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDiff {
     pub path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub new_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hunks: Vec<ToolDiffHunk>,
     #[serde(default)]
     pub added_lines: usize,
     #[serde(default)]
@@ -202,20 +306,83 @@ impl ToolDiff {
             path: path.into(),
             old_text,
             new_text,
+            hunks: Vec::new(),
             added_lines,
             deleted_lines,
         }
     }
 
-    fn backfill_line_counts(&mut self) {
+    #[must_use]
+    pub fn has_content(&self) -> bool {
+        self.old_text.is_some() || !self.new_text.is_empty() || !self.hunks.is_empty()
+    }
+
+    #[must_use]
+    pub fn content_byte_len(&self) -> usize {
+        self.path.len()
+            + self.old_text.as_deref().map_or(0, str::len)
+            + self.new_text.len()
+            + self.hunks.iter().map(|h| h.patch.len() + 16).sum::<usize>()
+    }
+
+    /// Compacts full `old_text`/`new_text` into `-U3` diff hunks, dropping full-file text.
+    pub fn compact_hunks(&mut self) {
+        if !self.hunks.is_empty() {
+            self.old_text = None;
+            if !self.new_text.is_empty() {
+                self.new_text = String::new();
+            }
+            return;
+        }
+        if self.old_text.is_none() && self.new_text.is_empty() {
+            return;
+        }
+        let (computed, added, deleted) =
+            aera_multibuffer::compute_diff_hunks_plain(self.old_text.as_deref(), &self.new_text);
+        self.hunks = computed
+            .iter()
+            .filter(|h| h.line_count() > 0)
+            .map(ToolDiffHunk::from_diff_hunk)
+            .collect();
+        self.added_lines = added;
+        self.deleted_lines = deleted;
+        self.old_text = None;
+        self.new_text = String::new();
+    }
+
+    /// Strips diff payload from RAM while keeping header metadata (`path`, `added_lines`, `deleted_lines`).
+    pub fn strip_body(&mut self) {
+        self.old_text = None;
+        self.new_text = String::new();
+        self.hunks = Vec::new();
+    }
+
+    pub(crate) fn backfill_line_counts(&mut self) {
         if self.added_lines == 0
             && self.deleted_lines == 0
+            && self.has_content()
             && self.old_text.as_deref() != Some(self.new_text.as_str())
         {
-            let (added, deleted) =
-                aera_multibuffer::diff_line_counts(self.old_text.as_deref(), &self.new_text);
-            self.added_lines = added;
-            self.deleted_lines = deleted;
+            if self.hunks.is_empty() {
+                let (added, deleted) =
+                    aera_multibuffer::diff_line_counts(self.old_text.as_deref(), &self.new_text);
+                self.added_lines = added;
+                self.deleted_lines = deleted;
+            } else {
+                let mut added = 0usize;
+                let mut deleted = 0usize;
+                for hunk in &self.hunks {
+                    for line in hunk.patch.split('\n') {
+                        if line.starts_with('+') {
+                            added += 1;
+                        } else if line.starts_with('-') {
+                            deleted += 1;
+                        }
+                    }
+                }
+                self.added_lines = added;
+                self.deleted_lines = deleted;
+            }
         }
     }
 }
@@ -233,6 +400,22 @@ pub struct CodeBlock {
     pub fence_closed: bool,
 }
 
+/// Offloaded body payload of a completed/failed [`ToolCallBlock`] persisted in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OffloadedToolBody {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffs: Vec<ToolDiff>,
+}
+
+/// Deterministic content-addressed blob generated by [`compact_and_extract_tool_blob`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedToolBlob {
+    pub hash: String,
+    pub json: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallBlock {
     #[serde(default, skip_serializing_if = "str::is_empty")]
@@ -241,10 +424,12 @@ pub struct ToolCallBlock {
     pub status: ToolStatus,
     #[serde(default, skip_serializing_if = "str::is_empty")]
     pub title: Box<str>,
-    #[serde(default, skip_serializing_if = "str::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diffs: Vec<ToolDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_blob: Option<String>,
     #[serde(skip)]
     pub content_revision: u64,
 }
@@ -254,6 +439,80 @@ impl ToolCallBlock {
     pub fn bump_revision(&mut self) {
         self.content_revision = self.content_revision.wrapping_add(1);
     }
+
+    #[must_use]
+    pub fn has_body(&self) -> bool {
+        self.body_blob.is_some() || !self.detail.is_empty() || !self.diffs.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_loaded_body(&self) -> bool {
+        !self.detail.is_empty() || self.diffs.iter().any(ToolDiff::has_content)
+    }
+
+    #[must_use]
+    pub fn is_body_offloaded(&self) -> bool {
+        self.body_blob.is_some() && !self.has_loaded_body()
+    }
+
+    pub fn evict_body(&mut self) {
+        self.detail = String::new();
+        for diff in &mut self.diffs {
+            diff.strip_body();
+        }
+        self.bump_revision();
+    }
+
+    pub fn apply_offloaded_body(&mut self, body: OffloadedToolBody) {
+        self.detail = body.detail;
+        if !body.diffs.is_empty() {
+            self.diffs = body.diffs;
+            for diff in &mut self.diffs {
+                diff.backfill_line_counts();
+            }
+        }
+        self.bump_revision();
+    }
+}
+
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Serialize)]
+struct OffloadedToolBodyRef<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    detail: &'a str,
+    #[serde(skip_serializing_if = "<[ToolDiff]>::is_empty")]
+    diffs: &'a [ToolDiff],
+}
+
+/// Compacts `tool.diffs` to `-U3` hunks and builds a deterministic content-addressed
+/// [`PreparedToolBlob`] when the tool is completed/failed and has loaded body content.
+pub fn compact_and_extract_tool_blob(tool: &mut ToolCallBlock) -> Option<PreparedToolBlob> {
+    if !matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed) {
+        return None;
+    }
+    for diff in &mut tool.diffs {
+        diff.compact_hunks();
+    }
+    if !tool.has_loaded_body() {
+        return None;
+    }
+    let body = OffloadedToolBodyRef {
+        detail: &tool.detail,
+        diffs: &tool.diffs,
+    };
+    let json = serde_json::to_string(&body).ok()?;
+    let hash = sha256_hex(json.as_bytes());
+    tool.body_blob = Some(hash.clone());
+    Some(PreparedToolBlob { hash, json })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1229,6 +1488,7 @@ impl ChatSessionModel {
     fn make_image_block(&mut self, role: AuthorRole, data: &str, mime_type: &str) -> ChatBlockItem {
         let id = self.alloc_id();
         let (image, image_size) = decode_persisted_image(data, mime_type);
+        let hash = image.as_ref().map(|im| sha256_hex(im.bytes()));
         ChatBlockItem::image(
             id,
             self.current_turn_id,
@@ -1239,7 +1499,7 @@ impl ChatSessionModel {
                 data: Some(PersistedImage {
                     data: data.to_string(),
                     mime_type: mime_type.to_string(),
-                    hash: None,
+                    hash,
                 }),
                 zoom: None,
             },
@@ -1388,40 +1648,78 @@ fn item_search_snippet(item: &ChatBlockItem, query_lower: &str) -> Option<String
     None
 }
 
-fn snippet_from_text(text: &str, query_lower: &str) -> Option<String> {
-    if text.trim().is_empty() {
+#[must_use]
+pub fn snippet_from_text(text: &str, query_lower: &str) -> Option<String> {
+    if query_lower.is_empty() || text.trim().is_empty() {
         return None;
     }
-    let lower = text.to_lowercase();
-    let byte_pos = lower.find(query_lower)?;
-    let match_char_idx = lower[..byte_pos].chars().count();
-    let query_char_len = query_lower.chars().count();
 
-    let chars: Vec<char> = text.chars().collect();
-    if match_char_idx >= chars.len() {
+    let (start_byte, has_leading, tail_chars_limit) = if query_lower.is_ascii() {
+        let q = query_lower.as_bytes();
+        let byte_pos = text
+            .as_bytes()
+            .windows(q.len())
+            .position(|w| w.eq_ignore_ascii_case(q))?;
+        let mut before = text[..byte_pos].char_indices().rev();
+        let mut start_byte = byte_pos;
+        let mut count = 0usize;
+        while count < 24 {
+            let Some((ix, _)) = before.next() else {
+                break;
+            };
+            start_byte = ix;
+            count += 1;
+        }
+        let has_leading = before.next().is_some();
+        (start_byte, has_leading, count + q.len() + 44)
+    } else {
+        let lower = text.to_lowercase();
+        let byte_pos = lower.find(query_lower)?;
+        let match_char_idx = lower[..byte_pos].chars().count();
+        let query_char_len = query_lower.chars().count();
+        let start_char = match_char_idx.saturating_sub(24);
+        let mut iter = text.char_indices();
+        let start_byte = if start_char == 0 {
+            0
+        } else {
+            iter.nth(start_char)?.0
+        };
+        let end_char = match_char_idx + query_char_len + 44;
+        (start_byte, start_char > 0, end_char - start_char)
+    };
+
+    let mut chars = text[start_byte..].chars();
+    let mut window = String::with_capacity(tail_chars_limit.min(256));
+    let mut taken = 0usize;
+    while taken < tail_chars_limit {
+        let Some(c) = chars.next() else {
+            break;
+        };
+        window.push(if c == '\n' || c == '\r' || c == '\t' {
+            ' '
+        } else {
+            c
+        });
+        taken += 1;
+    }
+    if taken == 0 {
         return None;
     }
-    let start_char = match_char_idx.saturating_sub(24);
-    let end_char = (match_char_idx + query_char_len + 44).min(chars.len());
+    let has_trailing = chars.next().is_some();
 
-    let mut slice: String = chars[start_char..end_char]
-        .iter()
-        .map(|&c| {
-            if c == '\n' || c == '\r' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    slice = slice.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    let mut out = String::new();
-    if start_char > 0 {
+    let mut out = String::with_capacity(window.len() + 6);
+    if has_leading {
         out.push('…');
     }
-    out.push_str(&slice);
-    if end_char < chars.len() {
+    let mut first_word = true;
+    for word in window.split_whitespace() {
+        if !first_word {
+            out.push(' ');
+        }
+        first_word = false;
+        out.push_str(word);
+    }
+    if has_trailing {
         out.push('…');
     }
     Some(out)

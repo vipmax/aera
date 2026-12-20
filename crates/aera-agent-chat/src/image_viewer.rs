@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use gpui::{
     img, prelude::*, px, rgba, svg,
 };
 
-use crate::inline_image::INLINE_IMAGE_FALLBACK_SIZE;
+use crate::inline_image::{BoundedInlineImageCache, INLINE_IMAGE_FALLBACK_SIZE};
 use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme};
 
 pub const MIN_IMAGE_ZOOM: f32 = 0.05;
@@ -180,6 +180,7 @@ pub struct ImageViewerModal {
     needs_initial_focus: bool,
     pub previous_focus: Option<FocusHandle>,
     copied_task: Option<Task<()>>,
+    image_cache: Rc<RefCell<BoundedInlineImageCache>>,
 }
 
 impl std::fmt::Debug for ImageViewerModal {
@@ -225,6 +226,10 @@ impl ImageViewerModal {
         let (nat_width, nat_height) = resolve_image_dimensions(&cur.image, cur.width, cur.height);
         let (title_label, counter_label, dims_label) =
             Self::build_labels(cur, current_index, items.len(), nat_width, nat_height);
+        cx.on_release(|this: &mut Self, cx| {
+            this.image_cache.borrow_mut().clear(Some(cx));
+        })
+        .detach();
         Self {
             focus_handle: cx.focus_handle(),
             items,
@@ -248,6 +253,7 @@ impl ImageViewerModal {
             needs_initial_focus: true,
             previous_focus: None,
             copied_task: None,
+            image_cache: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
         }
     }
 
@@ -298,6 +304,10 @@ impl ImageViewerModal {
         }
         self.current_index = index;
         let item = &self.items[index];
+        let active_id = item.image.id();
+        self.image_cache
+            .borrow_mut()
+            .retain_where(|id| id == active_id, cx);
         let (nat_width, nat_height) =
             resolve_image_dimensions(&item.image, item.width, item.height);
         let (title_label, counter_label, dims_label) =
@@ -743,6 +753,11 @@ impl Render for ImageViewerModal {
         .absolute()
         .inset_0();
 
+        let image_source = BoundedInlineImageCache::image_source(
+            Rc::clone(&self.image_cache),
+            current_image,
+            crate::inline_image::InlineImageQuality::Full,
+        );
         let image_surface = if has_stage || !is_fit {
             div()
                 .id("image-viewer-frame")
@@ -763,11 +778,7 @@ impl Render for ImageViewerModal {
                 } else {
                     CursorStyle::Arrow
                 })
-                .child(
-                    img(current_image.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Fill),
-                )
+                .child(img(image_source).size_full().object_fit(ObjectFit::Fill))
                 .into_any_element()
         } else {
             div()
@@ -778,7 +789,7 @@ impl Render for ImageViewerModal {
                 .items_center()
                 .justify_center()
                 .child(
-                    img(current_image)
+                    img(image_source)
                         .w_full()
                         .h_full()
                         .max_w(px(nat_w))
@@ -1191,5 +1202,67 @@ mod tests {
         assert_eq!(req.items.len(), 2);
         assert_eq!((req.width, req.height), (80, 60));
         assert_eq!(req.title.as_deref(), Some("Second"));
+    }
+
+    #[gpui::test]
+    fn image_viewer_cache_evicts_previous_gallery_image_and_clears_on_release(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let img1 = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            sample_png_bytes(40, 20),
+        ));
+        let img2 = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            sample_png_bytes(80, 60),
+        ));
+        let id1 = img1.id();
+        let id2 = img2.id();
+        let req = OpenImageViewerRequested::gallery(
+            vec![
+                ImageViewerItem {
+                    image: img1,
+                    width: 40,
+                    height: 20,
+                    title: Some(SharedString::new_static("First")),
+                },
+                ImageViewerItem {
+                    image: img2,
+                    width: 80,
+                    height: 60,
+                    title: Some(SharedString::new_static("Second")),
+                },
+            ],
+            0,
+        )
+        .expect("gallery request");
+
+        let (modal, window_cx) =
+            cx.add_window_view(|_, cx| ImageViewerModal::new(req, ChatTheme::default(), cx));
+        let cache_handle = window_cx.read_entity(&modal, |m, _| Rc::clone(&m.image_cache));
+
+        window_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+        assert_eq!(cache_handle.borrow().entry_count(), 1);
+        assert!(cache_handle.borrow().contains_id(id1));
+
+        window_cx.update(|window, cx| {
+            modal.update(cx, ImageViewerModal::next_image);
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+        assert_eq!(cache_handle.borrow().entry_count(), 1);
+        assert!(!cache_handle.borrow().contains_id(id1));
+        assert!(cache_handle.borrow().contains_id(id2));
+
+        window_cx.update(|window, _| {
+            window.remove_window();
+        });
+        drop(modal);
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert_eq!(cache_handle.borrow().entry_count(), 0);
     }
 }

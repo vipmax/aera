@@ -1254,6 +1254,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
                         None,
                         "pub fn demo() {\n    let x = 1;\n}".to_string(),
                     )],
+                    body_blob: None,
                     content_revision: 0,
                 },
             )

@@ -40,8 +40,8 @@ use crate::image_viewer::{
     ImageViewerClosed, ImageViewerItem, ImageViewerModal, OpenImageViewerRequested,
 };
 use crate::inline_image::{
-    INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage, ZoomPillTimer,
-    fit_inline_image_size, step_inline_zoom,
+    BoundedInlineImageCache, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage,
+    ZoomPillTimer, fit_inline_image_size, step_inline_zoom,
 };
 use crate::markdown::MarkdownLink;
 use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp, ToolBadge};
@@ -545,6 +545,7 @@ pub(crate) struct ChatUiOverlays {
 }
 
 pub(crate) type ToolMultibufferCacheKey = (u64, usize, usize, usize);
+pub(crate) const MAX_TOOL_MULTIBUFFERS: usize = 16;
 
 pub(crate) struct ChatRenderCache {
     pub(crate) tool_multibuffers: RefCell<
@@ -557,7 +558,13 @@ pub(crate) struct ChatRenderCache {
         >,
     >,
     pub(crate) tool_multibuffer_subs: RefCell<BTreeMap<u64, Vec<Subscription>>>,
+    pub(crate) tool_multibuffer_last_used: RefCell<HashMap<u64, u64>>,
+    pub(crate) tool_multibuffer_clock: Cell<u64>,
+    pub(crate) pending_tool_mb_prune: Cell<bool>,
+    pub(crate) last_pruned_tool_mb_vis: Cell<(usize, usize, usize, usize)>,
+    pub(crate) last_pruned_image_state: Cell<(usize, usize, usize, usize)>,
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
+    pub(crate) inline_images: Rc<RefCell<BoundedInlineImageCache>>,
     pub(crate) text: RefCell<BoundedBlockCache<CachedTextBlock>>,
     pub(crate) code: RefCell<BoundedBlockCache<CachedCodeBlock>>,
     pub(crate) table: RefCell<BoundedBlockCache<Rc<CachedTableBlock>>>,
@@ -595,16 +602,20 @@ impl ChatRenderCache {
         }
     }
 
-    pub(crate) fn clear_for_session_reset(&self, cx: Option<&mut App>) {
+    pub(crate) fn clear_for_session_reset(&self, cx: &mut App) {
         self.tool_multibuffers.borrow_mut().clear();
         self.tool_multibuffer_subs.borrow_mut().clear();
+        self.tool_multibuffer_last_used.borrow_mut().clear();
+        self.tool_multibuffer_clock.set(0);
+        self.pending_tool_mb_prune.set(false);
+        self.last_pruned_tool_mb_vis.set((0, 0, 0, 0));
+        self.last_pruned_image_state.set((0, 0, 0, 0));
         self.text.borrow_mut().clear();
         self.code.borrow_mut().clear();
         self.table.borrow_mut().clear();
         self.table_scrolls.borrow_mut().clear();
-        if let Some(cx) = cx {
-            self.mermaid.borrow_mut().clear(cx);
-        }
+        self.mermaid.borrow_mut().clear(cx);
+        self.inline_images.borrow_mut().clear(Some(cx));
         self.mermaid_states.borrow_mut().clear();
         self.pending_mermaid_retain.set(false);
         self.tool_headers.borrow_mut().clear();
@@ -732,6 +743,13 @@ pub(crate) struct ChatViewInit {
     pub(crate) acp: AcpRuntimeState,
 }
 
+#[derive(Default)]
+pub(crate) struct ToolBlobState {
+    pub(crate) loader: Option<crate::agent_panel::LoadToolBlobFn>,
+    pub(crate) in_flight: HashMap<u64, gpui::Task<()>>,
+    pub(crate) pending_review: HashSet<u64>,
+}
+
 pub struct ChatView {
     pub model: ChatSessionModel,
     pub list_state: ChatListState,
@@ -749,6 +767,7 @@ pub struct ChatView {
     pub(crate) overlays: ChatUiOverlays,
     pub(crate) render_cache: ChatRenderCache,
     pub(crate) turn_diff: ChatTurnDiffState,
+    pub(crate) tool_blobs: ToolBlobState,
     pub(crate) acp: AcpRuntimeState,
     pub(crate) queue: ComposerQueueState,
     #[cfg(test)]
@@ -1231,6 +1250,135 @@ impl ChatView {
         self.queue.pending_permission.is_some() || self.queue.pending_elicitation.is_some()
     }
 
+    pub fn with_tool_blob_loader(
+        mut self,
+        loader: Option<crate::agent_panel::LoadToolBlobFn>,
+    ) -> Self {
+        self.tool_blobs.loader = loader;
+        self
+    }
+
+    pub fn set_tool_blob_loader(
+        &mut self,
+        loader: Option<crate::agent_panel::LoadToolBlobFn>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tool_blobs.loader = loader;
+        self.rehydrate_expanded_offloaded_tools(cx);
+    }
+
+    pub fn rehydrate_expanded_offloaded_tools(&mut self, cx: &mut Context<Self>) {
+        if self.tool_blobs.loader.is_none() {
+            return;
+        }
+        for (item_id, hash) in self.model.expanded_offloaded_tool_calls() {
+            self.ensure_tool_blob_loaded(item_id, hash, false, cx);
+        }
+    }
+
+    pub(crate) fn evict_tool_multibuffers(&mut self, item_ids: &[u64]) {
+        if item_ids.is_empty() {
+            return;
+        }
+        let mut cache = self.render_cache.tool_multibuffers.borrow_mut();
+        let mut subs = self.render_cache.tool_multibuffer_subs.borrow_mut();
+        let mut last_used = self.render_cache.tool_multibuffer_last_used.borrow_mut();
+        for id in item_ids {
+            let had_mb = cache.remove(id).is_some();
+            subs.remove(id);
+            last_used.remove(id);
+            if had_mb {
+                self.render_cache.row_cache.remove(*id);
+            }
+        }
+    }
+
+    pub(crate) fn ensure_tool_blob_loaded(
+        &mut self,
+        item_id: u64,
+        hash: String,
+        trigger_review: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if trigger_review {
+            self.tool_blobs.pending_review.insert(item_id);
+        }
+        if self.tool_blobs.in_flight.contains_key(&item_id) {
+            return;
+        }
+        let Some(loader) = self.tool_blobs.loader.clone() else {
+            self.tool_blobs.pending_review.remove(&item_id);
+            if trigger_review {
+                self.show_toast("Diff payload is no longer available", cx);
+            }
+            return;
+        };
+        let expected_hash = hash.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let raw = cx
+                .background_executor()
+                .spawn(async move { loader(&hash) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.tool_blobs.in_flight.remove(&item_id);
+                let want_review = view.tool_blobs.pending_review.remove(&item_id);
+                let parsed = raw.as_deref().and_then(|json| {
+                    serde_json::from_str::<crate::model::OffloadedToolBody>(json).ok()
+                });
+                let Some(body) = parsed else {
+                    if want_review {
+                        view.show_toast("Diff payload is no longer available", cx);
+                    }
+                    cx.notify();
+                    return;
+                };
+                let Some((top_level_pos, turn_id, expanded, tool)) =
+                    view.model.find_tool_call_mut_by_id(item_id)
+                else {
+                    return;
+                };
+                if tool.body_blob.as_deref() != Some(expected_hash.as_str()) {
+                    return;
+                }
+                let keep_in_ram = top_level_pos.is_some() && expanded;
+                let review_diffs = if keep_in_ram {
+                    tool.apply_offloaded_body(body);
+                    want_review.then(|| tool.diffs.clone())
+                } else if want_review {
+                    let mut diffs = body.diffs;
+                    for diff in &mut diffs {
+                        diff.backfill_line_counts();
+                    }
+                    Some(diffs)
+                } else {
+                    None
+                };
+                if let Some(pos) = top_level_pos
+                    && expanded
+                {
+                    view.apply_ops(vec![ListOp::Remeasure(pos..pos + 1)]);
+                }
+                if let Some(diffs) = review_diffs {
+                    if diffs.is_empty() {
+                        view.show_toast("No diff available to review", cx);
+                    } else {
+                        let turn_label = view.model.preceding_user_turn_text(turn_id);
+                        cx.emit(ReviewDiffsRequested {
+                            diffs,
+                            raw_patch: None,
+                            focus_path: None,
+                            turn_label,
+                            turn_key: None,
+                            is_live_update: false,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.tool_blobs.in_flight.insert(item_id, task);
+    }
+
     pub fn with_theme(mut self, theme: ChatTheme) -> Self {
         self.render_cache.tool_mb_theme = Arc::new(tool_multibuffer_theme(&theme));
         let mermaid_theme = crate::blocks_ui::mermaid_theme_from_chat(&theme);
@@ -1359,6 +1507,7 @@ impl ChatView {
 
         cx.on_release(|this: &mut Self, cx| {
             this.render_cache.mermaid.borrow_mut().clear(cx);
+            this.render_cache.inline_images.borrow_mut().clear(Some(cx));
         })
         .detach();
         let theme = ChatTheme::global(cx);
@@ -1438,7 +1587,13 @@ impl ChatView {
             render_cache: ChatRenderCache {
                 tool_multibuffers: RefCell::new(BTreeMap::new()),
                 tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
+                tool_multibuffer_last_used: RefCell::new(HashMap::new()),
+                tool_multibuffer_clock: Cell::new(0),
+                pending_tool_mb_prune: Cell::new(false),
+                last_pruned_tool_mb_vis: Cell::new((0, 0, 0, 0)),
+                last_pruned_image_state: Cell::new((0, 0, 0, 0)),
                 tool_mb_theme,
+                inline_images: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
                 text: RefCell::new(BoundedBlockCache::new()),
                 code: RefCell::new(BoundedBlockCache::new()),
                 table: RefCell::new(BoundedBlockCache::new()),
@@ -1476,6 +1631,7 @@ impl ChatView {
                 turn_diff_task: None,
                 live_diff_task: None,
             },
+            tool_blobs: ToolBlobState::default(),
             acp: init.acp,
             queue: ComposerQueueState {
                 pending_permission: None,

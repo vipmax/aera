@@ -165,6 +165,7 @@ pub(super) fn apply_snapshot_diff(
         old_text,
         new_text,
     )];
+    tool.body_blob = None;
     tool.bump_revision();
     true
 }
@@ -234,12 +235,17 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
 
     tool.title = next_title.into_boxed_str();
     if !tool_badge_allows_diffs(tool.badge) {
-        tool.diffs.clear();
+        if !tool.diffs.is_empty() {
+            tool.diffs.clear();
+            tool.body_blob = None;
+        }
     } else if !updated_diffs.is_empty() {
         tool.diffs = updated_diffs;
+        tool.body_blob = None;
     }
     if !updated_detail.is_empty() {
         tool.detail = updated_detail;
+        tool.body_blob = None;
     }
     tool.bump_revision();
 }

@@ -625,6 +625,7 @@ fn test_set_tool_mb_theme_remeasures_cached_row_and_session_reset_clears_row_cac
                 title: "Read src/lib.rs".into(),
                 detail: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6".to_string(),
                 diffs: Vec::new(),
+                body_blob: None,
                 content_revision: 1,
             },
         )
@@ -692,7 +693,7 @@ fn test_set_tool_mb_theme_remeasures_cached_row_and_session_reset_clears_row_cac
             "row_cache should repopulate on next frame"
         );
         view.update(cx, |v, cx| {
-            v.render_cache.clear_for_session_reset(Some(&mut *cx));
+            v.render_cache.clear_for_session_reset(&mut *cx);
             assert_eq!(
                 v.render_cache.row_cache.cached_slot_count(),
                 0,
@@ -1039,4 +1040,234 @@ fn test_scroll_up_across_unmeasured_short_and_tall_rows_preserves_viewport_ancho
             "upward scroll across unmeasured rows jumped! step={step_delta:?},              before={before_top_y:?}, expected={expected_top_y:?}, actual={after_top_y:?}"
         );
     }
+}
+
+#[gpui::test]
+fn test_inline_image_notifies_cached_row_view_and_appears_immediately(cx: &mut TestAppContext) {
+    use crate::inline_image::InlineImage;
+    use crate::text_input::PromptPart;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let rgba = image::RgbaImage::from_pixel(1200, 800, image::Rgba([20, 140, 220, 255]));
+    let mut png = Vec::new();
+    rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    let gpui_image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+    let image_id = gpui_image.id();
+
+    let (view, window_cx) = cx.add_window_view(ChatView::new);
+
+    // Populate the image turn AFTER initial window creation, then draw two frames
+    // BEFORE background decode finishes: frame 1 measures the row and starts async
+    // decoding; frame 2 wraps the still-loading row in `CachedChatRowView`.
+    let (img_item_id, slot_id_before, renders_before) = window_cx.update(|window, cx| {
+        let img_item_id = view.update(cx, |v, cx| {
+            v.model = crate::model::ChatSessionModel::default();
+            v.model
+                .begin_user_parts_and_agent_turn(&[PromptPart::Image(InlineImage {
+                    id: 1,
+                    bytes: png.into(),
+                    mime_type: gpui::SharedString::new_static("image/png"),
+                    gpui_image,
+                    width: 1200,
+                    height: 800,
+                    zoom: 1.0,
+                })]);
+            v.model.finish_acp_turn("end_turn");
+            let total = v.model.items.len() + 1;
+            v.list_state =
+                crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(100.))
+                    .with_uniform_item_height(px(48.));
+            v.scroll.is_top_aligned = true;
+            cx.notify();
+            v.model
+                .items
+                .iter()
+                .find(|b| b.kind() == BlockKind::Image)
+                .expect("image block")
+                .id
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            !v.render_cache
+                .inline_images
+                .borrow()
+                .is_ready(image_id, crate::inline_image::InlineImageQuality::Preview),
+            "image should still be decoding before background tasks run"
+        );
+        let slot_id = v
+            .render_cache
+            .row_cache
+            .slot_entity_id(img_item_id)
+            .expect("image row should enter row_cache on frame 2");
+        let renders = v
+            .render_cache
+            .row_cache
+            .slot_render_count(img_item_id)
+            .expect("slot render count");
+        (img_item_id, slot_id, renders)
+    });
+
+    // Once background decoding finishes, `BoundedInlineImageCache` must notify the
+    // `CachedChatRowView` entity itself so the very next frame repaints the decoded
+    // image immediately without scrolling or recreating the row entity.
+    window_cx.run_until_parked();
+    window_cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.render_cache
+                .inline_images
+                .borrow()
+                .is_ready(image_id, crate::inline_image::InlineImageQuality::Preview),
+            "image must be decoded and ready after run_until_parked"
+        );
+        assert_eq!(
+            v.render_cache.row_cache.slot_entity_id(img_item_id),
+            Some(slot_id_before),
+            "row cache slot entity should stay stable to preserve click targets"
+        );
+        assert!(
+            v.render_cache
+                .row_cache
+                .slot_render_count(img_item_id)
+                .expect("slot render count")
+                > renders_before,
+            "CachedChatRowView must be notified and repainted immediately when image decode finishes"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_submitting_composer_image_transfers_decoded_cache_without_flicker(cx: &mut TestAppContext) {
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let rgba = image::RgbaImage::from_pixel(1000, 600, image::Rgba([30, 180, 120, 255]));
+    let mut png = Vec::new();
+    rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+
+    let (view, window_cx) = cx.add_window_view(ChatView::new);
+
+    let image_id = window_cx.update(|window, cx| {
+        let id = view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+                input.images()[0].gpui_image.id()
+            })
+        });
+        window.draw(cx).clear(cx);
+        id
+    });
+    // Let PromptInput finish decoding the attached preview image.
+    window_cx.run_until_parked();
+
+    // Submit the prompt: decoded RenderImage must transfer synchronously into
+    // ChatView's inline_images cache so it is already ready on frame 0 without flicker.
+    window_cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.submit_input(cx);
+            assert!(
+                v.render_cache
+                    .inline_images
+                    .borrow()
+                    .is_ready(image_id, crate::inline_image::InlineImageQuality::Preview),
+                "submitted image must already be decoded in ChatView cache before frame 0"
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+}
+
+#[gpui::test]
+fn test_collapsed_offloaded_tool_row_stays_cached_while_expanded_offloaded_bypasses_cache(
+    cx: &mut TestAppContext,
+) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, window_cx) = cx.add_window_view(ChatView::new);
+    let (collapsed_id, expanded_id) = window_cx.update(|window, cx| {
+        let ids = view.update(cx, |v, cx| {
+            v.model = crate::model::ChatSessionModel::default();
+            let mut collapsed = crate::model::ChatBlockItem::tool_call(
+                901,
+                1,
+                crate::model::ToolCallBlock {
+                    tool_id: "offloaded-collapsed".into(),
+                    badge: crate::model::ToolBadge::Run,
+                    status: crate::model::ToolStatus::Completed,
+                    title: "Run tests".into(),
+                    detail: String::new(),
+                    diffs: Vec::new(),
+                    body_blob: Some("deadbeef".to_string()),
+                    content_revision: 0,
+                },
+            )
+            .with_turn_bounds(true, false);
+            collapsed.expanded = false;
+
+            let mut expanded = crate::model::ChatBlockItem::tool_call(
+                902,
+                1,
+                crate::model::ToolCallBlock {
+                    tool_id: "offloaded-expanded".into(),
+                    badge: crate::model::ToolBadge::Run,
+                    status: crate::model::ToolStatus::Completed,
+                    title: "Run lint".into(),
+                    detail: String::new(),
+                    diffs: Vec::new(),
+                    body_blob: Some("cafebabe".to_string()),
+                    content_revision: 0,
+                },
+            )
+            .with_turn_bounds(false, true);
+            expanded.expanded = true;
+
+            v.model.items = vec![collapsed, expanded];
+            let total = v.model.items.len() + 1;
+            v.list_state =
+                crate::chat_list::ChatListState::new(total, gpui::ListAlignment::Top, px(100.))
+                    .with_uniform_item_height(px(32.));
+            v.scroll.is_top_aligned = true;
+            cx.notify();
+            (901u64, 902u64)
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        ids
+    });
+
+    window_cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(
+            v.render_cache
+                .row_cache
+                .slot_entity_id(collapsed_id)
+                .is_some(),
+            "collapsed offloaded tool rows must remain cached in row_cache"
+        );
+        assert!(
+            v.render_cache
+                .row_cache
+                .slot_entity_id(expanded_id)
+                .is_none(),
+            "expanded offloaded tool rows must bypass row_cache until body loads"
+        );
+    });
 }

@@ -3,8 +3,10 @@
 mod element;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub use aera_ui::text_input::{
@@ -33,12 +35,12 @@ use smallvec::SmallVec;
 use self::element::{Segment, TextSegmentElement};
 use crate::image_viewer::ImageViewerItem;
 use crate::inline_image::{
-    INLINE_IMAGE_MARKER, INLINE_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_DIM, INLINE_ZOOM_SNAP_CLICK,
-    INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP, InlineImage, NormalizedInlineImage, ZoomPillTimer,
-    build_inline_image_container, canonical_mime_for_format, compute_inline_zoom_bounds,
-    fit_inline_image_size, image_spec_from_path, inline_zoom_factor_from_pinch,
-    inline_zoom_factor_from_scroll, normalize_inline_image, render_inline_image_zoom_pill,
-    sanitized_inline_zoom, step_inline_zoom,
+    BoundedInlineImageCache, INLINE_IMAGE_MARKER, INLINE_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_DIM,
+    INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP, InlineImage,
+    NormalizedInlineImage, ZoomPillTimer, build_inline_image_container_with_source,
+    canonical_mime_for_format, compute_inline_zoom_bounds, fit_inline_image_size,
+    image_spec_from_path, inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll,
+    normalize_inline_image, render_inline_image_zoom_pill, sanitized_inline_zoom, step_inline_zoom,
 };
 use crate::theme::ChatTheme;
 
@@ -75,6 +77,7 @@ pub struct PromptInput {
     pub(super) focus_handle: FocusHandle,
     pub(super) core: TextEditCore<Vec<InlineImage>>,
     images: Vec<InlineImage>,
+    image_cache: Rc<RefCell<BoundedInlineImageCache>>,
     pub(super) segment_layouts: Vec<TextSegmentLayout>,
     segment_caches: Vec<TextSegmentLayoutCache>,
     zoom_pill: ZoomPillTimer,
@@ -113,10 +116,15 @@ impl Focusable for PromptInput {
 
 impl PromptInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this: &mut Self, cx| {
+            this.image_cache.borrow_mut().clear(Some(cx));
+        })
+        .detach();
         Self {
             focus_handle: cx.focus_handle(),
             core: TextEditCore::new(placeholder),
             images: Vec::new(),
+            image_cache: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
             segment_layouts: Vec::new(),
             segment_caches: Vec::new(),
             zoom_pill: ZoomPillTimer::default(),
@@ -274,7 +282,7 @@ impl PromptInput {
         }
     }
 
-    fn drain_images_in_range(&mut self, range: &Range<usize>) {
+    fn drain_images_in_range(&mut self, range: &Range<usize>, cx: &mut App) {
         if self.images.is_empty() || range.is_empty() {
             return;
         }
@@ -289,6 +297,7 @@ impl PromptInput {
             for removed in self.images.drain(img_start..end) {
                 self.zoom_pill.clear_for(removed.id);
             }
+            self.prune_unused_cached_images(cx);
         }
     }
 
@@ -345,6 +354,7 @@ impl PromptInput {
                 img
             })
             .collect();
+        self.prune_unused_cached_images(cx);
         if zooms_changed {
             self.zoom_revision = self.zoom_revision.wrapping_add(1);
         }
@@ -385,15 +395,43 @@ impl PromptInput {
             TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, &clean),
             || images.clone(),
         );
-        self.drain_images_in_range(&range);
+        self.drain_images_in_range(&range, cx);
         self.core.apply_replace(range, &clean);
         self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
         cx.notify();
     }
 
+    fn prune_unused_cached_images(&self, cx: &mut App) {
+        if self.image_cache.borrow().entry_count() == 0 {
+            return;
+        }
+        if self.images.is_empty() {
+            self.image_cache.borrow_mut().clear(Some(cx));
+            return;
+        }
+        self.image_cache.borrow_mut().retain_where(
+            |id| self.images.iter().any(|img| img.gpui_image.id() == id),
+            cx,
+        );
+    }
+
+    pub(crate) fn transfer_cached_images_into(
+        &self,
+        dest: &Rc<RefCell<BoundedInlineImageCache>>,
+        cx: &mut App,
+    ) {
+        if Rc::ptr_eq(&self.image_cache, dest) || self.image_cache.borrow().entry_count() == 0 {
+            return;
+        }
+        let mut src = self.image_cache.borrow_mut();
+        let mut dst = dest.borrow_mut();
+        src.transfer_loaded_into(&mut dst, cx);
+    }
+
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.images.clear();
+        self.prune_unused_cached_images(cx);
         self.zoom_pill.clear();
         self.context_menu = None;
         self.core.reset_value(value);
@@ -486,6 +524,7 @@ impl PromptInput {
             .iter()
             .any(|img| (sanitized_inline_zoom(img.zoom) - 1.0).abs() >= 0.005);
         self.images = images;
+        self.prune_unused_cached_images(cx);
         if has_custom_zoom {
             self.zoom_revision = self.zoom_revision.wrapping_add(1);
         }
@@ -658,7 +697,7 @@ impl PromptInput {
         let img_insert_ix = self.core.content[..range.start]
             .matches(INLINE_IMAGE_MARKER)
             .count();
-        self.drain_images_in_range(&range);
+        self.drain_images_in_range(&range, cx);
 
         let inline_img = InlineImage {
             id,
@@ -700,6 +739,7 @@ impl PromptInput {
             if image_ix < self.images.len() {
                 let removed = self.images.remove(image_ix);
                 self.zoom_pill.clear_for(removed.id);
+                self.prune_unused_cached_images(cx);
             }
             let rm_start = byte_offset;
             let rm_end = byte_offset + marker_len;
@@ -1003,7 +1043,7 @@ impl PromptInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
-    fn restore_images_from_history(&mut self, mut images: Vec<InlineImage>) {
+    fn restore_images_from_history(&mut self, mut images: Vec<InlineImage>, cx: &mut App) {
         for restored in &mut images {
             if let Some(live) = self.images.iter().find(|cur| cur.id == restored.id) {
                 restored.zoom = live.zoom;
@@ -1011,6 +1051,7 @@ impl PromptInput {
             restored.zoom = sanitized_inline_zoom(restored.zoom);
         }
         self.images = images;
+        self.prune_unused_cached_images(cx);
         self.zoom_pill.clear();
         self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
@@ -1018,14 +1059,14 @@ impl PromptInput {
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(images) = self.core.undo(self.images.clone()) {
-            self.restore_images_from_history(images);
+            self.restore_images_from_history(images, cx);
             cx.notify();
         }
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(images) = self.core.redo(self.images.clone()) {
-            self.restore_images_from_history(images);
+            self.restore_images_from_history(images, cx);
             cx.notify();
         }
     }
@@ -1458,7 +1499,7 @@ impl EntityInputHandler for PromptInput {
             TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, &clean),
             || images.clone(),
         );
-        self.drain_images_in_range(&range);
+        self.drain_images_in_range(&range, cx);
         self.core.apply_replace(range, &clean);
         self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
@@ -1483,7 +1524,7 @@ impl EntityInputHandler for PromptInput {
         if self.core.marked_range.is_none() {
             self.core.push_undo(false, self.images.clone());
         }
-        self.drain_images_in_range(&range);
+        self.drain_images_in_range(&range, cx);
         self.core
             .apply_replace_and_mark(range, &clean, new_selected_range_utf16);
         self.context_menu = None;
@@ -1709,131 +1750,133 @@ impl Render for PromptInput {
                         let can_zoom_out = zoom > min_z + 0.01;
                         let can_zoom_in = zoom < max_z - 0.01;
                         let show_pill = self.image_zoom_pill_visible(img_id);
+                        let image_source = BoundedInlineImageCache::image_source(
+                            Rc::clone(&self.image_cache),
+                            inline_img.gpui_image.clone(),
+                            crate::inline_image::InlineImageQuality::for_inline_zoom(zoom),
+                        );
                         children.push(
-                            build_inline_image_container(
-                                inline_img.gpui_image.clone(),
-                                disp_w,
-                                disp_h,
-                            )
-                            .id(("prompt-img", img_id))
-                            .on_pinch(cx.listener(move |this, ev: &PinchEvent, _, cx| {
-                                if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
-                                    cx.stop_propagation();
-                                    this.zoom_image_by(
-                                        img_id,
-                                        factor,
-                                        INLINE_ZOOM_SNAP_GESTURE,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
-                                if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
-                                    cx.stop_propagation();
-                                    this.zoom_image_by(
-                                        img_id,
-                                        factor,
-                                        INLINE_ZOOM_SNAP_GESTURE,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .id(("prompt-img-open", img_id))
-                                    .absolute()
-                                    .inset_0()
-                                    .cursor(CursorStyle::Arrow)
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            build_inline_image_container_with_source(image_source, disp_w, disp_h)
+                                .id(("prompt-img", img_id))
+                                .on_pinch(cx.listener(move |this, ev: &PinchEvent, _, cx| {
+                                    if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
                                         cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let label = SharedString::new_static("Prompt attachment");
-                                        let items: Arc<[ImageViewerItem]> = this
-                                            .images
-                                            .iter()
-                                            .map(|img| ImageViewerItem {
-                                                image: img.gpui_image.clone(),
-                                                width: u32::from(img.width),
-                                                height: u32::from(img.height),
-                                                title: Some(label.clone()),
-                                            })
-                                            .collect();
-                                        let Some(current_index) =
-                                            this.images.iter().position(|img| img.id == img_id)
-                                        else {
-                                            return;
-                                        };
-                                        let cur = &items[current_index];
-                                        cx.emit(OpenImageRequested {
-                                            image: cur.image.clone(),
-                                            width: cur.width,
-                                            height: cur.height,
-                                            label: Some(label),
-                                            items,
-                                            current_index,
-                                        });
-                                    })),
-                            )
-                            .when(disp_w >= 84.0, |d| {
-                                d.child(render_inline_image_zoom_pill(
-                                    "prompt-img-zoom-pill",
-                                    img_id,
-                                    show_pill,
-                                    zoom,
-                                    can_zoom_out,
-                                    can_zoom_in,
-                                    &theme,
-                                    cx.listener(move |this, _, _, cx| {
                                         this.zoom_image_by(
                                             img_id,
-                                            1.0 / INLINE_ZOOM_STEP,
-                                            INLINE_ZOOM_SNAP_CLICK,
+                                            factor,
+                                            INLINE_ZOOM_SNAP_GESTURE,
                                             cx,
                                         );
-                                    }),
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.reset_image_zoom(img_id, cx);
-                                    }),
-                                    cx.listener(move |this, _, _, cx| {
+                                    }
+                                }))
+                                .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                                    if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
+                                        cx.stop_propagation();
                                         this.zoom_image_by(
                                             img_id,
-                                            INLINE_ZOOM_STEP,
-                                            INLINE_ZOOM_SNAP_CLICK,
+                                            factor,
+                                            INLINE_ZOOM_SNAP_GESTURE,
                                             cx,
                                         );
-                                    }),
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .id(("prompt-img-rm", img_id))
-                                    .block_mouse_except_scroll()
-                                    .debug_selector(|| "prompt-img-rm".to_string())
-                                    .absolute()
-                                    .top(px(4.))
-                                    .right(px(4.))
-                                    .w(px(18.))
-                                    .h(px(18.))
-                                    .rounded_full()
-                                    .bg(theme.overlay_scrim)
-                                    .hover(|s| s.bg(theme.danger))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0xFFFFFF))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.remove_image_at(byte_offset, image_ix, cx);
-                                    }))
-                                    .child("×"),
-                            )
-                            .into_any_element(),
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .id(("prompt-img-open", img_id))
+                                        .absolute()
+                                        .inset_0()
+                                        .cursor(CursorStyle::Arrow)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let label =
+                                                SharedString::new_static("Prompt attachment");
+                                            let items: Arc<[ImageViewerItem]> = this
+                                                .images
+                                                .iter()
+                                                .map(|img| ImageViewerItem {
+                                                    image: img.gpui_image.clone(),
+                                                    width: u32::from(img.width),
+                                                    height: u32::from(img.height),
+                                                    title: Some(label.clone()),
+                                                })
+                                                .collect();
+                                            let Some(current_index) =
+                                                this.images.iter().position(|img| img.id == img_id)
+                                            else {
+                                                return;
+                                            };
+                                            let cur = &items[current_index];
+                                            cx.emit(OpenImageRequested {
+                                                image: cur.image.clone(),
+                                                width: cur.width,
+                                                height: cur.height,
+                                                label: Some(label),
+                                                items,
+                                                current_index,
+                                            });
+                                        })),
+                                )
+                                .when(disp_w >= 84.0, |d| {
+                                    d.child(render_inline_image_zoom_pill(
+                                        "prompt-img-zoom-pill",
+                                        img_id,
+                                        show_pill,
+                                        zoom,
+                                        can_zoom_out,
+                                        can_zoom_in,
+                                        &theme,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.zoom_image_by(
+                                                img_id,
+                                                1.0 / INLINE_ZOOM_STEP,
+                                                INLINE_ZOOM_SNAP_CLICK,
+                                                cx,
+                                            );
+                                        }),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.reset_image_zoom(img_id, cx);
+                                        }),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.zoom_image_by(
+                                                img_id,
+                                                INLINE_ZOOM_STEP,
+                                                INLINE_ZOOM_SNAP_CLICK,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .id(("prompt-img-rm", img_id))
+                                        .block_mouse_except_scroll()
+                                        .debug_selector(|| "prompt-img-rm".to_string())
+                                        .absolute()
+                                        .top(px(4.))
+                                        .right(px(4.))
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .rounded_full()
+                                        .bg(theme.overlay_scrim)
+                                        .hover(|s| s.bg(theme.danger))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(0xFFFFFF))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_image_at(byte_offset, image_ix, cx);
+                                        }))
+                                        .child("×"),
+                                )
+                                .into_any_element(),
                         );
                     }
                 }
@@ -1844,5 +1887,82 @@ impl Render for PromptInput {
         self.segment_caches.truncate(text_slot);
 
         root.children(children)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AppContext as _;
+    use std::io::Cursor;
+
+    fn sample_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([40, 120, 200, 255]));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode png");
+        out
+    }
+
+    fn sample_normalized_image(w: u32, h: u32) -> NormalizedInlineImage {
+        NormalizedInlineImage {
+            bytes: sample_png_bytes(w, h),
+            mime_type: SharedString::new_static("image/png"),
+            format: ImageFormat::Png,
+            width: w,
+            height: h,
+        }
+    }
+
+    #[gpui::test]
+    fn prompt_input_image_cache_evicts_on_remove_clear_and_release(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
+        let (input, window_cx) = cx.add_window_view(|_, cx| PromptInput::new("Message...", cx));
+        let cache_handle = window_cx.read_entity(&input, |p, _| Rc::clone(&p.image_cache));
+
+        window_cx.update(|window, cx| {
+            input.update(cx, |p, cx| {
+                p.insert_normalized_image(sample_normalized_image(32, 24), cx);
+                p.insert_normalized_image(sample_normalized_image(48, 36), cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+        assert_eq!(cache_handle.borrow().entry_count(), 2);
+
+        window_cx.update(|window, cx| {
+            input.update(cx, |p, cx| {
+                p.remove_image_at(0, 0, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+        assert_eq!(cache_handle.borrow().entry_count(), 1);
+
+        window_cx.update(|window, cx| {
+            input.update(cx, |p, cx| {
+                p.set_value("", cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+        assert_eq!(cache_handle.borrow().entry_count(), 0);
+
+        window_cx.update(|window, cx| {
+            input.update(cx, |p, cx| {
+                p.insert_normalized_image(sample_normalized_image(24, 24), cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+        assert_eq!(cache_handle.borrow().entry_count(), 1);
+
+        window_cx.update(|window, _| {
+            window.remove_window();
+        });
+        drop(input);
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert_eq!(cache_handle.borrow().entry_count(), 0);
     }
 }

@@ -1053,6 +1053,20 @@ impl ChatView {
             return (Vec::new(), Vec::new());
         }
 
+        if !images.is_empty() {
+            let inline_cache = Rc::clone(&self.render_cache.inline_images);
+            let draft_inputs: Vec<_> = self
+                .queue
+                .inline_quote_drafts
+                .iter()
+                .flat_map(|d| [d.input.clone(), d.composer_input.clone()])
+                .collect();
+            for input in draft_inputs {
+                input.update(cx, |state, cx| {
+                    state.transfer_cached_images_into(&inline_cache, cx);
+                });
+            }
+        }
         let affected_item_ids: Vec<u64> = self
             .queue
             .inline_quote_drafts

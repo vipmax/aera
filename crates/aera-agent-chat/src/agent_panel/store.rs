@@ -44,22 +44,61 @@ pub struct SavedAgentSession {
     pub last_seq: u64,
     pub role_id: Option<String>,
     pub role_name: Option<String>,
+    pub custom_title: Option<String>,
 }
 
 pub type LoadSavedSessionsFn = Arc<dyn Fn(&[String]) -> Vec<SavedAgentSession> + Send + Sync>;
 pub type LoadSavedSessionItemsFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub type LoadSavedSessionByIdFn = Arc<dyn Fn(&str) -> Option<SavedAgentSession> + Send + Sync>;
+pub type LoadToolBlobFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub type SearchSavedSessionSnippetsFn =
     Arc<dyn Fn(&[String], &str) -> Vec<(String, String)> + Send + Sync>;
 pub type SaveSettingFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub type CreateWorktreeFn = Arc<dyn Fn(&Path) -> Result<WorktreeOption, String> + Send + Sync>;
 
+/// Structured session persistence payload handed from `AgentSessionStore` to the host DB.
+///
+/// Carrying `PersistedChatSession` directly avoids serializing multi-megabyte JSON on the UI
+/// thread only to immediately parse it back in `aera-db`.
+#[derive(Clone, Debug)]
+pub struct SessionSavePayload {
+    pub meta: SavedAgentSession,
+    pub session: crate::model::PersistedChatSession,
+    pub tool_blobs: Vec<crate::model::PreparedToolBlob>,
+}
+
+impl SessionSavePayload {
+    /// Materializes `meta.items_json` by serializing `session` (used by in-memory test stubs).
+    pub fn into_saved_session(mut self) -> SavedAgentSession {
+        for item in self
+            .session
+            .items
+            .iter_mut()
+            .chain(self.session.collapsed_groups.values_mut().flatten())
+        {
+            if let Some(img) = item.as_image_mut()
+                && let Some(ref gpui_img) = img.image
+                && let Some(ref mut persisted) = img.data
+                && persisted.data.is_empty()
+                && !gpui_img.bytes().is_empty()
+            {
+                persisted.data = crate::model::encode_base64(gpui_img.bytes());
+            }
+        }
+        self.meta.items_json =
+            serde_json::to_string(&self.session).unwrap_or_else(|_| "[]".to_string());
+        self.meta
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionPersistenceCallbacks {
     pub load: LoadSavedSessionsFn,
     pub load_items: LoadSavedSessionItemsFn,
+    pub load_tool_blob: LoadToolBlobFn,
     pub search_snippets: SearchSavedSessionSnippetsFn,
-    pub save: Arc<dyn Fn(&SavedAgentSession) + Send + Sync>,
+    pub save: Arc<dyn Fn(SessionSavePayload) + Send + Sync>,
+    pub rename: Arc<dyn Fn(&str, &str) + Send + Sync>,
     pub delete: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -102,6 +141,7 @@ pub struct AgentSession {
     pub profile: SharedString,
     pub role_id: Option<String>,
     pub role_name: Option<SharedString>,
+    pub custom_title: Option<String>,
     pub agent: Option<InstalledAgent>,
     pub cwd: PathBuf,
     pub remote_host_id: Option<String>,
@@ -133,6 +173,14 @@ impl std::fmt::Debug for AgentSession {
 
 impl AgentSession {
     pub fn title(&self, cx: &App) -> SharedString {
+        if let Some(custom) = self
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return SharedString::from(custom.to_string());
+        }
         let model = &self.chat.read(cx).model;
         for item in model
             .items
@@ -315,6 +363,7 @@ pub struct AgentGroup {
 
 const ACP_INSTALLED_AGENTS_KEY: &str = "acp_installed_agents";
 const ACP_REGISTRY_CACHE_KEY: &str = "acp_registry_cache";
+const METADATA_PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RegistryCache {
@@ -368,6 +417,7 @@ pub struct AgentSessionStore {
     remote_host_labels: BTreeMap<String, String>,
     remote_active_sessions: BTreeMap<String, Vec<RemoteActiveSessionInfo>>,
     remote_saved_session_cache: HashMap<String, SavedAgentSession>,
+    custom_titles: HashMap<String, String>,
     theme: ChatTheme,
     layout_widths: ChatLayoutWidths,
     smooth_scroll_enabled: bool,
@@ -376,6 +426,7 @@ pub struct AgentSessionStore {
     selected_roles: HashMap<String, String>,
     external_image_viewer: bool,
     chat_subscriptions: Vec<(usize, Subscription)>,
+    pending_metadata_persist_tasks: HashMap<usize, gpui::Task<()>>,
 }
 
 impl std::fmt::Debug for AgentSessionStore {
@@ -494,6 +545,7 @@ impl AgentSessionStore {
             remote_host_labels: BTreeMap::new(),
             remote_active_sessions: BTreeMap::new(),
             remote_saved_session_cache: HashMap::new(),
+            custom_titles: HashMap::new(),
             theme: ChatTheme::global(cx),
             layout_widths: ChatLayoutWidths::default(),
             smooth_scroll_enabled: true,
@@ -502,6 +554,7 @@ impl AgentSessionStore {
             selected_roles,
             external_image_viewer: false,
             chat_subscriptions: Vec::new(),
+            pending_metadata_persist_tasks: HashMap::new(),
         };
         store.preload_avatars(cx);
         if has_persistence {
@@ -749,11 +802,23 @@ impl AgentSessionStore {
         self.reload_saved_sessions(cx);
     }
 
+    fn tool_blob_loader(&self) -> Option<LoadToolBlobFn> {
+        self.session_persistence
+            .as_ref()
+            .map(|cb| Arc::clone(&cb.load_tool_blob))
+    }
+
     pub fn set_session_persistence(
         &mut self,
         callbacks: SessionPersistenceCallbacks,
         cx: &mut Context<Self>,
     ) {
+        let loader = Some(Arc::clone(&callbacks.load_tool_blob));
+        for sess in &self.sessions {
+            let l = loader.clone();
+            sess.chat
+                .update(cx, |chat, cx| chat.set_tool_blob_loader(l, cx));
+        }
         self.session_persistence = Some(callbacks);
         self.reload_saved_sessions(cx);
     }
@@ -963,7 +1028,7 @@ impl AgentSessionStore {
         for id in &attached_ids {
             if let Some(session) = self.sessions.iter().find(|s| s.id == *id) {
                 let chat = session.chat.clone();
-                chat.update(cx, |view, _| view.shutdown());
+                chat.update(cx, ChatView::shutdown);
             }
         }
         if !attached_ids.is_empty() {
@@ -1136,7 +1201,7 @@ impl AgentSessionStore {
         for sid in &matching_running_ids {
             if let Some(session) = self.sessions.iter().find(|s| s.id == *sid) {
                 let chat = session.chat.clone();
-                chat.update(cx, |view, _| view.shutdown());
+                chat.update(cx, ChatView::shutdown);
             }
         }
         if !matching_running_ids.is_empty() {
@@ -1147,11 +1212,85 @@ impl AgentSessionStore {
         }
 
         self.saved_sessions.retain(|s| s.id != id);
+        self.custom_titles.remove(id);
         if let Some(cb) = &self.session_persistence {
             (cb.delete)(id);
         }
         self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
         cx.notify();
+    }
+
+    pub fn custom_title_for(&self, session_id: &str) -> Option<&str> {
+        self.custom_titles.get(session_id).map(String::as_str)
+    }
+
+    fn apply_persistent_rename(&mut self, persistent_id: &str, trimmed: &str) -> bool {
+        self.custom_titles
+            .insert(persistent_id.to_string(), trimmed.to_string());
+        let mut updated_saved = false;
+        for saved in &mut self.saved_sessions {
+            if saved.id == persistent_id {
+                saved.title = trimmed.to_string();
+                saved.custom_title = Some(trimmed.to_string());
+                updated_saved = true;
+            }
+        }
+        if let Some(cached) = self.remote_saved_session_cache.get_mut(persistent_id) {
+            cached.title = trimmed.to_string();
+            cached.custom_title = Some(trimmed.to_string());
+            updated_saved = true;
+        }
+        if let Some(cb) = &self.session_persistence {
+            (cb.rename)(persistent_id, trimmed);
+        }
+        updated_saved
+    }
+
+    pub fn rename_session(
+        &mut self,
+        session_id: usize,
+        new_title: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(ix) = self.sessions.iter().position(|s| s.id == session_id) else {
+            return false;
+        };
+        let persistent_id = self.sessions[ix].persistent_id.clone();
+        self.sessions[ix].custom_title = Some(trimmed.to_string());
+        if let Some(pid) = persistent_id
+            && self.apply_persistent_rename(&pid, trimmed)
+        {
+            self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn rename_session_by_persistent_id(
+        &mut self,
+        persistent_id: &str,
+        new_title: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        for sess in &mut self.sessions {
+            let matches_pid = sess.persistent_id.as_deref() == Some(persistent_id);
+            let matches_chat_sid = sess.chat.read(cx).model.session_id.0.as_ref() == persistent_id;
+            if matches_pid || matches_chat_sid {
+                sess.custom_title = Some(trimmed.to_string());
+            }
+        }
+        self.apply_persistent_rename(persistent_id, trimmed);
+        self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
+        cx.notify();
+        true
     }
 
     fn on_chat_updated(
@@ -1240,7 +1379,7 @@ impl AgentSessionStore {
         }
 
         let mut activity_bumped = false;
-        let needs_persist = {
+        let (immediate_persist, metadata_only_persist) = {
             let next_seq = self.next_activity_seq.wrapping_add(1);
             let sess = &mut self.sessions[ix];
             if msg_count != sess.last_seen_msg_count {
@@ -1250,24 +1389,54 @@ impl AgentSessionStore {
                 activity_bumped = true;
             }
             let first_save = sess.last_persisted_count == 0;
-            let finished_update = !is_streaming
+            let structural_update = !is_streaming
                 && (msg_count != sess.last_persisted_count
                     || tool_count != sess.last_persisted_tool_count
-                    || metadata_rev != sess.last_persisted_revision
                     || chat_last_seq > sess.last_persisted_seq);
-            sess.persistent_id.is_some() && (first_save || finished_update)
+            let immediate = sess.persistent_id.is_some() && (first_save || structural_update);
+            let metadata_only = !immediate
+                && sess.persistent_id.is_some()
+                && !is_streaming
+                && metadata_rev != sess.last_persisted_revision;
+            (immediate, metadata_only)
         };
         if activity_bumped {
             self.next_activity_seq = self.next_activity_seq.wrapping_add(1);
             cx.notify();
         }
 
-        if needs_persist {
+        if immediate_persist {
             self.persist_session_by_id(session_id, cx);
+        } else if metadata_only_persist {
+            self.schedule_metadata_persist(session_id, cx);
         }
     }
 
+    fn schedule_metadata_persist(&mut self, session_id: usize, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(METADATA_PERSIST_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                store.pending_metadata_persist_tasks.remove(&session_id);
+                let should_persist = store
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .is_some_and(|sess| {
+                        !sess.chat.read(cx).model.is_streaming && Self::is_session_dirty(sess, cx)
+                    });
+                if should_persist {
+                    store.persist_session_by_id(session_id, cx);
+                    cx.notify();
+                }
+            });
+        });
+        self.pending_metadata_persist_tasks.insert(session_id, task);
+    }
+
     pub fn persist_session_by_id(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.pending_metadata_persist_tasks.remove(&id);
         let Some(ix) = self.sessions.iter().position(|s| s.id == id) else {
             return;
         };
@@ -1276,19 +1445,38 @@ impl AgentSessionStore {
             return;
         };
 
+        let has_db = self.session_persistence.is_some();
+        let chat_entity = sess.chat.clone();
+        let title = sess.title(cx).to_string();
+        let agent_name_str = sess.agent_name.to_string();
+        let profile_str = sess.profile.to_string();
+        let cwd_str = sess.cwd.to_string_lossy().to_string();
+        let created_at = sess.created_at;
+        let prev_updated_at = sess.updated_at;
+        let prev_last_seq = sess.last_seq;
+        let prev_persisted_count = sess.last_persisted_count;
+        let prev_persisted_tool_count = sess.last_persisted_tool_count;
+        let prev_persisted_revision = sess.last_persisted_revision;
+        let prev_persisted_seq = sess.last_persisted_seq;
+        let remote_host_id = sess.remote_host_id.clone();
+        let role_id = sess.role_id.clone();
+        let role_name = sess.role_name.as_ref().map(ToString::to_string);
+        let custom_title = sess.custom_title.clone();
+
         let (
-            title,
+            mismatch,
             message_count,
             tool_count,
             prompt_count,
-            items_json,
+            persisted_session,
+            prepared_tool_blobs,
             agent_id,
             metadata_rev,
             chat_last_seq,
-        ) = {
-            let view = sess.chat.read(cx);
-            if sess.has_mismatched_acp_session_id(view) {
-                return;
+            skip_turn_id,
+        ) = chat_entity.update(cx, |view, _| {
+            if self.sessions[ix].has_mismatched_acp_session_id(view) {
+                return (true, 0, 0, 0, None, Vec::new(), String::new(), 0, 0, None);
             }
             let message_count = view
                 .model
@@ -1297,53 +1485,69 @@ impl AgentSessionStore {
                 .filter(|item| !item.is_loading())
                 .count();
             if message_count == 0 {
-                return;
+                return (false, 0, 0, 0, None, Vec::new(), String::new(), 0, 0, None);
             }
+            let skip_turn = view.model.active_streaming_turn_id();
+            let prepared_tool_blobs = if has_db {
+                view.model
+                    .prepare_completed_tools_for_persistence(skip_turn)
+            } else {
+                Vec::new()
+            };
             let prompt_count = view
                 .model
                 .items
                 .iter()
                 .filter(|item| item.author == AuthorRole::User && item.is_first_in_turn)
                 .count();
+            let persisted_session = has_db.then(|| view.model.to_persisted_session());
             (
-                sess.title(cx).to_string(),
+                false,
                 message_count,
                 view.model.counts().1,
                 prompt_count,
-                view.model.serialize_items(),
+                persisted_session,
+                prepared_tool_blobs,
                 view.avatars.agent_id.clone(),
                 view.model.metadata_revision,
                 view.acp_last_seq(),
+                skip_turn,
             )
-        };
+        });
+        if mismatch || message_count == 0 {
+            return;
+        }
 
-        let has_changes = message_count != sess.last_persisted_count
-            || tool_count != sess.last_persisted_tool_count
-            || metadata_rev != sess.last_persisted_revision
-            || chat_last_seq > sess.last_persisted_seq;
+        let has_changes = message_count != prev_persisted_count
+            || tool_count != prev_persisted_tool_count
+            || metadata_rev != prev_persisted_revision
+            || chat_last_seq > prev_persisted_seq;
         let updated_at = if has_changes {
             unix_now_secs()
         } else {
-            sess.updated_at
+            prev_updated_at
         };
 
-        let last_seq = sess.last_seq.max(chat_last_seq);
-        let mut record = SavedAgentSession {
+        let last_seq = prev_last_seq.max(chat_last_seq);
+        // Keep only metadata in `saved_sessions`; hand the structured snapshot directly to
+        // the persistence callback so serialization & compression happen off the UI thread.
+        let record = SavedAgentSession {
             id: persistent_id.clone(),
             agent_id,
-            agent_name: sess.agent_name.to_string(),
-            profile: sess.profile.to_string(),
-            cwd: sess.cwd.to_string_lossy().to_string(),
+            agent_name: agent_name_str,
+            profile: profile_str,
+            cwd: cwd_str,
             title,
             message_count,
             prompt_count,
-            items_json,
-            created_at: sess.created_at,
+            items_json: String::new(),
+            created_at,
             updated_at,
-            remote_host_id: sess.remote_host_id.clone(),
+            remote_host_id,
             last_seq,
-            role_id: sess.role_id.clone(),
-            role_name: sess.role_name.as_ref().map(ToString::to_string),
+            role_id,
+            role_name,
+            custom_title,
         };
 
         self.sessions[ix].updated_at = updated_at;
@@ -1351,12 +1555,19 @@ impl AgentSessionStore {
         self.sessions[ix].last_persisted_tool_count = tool_count;
         self.sessions[ix].last_persisted_revision = metadata_rev;
         self.sessions[ix].last_persisted_seq = last_seq;
-        if let Some(cb) = &self.session_persistence {
-            (cb.save)(&record);
+        if let (Some(cb), Some(session)) = (&self.session_persistence, persisted_session) {
+            (cb.save)(SessionSavePayload {
+                meta: record.clone(),
+                session,
+                tool_blobs: prepared_tool_blobs,
+            });
+            chat_entity.update(cx, |view, _| {
+                let evicted_ids = view.model.offload_collapsed_tools(skip_turn_id);
+                view.evict_tool_multibuffers(&evicted_ids);
+                view.model.release_persisted_image_base64();
+            });
         }
         self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
-        // Keep only metadata in `saved_sessions`; `items_json` is loaded lazily on open.
-        record.items_json = String::new();
 
         let project_cwds = self.project_cwds();
         if self.show_all_projects_sessions
@@ -2244,7 +2455,7 @@ impl AgentSessionStore {
                 }
             }
 
-            fn matches(&self, view: &ChatView, cx: &App) -> bool {
+            fn header_matches(&self, view: &ChatView, cx: &App) -> bool {
                 self.items_len == view.model.items.len()
                     && self.non_loading_count == view.model.non_loading_item_count()
                     && self.is_streaming == view.model.is_streaming
@@ -2254,7 +2465,6 @@ impl AgentSessionStore {
                     && self.is_authenticating == view.acp.is_authenticating()
                     && self.can_send == view.can_send(cx)
                     && self.notifications_enabled == view.notifications_enabled
-                    && self.metadata_revision == view.model.metadata_revision
                     && self.context_usage == view.model.context_usage
                     && self.config_options_len == view.model.config_options.len()
                     && self.selected_model_label == view.model.selected_model_label()
@@ -2266,13 +2476,17 @@ impl AgentSessionStore {
 
         let mut last_snap = ChatHeaderSnapshot::capture(chat.read(cx), cx);
         let sub = cx.observe(chat, move |store, chat, cx| {
-            let changed = !last_snap.matches(chat.read(cx), cx);
-            if !changed {
+            let view = chat.read(cx);
+            let header_changed = !last_snap.header_matches(view, cx);
+            let metadata_changed = last_snap.metadata_revision != view.model.metadata_revision;
+            if !header_changed && !metadata_changed {
                 return;
             }
-            last_snap = ChatHeaderSnapshot::capture(chat.read(cx), cx);
+            last_snap = ChatHeaderSnapshot::capture(view, cx);
             store.on_chat_updated(id, &chat, cx);
-            cx.notify();
+            if header_changed {
+                cx.notify();
+            }
         });
         let sub_cfg = cx.subscribe(chat, move |store, _, ev: &ConfigOptionSelected, _| {
             store.handle_chat_option_selected(&agent_id, ev);
@@ -2349,6 +2563,7 @@ impl AgentSessionStore {
                 .with_working_dir(chat_cwd)
                 .with_watched_root(self.watched_root.clone())
                 .with_turn_diff_backend(turn_diff_backend)
+                .with_tool_blob_loader(self.tool_blob_loader())
                 .with_file_icon_providers(
                     self.file_icon_renderer.clone(),
                     self.file_icon_painter.clone(),
@@ -2377,6 +2592,7 @@ impl AgentSessionStore {
             profile: SharedString::from("Default"),
             role_id: None,
             role_name: None,
+            custom_title: None,
             agent: None,
             cwd,
             remote_host_id: None,
@@ -2567,6 +2783,7 @@ impl AgentSessionStore {
                 .with_external_image_viewer(self.external_image_viewer)
                 .with_watched_root(watched_root)
                 .with_turn_diff_backend(turn_diff_backend)
+                .with_tool_blob_loader(self.tool_blob_loader())
                 .with_file_icon_providers(
                     self.file_icon_renderer.clone(),
                     self.file_icon_painter.clone(),
@@ -2595,6 +2812,7 @@ impl AgentSessionStore {
             profile: SharedString::from(agent.profile_display_name()),
             role_id,
             role_name,
+            custom_title: None,
             agent: Some(agent.clone()),
             cwd,
             remote_host_id,
@@ -2756,6 +2974,7 @@ impl AgentSessionStore {
                     .with_external_image_viewer(self.external_image_viewer)
                     .with_watched_root(watched_root)
                     .with_turn_diff_backend(turn_diff_backend)
+                    .with_tool_blob_loader(self.tool_blob_loader())
                     .with_file_icon_providers(
                         self.file_icon_renderer.clone(),
                         self.file_icon_painter.clone(),
@@ -2790,6 +3009,7 @@ impl AgentSessionStore {
                     .with_working_dir(chat_cwd)
                     .with_watched_root(self.watched_root.clone())
                     .with_turn_diff_backend(turn_diff_backend)
+                    .with_tool_blob_loader(self.tool_blob_loader())
                     .with_file_icon_providers(
                         self.file_icon_renderer.clone(),
                         self.file_icon_painter.clone(),
@@ -2809,12 +3029,23 @@ impl AgentSessionStore {
             })
         };
 
+        chat.update(cx, |view, cx| {
+            view.rehydrate_expanded_offloaded_tools(cx);
+        });
+
         let (initial_rev, initial_tool_count) = {
             let model = &chat.read(cx).model;
             (model.metadata_revision, model.counts().1)
         };
         self.attachchat_subscriptions(id, agent_id_for_sub, &chat, cx);
 
+        let restored_custom_title = saved
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.custom_titles.get(&saved.id).cloned());
         let activity_seq = self.bump_activity_seq();
         self.sessions.push(AgentSession {
             id,
@@ -2824,6 +3055,7 @@ impl AgentSessionStore {
             profile: SharedString::from(saved.profile.clone()),
             role_id,
             role_name,
+            custom_title: restored_custom_title,
             agent: matched_agent,
             cwd,
             remote_host_id: saved.remote_host_id.clone(),
@@ -2952,6 +3184,7 @@ impl AgentSessionStore {
                 .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
+                .with_tool_blob_loader(self.tool_blob_loader())
                 .with_file_icon_providers(
                     self.file_icon_renderer.clone(),
                     self.file_icon_painter.clone(),
@@ -2977,6 +3210,7 @@ impl AgentSessionStore {
             .get(&info.host_id)
             .cloned()
             .unwrap_or_else(|| info.host_label.clone());
+        let remote_custom_title = self.custom_titles.get(&info.session_id).cloned();
         self.sessions.push(AgentSession {
             id,
             short_id,
@@ -2985,6 +3219,7 @@ impl AgentSessionStore {
             profile: SharedString::from(profile_label),
             role_id,
             role_name,
+            custom_title: remote_custom_title,
             agent: matched_agent,
             cwd,
             remote_host_id: Some(info.host_id.clone()),
@@ -3006,6 +3241,7 @@ impl AgentSessionStore {
 
     /// Stops and removes a running session by id.
     pub fn close_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.pending_metadata_persist_tasks.remove(&id);
         if self
             .sessions
             .iter()
@@ -3017,7 +3253,7 @@ impl AgentSessionStore {
         if let Some(session) = self.sessions.iter().find(|s| s.id == id) {
             was_remote = session.remote_host_id.is_some();
             let chat = session.chat.clone();
-            chat.update(cx, |view, _| view.shutdown());
+            chat.update(cx, ChatView::shutdown);
         }
         let before = self.sessions.len();
         self.sessions.retain(|s| s.id != id);

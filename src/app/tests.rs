@@ -3191,6 +3191,7 @@ fn projects_panel_groups_sessions_paginates_and_opens_target_project(
                     last_seq: 1,
                     role_id: None,
                     role_name: None,
+                    custom_title: None,
                 })
                 .collect();
             app.projects_panel.saved_sessions_loaded = true;
@@ -3438,8 +3439,10 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
                     SessionPersistenceCallbacks {
                         load: Arc::new(|_| Vec::new()),
                         load_items: Arc::new(|_| None),
+                        load_tool_blob: Arc::new(|_| None),
                         search_snippets: Arc::new(|_, _| Vec::new()),
                         save: Arc::new(|_| {}),
+                        rename: Arc::new(|_, _| {}),
                         delete: Arc::new(move |id| {
                             deleted_ref
                                 .lock()
@@ -3485,6 +3488,7 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
                 last_seq: 0,
                 role_id: None,
                 role_name: None,
+                custom_title: None,
             }];
             app.projects_panel.saved_sessions_loaded = true;
             (sid, copy_id)
@@ -3515,6 +3519,7 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
             .is_some()
     );
     assert!(cx.debug_bounds("project-ctx-open-session").is_some());
+    assert!(cx.debug_bounds("project-ctx-rename-session").is_some());
     assert!(cx.debug_bounds("project-ctx-close-session").is_some());
 
     // Escape closes the context menu cleanly.
@@ -3580,6 +3585,219 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
     app.read_with(cx, |app, _| {
         assert_eq!(app.projects_panel.saved_sessions_cache.len(), 0);
     });
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+fn projects_panel_session_context_menu_renames_running_and_saved_sessions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_agent_chat::SessionPersistenceCallbacks;
+    use gpui::Modifiers;
+    use std::sync::{Arc, Mutex};
+
+    cx.update(init);
+    let base = std::env::temp_dir().join(format!(
+        "aera-projects-rename-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let raw_repo = base.join("repo-rename");
+    std::fs::create_dir_all(&raw_repo).expect("create repo");
+    let repo = aera_ui::canonicalize_path(&raw_repo).unwrap_or(raw_repo);
+    let repo_key = repo.to_string_lossy().to_string();
+
+    let renamed_calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let renamed_ref = Arc::clone(&renamed_calls);
+
+    let (app, cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(repo.clone(), window, cx));
+    cx.run_until_parked();
+
+    let (running_sid, initial_title) = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.agent_store.update(cx, |store, cx| {
+                store.set_session_persistence(
+                    SessionPersistenceCallbacks {
+                        load: Arc::new(|_| Vec::new()),
+                        load_items: Arc::new(|_| None),
+                        load_tool_blob: Arc::new(|_| None),
+                        search_snippets: Arc::new(|_, _| Vec::new()),
+                        save: Arc::new(|_| {}),
+                        rename: Arc::new(move |id, title| {
+                            renamed_ref
+                                .lock()
+                                .expect("lock renamed")
+                                .push((id.to_string(), title.to_string()));
+                        }),
+                        delete: Arc::new(|_| {}),
+                    },
+                    cx,
+                );
+            });
+            app.open_project(repo.clone(), cx);
+            app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+            app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+            let sid = app
+                .agent_store
+                .update(cx, |store, cx| store.launch_mock_agent(window, cx));
+            let initial_title = app
+                .agent_store
+                .read(cx)
+                .get(sid)
+                .expect("mock")
+                .title(cx)
+                .to_string();
+            app.projects_panel.saved_sessions_cache = vec![aera_agent_chat::SavedAgentSession {
+                id: "saved-rename-1".to_string(),
+                agent_id: "claude".to_string(),
+                agent_name: "Claude".to_string(),
+                profile: "Default".to_string(),
+                cwd: repo_key.clone(),
+                title: "Old saved title".to_string(),
+                message_count: 2,
+                prompt_count: 1,
+                items_json: "[]".to_string(),
+                created_at: 10,
+                updated_at: 20,
+                remote_host_id: None,
+                last_seq: 0,
+                role_id: None,
+                role_name: None,
+                custom_title: None,
+            }];
+            app.projects_panel.saved_sessions_loaded = true;
+            (sid, initial_title)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.activate_window();
+        let focus = app.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // 1. Right-click running session -> Rename Session -> Escape cancels without changing title.
+    let running_bounds = cx
+        .debug_bounds("project-agent-row-0")
+        .expect("running row bounds");
+    let running_pt = gpui::point(
+        running_bounds.origin.x + gpui::px(24.0),
+        running_bounds.origin.y + gpui::px(10.0),
+    );
+    cx.simulate_mouse_down(running_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(running_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let rename_btn = cx
+        .debug_bounds("project-ctx-rename-session")
+        .expect("rename menu item bounds");
+    cx.simulate_click(rename_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, cx| {
+        assert!(app.projects_panel.renaming_target.is_some());
+        assert_eq!(
+            app.projects_panel.rename_input.read(cx).value(),
+            initial_title
+        );
+    });
+    cx.simulate_keystrokes("TempTitle");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert!(app.projects_panel.renaming_target.is_none());
+        let sess = app.agent_store.read(cx).get(running_sid).expect("running");
+        assert_eq!(sess.title(cx).as_ref(), initial_title);
+    });
+
+    // 2. Right-click running session -> Rename Session -> type new name & Enter commits.
+    cx.simulate_mouse_down(running_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(running_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let rename_btn = cx
+        .debug_bounds("project-ctx-rename-session")
+        .expect("rename menu item bounds");
+    cx.simulate_click(rename_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("shift-f i x space l o g i n");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert!(app.projects_panel.renaming_target.is_none());
+        let sess = app.agent_store.read(cx).get(running_sid).expect("running");
+        assert_eq!(sess.title(cx).as_ref(), "Fix login");
+        let groups = app.build_projects_tree(cx);
+        assert_eq!(groups[0].agents[0].title.as_ref(), "Fix login");
+    });
+
+    // 3. Right-click running session -> Rename Session -> focus out commits.
+    cx.simulate_mouse_down(running_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(running_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let rename_btn = cx
+        .debug_bounds("project-ctx-rename-session")
+        .expect("rename menu item bounds");
+    cx.simulate_click(rename_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-r e f a c t o r space a u t h");
+    cx.update(|window, cx| {
+        let focus = app.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert!(app.projects_panel.renaming_target.is_none());
+        let sess = app.agent_store.read(cx).get(running_sid).expect("running");
+        assert_eq!(sess.title(cx).as_ref(), "Refactor auth");
+    });
+
+    // 3. Right-click saved session (row 1) -> Rename Session -> type new name & Enter commits.
+    let saved_bounds = cx
+        .debug_bounds("project-agent-row-1")
+        .expect("saved row bounds");
+    let saved_pt = gpui::point(
+        saved_bounds.origin.x + gpui::px(24.0),
+        saved_bounds.origin.y + gpui::px(10.0),
+    );
+    cx.simulate_mouse_down(saved_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(saved_pt, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    let rename_btn = cx
+        .debug_bounds("project-ctx-rename-session")
+        .expect("rename saved menu item bounds");
+    cx.simulate_click(rename_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("shift-d e p l o y space p i p e l i n e");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    app.read_with(cx, |app, cx| {
+        assert!(app.projects_panel.renaming_target.is_none());
+        assert_eq!(
+            app.projects_panel.saved_sessions_cache[0].title,
+            "Deploy pipeline"
+        );
+        assert_eq!(
+            app.projects_panel.saved_sessions_cache[0]
+                .custom_title
+                .as_deref(),
+            Some("Deploy pipeline")
+        );
+        let groups = app.build_projects_tree(cx);
+        assert_eq!(groups[0].agents[1].title.as_ref(), "Deploy pipeline");
+    });
+    assert!(
+        renamed_calls
+            .lock()
+            .expect("lock renamed")
+            .iter()
+            .any(|(id, title)| id == "saved-rename-1" && title == "Deploy pipeline")
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

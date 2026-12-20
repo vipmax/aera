@@ -2797,3 +2797,68 @@ fn format_message_timestamp_parts_formats_same_day_same_year_and_past_year() {
     assert_eq!(abs, "Dec 19, 2025, 02:54");
     assert_eq!(rel, "365d ago");
 }
+
+#[test]
+fn snippet_from_text_handles_ascii_fast_path_utf8_boundaries_and_non_ascii_queries() {
+    let text = "Префикс с длинным кириллическим текстом 🚀 перед NeedleWord и хвостом текста после совпадения для проверки обрезки.";
+    let ascii_hit = super::snippet_from_text(text, "needleword").expect("ascii snippet");
+    assert!(ascii_hit.starts_with('…'));
+    assert!(ascii_hit.ends_with('…'));
+    assert!(ascii_hit.contains("NeedleWord"));
+
+    let cyrillic_hit = super::snippet_from_text(text, "кириллическим").expect("cyrillic snippet");
+    assert!(cyrillic_hit.contains("кириллическим"));
+
+    assert!(super::snippet_from_text(text, "missing").is_none());
+    assert!(super::snippet_from_text(text, "").is_none());
+}
+
+#[test]
+fn restore_tool_diffs_clears_stale_body_blob_when_restoring_loaded_diffs() {
+    let mut model = ChatSessionModel::default();
+    let tool = ToolCallBlock {
+        tool_id: "edit-stale".into(),
+        badge: ToolBadge::Edit,
+        status: ToolStatus::Completed,
+        title: "Edit a.rs".into(),
+        detail: "updated detail from replay".to_string(),
+        diffs: Vec::new(),
+        body_blob: None,
+        content_revision: 0,
+    };
+    model
+        .items
+        .push(ChatBlockItem::tool_call(1, 1, tool).with_turn_bounds(true, true));
+
+    let loaded_diff = ToolDiff::new("a.rs", Some("old\n".to_string()), "new\n");
+    model.restore_tool_diffs(&[(vec![loaded_diff], Some("stale-hash".to_string()))]);
+    let restored = model.items[0].as_tool_call().expect("tool");
+    assert_eq!(restored.diffs.len(), 1);
+    assert_eq!(restored.detail, "updated detail from replay");
+    assert!(
+        restored.body_blob.is_none(),
+        "restoring loaded diffs must not attach a potentially stale body_blob hash"
+    );
+
+    // By contrast, restoring offloaded diff headers must preserve body_blob and clear detail.
+    let mut offloaded_model = ChatSessionModel::default();
+    let offloaded_tool = ToolCallBlock {
+        tool_id: "edit-offloaded".into(),
+        badge: ToolBadge::Edit,
+        status: ToolStatus::Completed,
+        title: "Edit b.rs".into(),
+        detail: "replay detail".to_string(),
+        diffs: Vec::new(),
+        body_blob: None,
+        content_revision: 0,
+    };
+    offloaded_model
+        .items
+        .push(ChatBlockItem::tool_call(2, 1, offloaded_tool).with_turn_bounds(true, true));
+    let mut header_only = ToolDiff::new("b.rs", Some("a\n".to_string()), "b\n");
+    header_only.strip_body();
+    offloaded_model.restore_tool_diffs(&[(vec![header_only], Some("blob-hash".to_string()))]);
+    let restored_off = offloaded_model.items[0].as_tool_call().expect("tool");
+    assert_eq!(restored_off.body_blob.as_deref(), Some("blob-hash"));
+    assert!(restored_off.is_body_offloaded());
+}

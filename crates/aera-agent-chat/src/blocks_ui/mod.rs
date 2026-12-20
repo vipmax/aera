@@ -23,9 +23,8 @@ use crate::chat_view::{
 };
 use crate::inline_image::{
     INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP,
-    build_inline_image_container, compute_inline_zoom_bounds, fit_inline_image_size,
-    inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll, render_inline_image_zoom_pill,
-    scaled_inline_image_size,
+    compute_inline_zoom_bounds, fit_inline_image_size, inline_zoom_factor_from_pinch,
+    inline_zoom_factor_from_scroll, render_inline_image_zoom_pill, scaled_inline_image_size,
 };
 use crate::markdown::{
     TableCellLayout, build_table_layout, parse_markdown_inline_with_links_streaming_themed,

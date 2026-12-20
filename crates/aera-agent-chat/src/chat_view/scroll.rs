@@ -44,8 +44,204 @@ impl ChatView {
         .detach();
     }
 
+    fn prune_inline_images_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
+        let entry_count = self.render_cache.inline_images.borrow().entry_count();
+        if entry_count <= crate::inline_image::MAX_CACHED_INLINE_IMAGES {
+            return;
+        }
+        let (first_ix, last_ix) = {
+            let bounds = self.selection_state.rendered_row_bounds.borrow();
+            (
+                bounds.first().map_or(usize::MAX, |&(ix, _)| ix),
+                bounds.last().map_or(usize::MAX, |&(ix, _)| ix),
+            )
+        };
+        let state = (
+            entry_count,
+            first_ix,
+            last_ix,
+            self.queue.queued_prompts.len(),
+        );
+        if self.render_cache.last_pruned_image_state.get() == state {
+            return;
+        }
+        let mut protected = std::collections::HashSet::new();
+        for &(ix, _) in self.selection_state.rendered_row_bounds.borrow().iter() {
+            if let Some(img_id) = self
+                .model
+                .items
+                .get(ix)
+                .and_then(|item| item.as_image())
+                .and_then(|img| img.image.as_ref())
+                .map(|img| img.id())
+            {
+                protected.insert(img_id);
+            }
+        }
+        for queued in &self.queue.queued_prompts {
+            for img in queued.input.read(cx).images() {
+                protected.insert(img.gpui_image.id());
+            }
+        }
+        let evicted = self
+            .render_cache
+            .inline_images
+            .borrow_mut()
+            .prune_offscreen(&protected, cx);
+        let new_count = self.render_cache.inline_images.borrow().entry_count();
+        self.render_cache.last_pruned_image_state.set((
+            new_count,
+            first_ix,
+            last_ix,
+            self.queue.queued_prompts.len(),
+        ));
+        if !evicted.is_empty() {
+            let evicted_set = (evicted.len() > 8).then(|| {
+                evicted
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<u64>>()
+            });
+            for item in &self.model.items {
+                if item
+                    .as_image()
+                    .and_then(|img| img.image.as_ref())
+                    .is_some_and(|img| {
+                        let id = img.id();
+                        evicted_set
+                            .as_ref()
+                            .map_or_else(|| evicted.contains(&id), |set| set.contains(&id))
+                    })
+                {
+                    self.render_cache.row_cache.remove(item.id);
+                }
+            }
+        }
+    }
+
+    fn prune_tool_multibuffers_after_list_prepaint(&mut self) {
+        let cache_len = self.render_cache.tool_multibuffers.borrow().len();
+        if cache_len == 0 {
+            self.render_cache.pending_tool_mb_prune.set(false);
+            return;
+        }
+        let (first_ix, last_ix) = {
+            let bounds = self.selection_state.rendered_row_bounds.borrow();
+            (
+                bounds.first().map_or(usize::MAX, |&(ix, _)| ix),
+                bounds.last().map_or(usize::MAX, |&(ix, _)| ix),
+            )
+        };
+        let vis_state = (
+            cache_len,
+            first_ix,
+            last_ix,
+            self.queue.inline_quote_drafts.len(),
+        );
+        let needs_collapse_sweep = self.render_cache.pending_tool_mb_prune.replace(false);
+        let vis_changed = self.render_cache.last_pruned_tool_mb_vis.get() != vis_state;
+        if !needs_collapse_sweep && !vis_changed {
+            return;
+        }
+
+        // Refresh LRU recency for currently visible cached multibuffers (including row-cached
+        // rows that skipped `render_tool_multibuffer` on scroll).
+        if vis_changed {
+            let cache = self.render_cache.tool_multibuffers.borrow();
+            let mut last_used = self.render_cache.tool_multibuffer_last_used.borrow_mut();
+            let mut clock = self.render_cache.tool_multibuffer_clock.get();
+            for &(ix, _) in self.selection_state.rendered_row_bounds.borrow().iter() {
+                if let Some(item) = self.model.items.get(ix)
+                    && cache.contains_key(&item.id)
+                {
+                    clock = clock.wrapping_add(1);
+                    last_used.insert(item.id, clock);
+                }
+            }
+            self.render_cache.tool_multibuffer_clock.set(clock);
+        }
+
+        if !needs_collapse_sweep && cache_len <= super::MAX_TOOL_MULTIBUFFERS {
+            self.render_cache.last_pruned_tool_mb_vis.set(vis_state);
+            return;
+        }
+
+        let mut protected: std::collections::HashSet<u64> = self
+            .queue
+            .inline_quote_drafts
+            .iter()
+            .filter_map(|draft| {
+                let mb = draft.multibuffer.as_ref()?;
+                (!mb.detached).then_some(mb.item_id).flatten()
+            })
+            .collect();
+
+        let mut to_evict = Vec::new();
+        {
+            let cache = self.render_cache.tool_multibuffers.borrow();
+            if needs_collapse_sweep {
+                // Single O(N) pass over `self.model.items` instead of O(M * N).
+                let mut still_expanded = std::collections::HashSet::with_capacity(cache.len());
+                for item in &self.model.items {
+                    if item.expanded && cache.contains_key(&item.id) {
+                        still_expanded.insert(item.id);
+                    }
+                }
+                for &item_id in cache.keys() {
+                    if !protected.contains(&item_id) && !still_expanded.contains(&item_id) {
+                        to_evict.push(item_id);
+                    }
+                }
+            }
+
+            let remaining = cache.len().saturating_sub(to_evict.len());
+            if remaining > super::MAX_TOOL_MULTIBUFFERS {
+                for &(ix, _) in self.selection_state.rendered_row_bounds.borrow().iter() {
+                    if let Some(item) = self.model.items.get(ix) {
+                        protected.insert(item.id);
+                    }
+                }
+                let drop_needed = remaining - super::MAX_TOOL_MULTIBUFFERS;
+                let last_used = self.render_cache.tool_multibuffer_last_used.borrow();
+                let mut candidates: Vec<(u64, u64)> = cache
+                    .keys()
+                    .copied()
+                    .filter(|id| !protected.contains(id) && !to_evict.contains(id))
+                    .map(|id| (last_used.get(&id).copied().unwrap_or(0), id))
+                    .collect();
+                if drop_needed < candidates.len() {
+                    candidates.select_nth_unstable_by_key(drop_needed - 1, |&(age, _)| age);
+                }
+                for &(_, id) in &candidates[..drop_needed.min(candidates.len())] {
+                    to_evict.push(id);
+                }
+            }
+        }
+
+        if !to_evict.is_empty() {
+            let mut cache = self.render_cache.tool_multibuffers.borrow_mut();
+            let mut subs = self.render_cache.tool_multibuffer_subs.borrow_mut();
+            let mut last_used = self.render_cache.tool_multibuffer_last_used.borrow_mut();
+            for item_id in to_evict {
+                cache.remove(&item_id);
+                subs.remove(&item_id);
+                last_used.remove(&item_id);
+                self.render_cache.row_cache.remove(item_id);
+            }
+        }
+        let new_len = self.render_cache.tool_multibuffers.borrow().len();
+        self.render_cache.last_pruned_tool_mb_vis.set((
+            new_len,
+            first_ix,
+            last_ix,
+            self.queue.inline_quote_drafts.len(),
+        ));
+    }
+
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
         self.prune_mermaid_cache_after_list_prepaint(cx);
+        self.prune_inline_images_after_list_prepaint(cx);
+        self.prune_tool_multibuffers_after_list_prepaint();
         if self.scroll.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let prev_top = self.list_state.logical_scroll_top();
             let inline_quote_active = self.scroll.pending_reveal_inline_quote.is_some()
@@ -297,12 +493,18 @@ impl ChatView {
                         });
                     if old_len > 0 {
                         self.render_cache.row_cache.prune_missing(&self.model.items);
+                        if !self.render_cache.tool_multibuffers.borrow().is_empty() {
+                            self.render_cache.pending_tool_mb_prune.set(true);
+                        }
                     }
                     self.list_state.splice(range, count);
                 }
                 ListOp::Remeasure(range) => {
                     if track_search {
                         self.search.mark_dirty_from(range.start);
+                    }
+                    if !self.render_cache.tool_multibuffers.borrow().is_empty() {
+                        self.render_cache.pending_tool_mb_prune.set(true);
                     }
                     self.list_state.remeasure_items(range);
                 }
@@ -320,6 +522,9 @@ impl ChatView {
                     self.render_cache.table_scrolls.borrow_mut().clear();
                     self.render_cache.mermaid_states.borrow_mut().clear();
                     self.render_cache.pending_mermaid_retain.set(true);
+                    self.render_cache.pending_tool_mb_prune.set(true);
+                    self.render_cache.last_pruned_tool_mb_vis.set((0, 0, 0, 0));
+                    self.render_cache.last_pruned_image_state.set((0, 0, 0, 0));
                     self.render_cache.tool_headers.borrow_mut().clear();
                     self.render_cache.edited_files.borrow_mut().clear();
                     self.render_cache.row_cache.clear();
@@ -395,12 +600,28 @@ impl ChatView {
         let old_list_count = self.model.items.len() + 1;
         let top = self.list_state.logical_scroll_top();
         let vp = self.list_state.viewport_bounds();
-        let was_expanded = self.model.items.get(idx).is_some_and(|b| b.expanded);
-        let is_tool_group = self
-            .model
-            .items
-            .get(idx)
-            .is_some_and(|b| b.kind() == crate::model::BlockKind::ToolGroup);
+        let (was_expanded, target_id, group_id, is_tool_group, is_tool_call, expand_blob_hash) =
+            if let Some(item) = self.model.items.get(idx) {
+                let was_exp = item.expanded;
+                let kind = item.kind();
+                let hash = (!was_exp)
+                    .then(|| {
+                        item.as_tool_call().and_then(|t| {
+                            t.is_body_offloaded().then(|| t.body_blob.clone()).flatten()
+                        })
+                    })
+                    .flatten();
+                (
+                    was_exp,
+                    item.id,
+                    item.group_id,
+                    kind == crate::model::BlockKind::ToolGroup,
+                    kind == crate::model::BlockKind::ToolCall,
+                    hash,
+                )
+            } else {
+                (false, 0, 0, false, false, None)
+            };
         let idx_in_view = self
             .selection_state
             .rendered_row_bounds
@@ -430,6 +651,25 @@ impl ChatView {
 
         let ops = self.model.toggle_expanded(idx);
         self.apply_ops(ops);
+        if was_expanded {
+            if is_tool_call {
+                self.tool_blobs.in_flight.remove(&target_id);
+                self.tool_blobs.pending_review.remove(&target_id);
+                self.evict_tool_multibuffers(&[target_id]);
+                self.model.evict_tool_call_body_if_persisted(target_id);
+            } else if is_tool_group {
+                let child_ids = self.model.evict_tool_group_children_bodies(group_id);
+                for child_id in &child_ids {
+                    self.tool_blobs.in_flight.remove(child_id);
+                    self.tool_blobs.pending_review.remove(child_id);
+                }
+                self.evict_tool_multibuffers(&child_ids);
+            }
+        } else if let Some(hash) = expand_blob_hash {
+            self.ensure_tool_blob_loaded(target_id, hash, false, cx);
+        } else if is_tool_group {
+            self.rehydrate_expanded_offloaded_tools(cx);
+        }
         let new_list_count = self.model.items.len() + 1;
 
         if let Some(mut offset) = anchor {
@@ -503,10 +743,21 @@ impl ChatView {
         self.queue.queued_prompts.clear();
         self.overlays.zoom_pill.clear();
         self.clear_all_inline_quote_drafts(cx);
+        self.tool_blobs.in_flight.clear();
+        self.tool_blobs.pending_review.clear();
         self.render_cache.tool_multibuffers.borrow_mut().clear();
         self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
+        self.render_cache
+            .tool_multibuffer_last_used
+            .borrow_mut()
+            .clear();
+        self.render_cache.tool_multibuffer_clock.set(0);
+        self.render_cache.pending_tool_mb_prune.set(false);
+        self.render_cache.last_pruned_tool_mb_vis.set((0, 0, 0, 0));
+        self.render_cache.last_pruned_image_state.set((0, 0, 0, 0));
         self.render_cache.table_scrolls.borrow_mut().clear();
         self.render_cache.mermaid.borrow_mut().clear(cx);
+        self.render_cache.inline_images.borrow_mut().clear(Some(cx));
         self.render_cache.mermaid_states.borrow_mut().clear();
         self.render_cache.pending_mermaid_retain.set(false);
         let op = self.model.reset_demo();

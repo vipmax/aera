@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use gpui::TestAppContext;
 
@@ -98,7 +99,7 @@ fn header_controls_and_new_session_like_work(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn restores_and_persists_profile_and_mock_config_settings(cx: &mut TestAppContext) {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     cx.update(crate::init);
 
@@ -273,11 +274,11 @@ fn sessions_sorted_by_recent_activity(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn saved_session_close_and_delete_require_two_clicks(cx: &mut TestAppContext) {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     cx.update(crate::init);
 
-    let saved_store = Arc::new(Mutex::new(Vec::<SavedAgentSession>::new()));
+    let saved_store = Arc::new(std::sync::Mutex::new(Vec::<SavedAgentSession>::new()));
     let saved_for_load = Arc::clone(&saved_store);
     let saved_for_items = Arc::clone(&saved_store);
     let saved_for_search = Arc::clone(&saved_store);
@@ -308,6 +309,7 @@ fn saved_session_close_and_delete_require_two_clicks(cx: &mut TestAppContext) {
                         .find(|x| x.id == id)
                         .map(|x| x.items_json.clone())
                 }),
+                load_tool_blob: Arc::new(|_| None),
                 search_snippets: Arc::new(move |_, query| {
                     saved_for_search
                         .lock()
@@ -319,11 +321,13 @@ fn saved_session_close_and_delete_require_two_clicks(cx: &mut TestAppContext) {
                         })
                         .collect()
                 }),
-                save: Arc::new(move |rec| {
+                save: Arc::new(move |payload| {
+                    let rec = payload.into_saved_session();
                     let mut guard = saved_for_save.lock().expect("save");
                     guard.retain(|x| x.id != rec.id);
-                    guard.insert(0, rec.clone());
+                    guard.insert(0, rec);
                 }),
+                rename: Arc::new(|_, _| {}),
                 delete: Arc::new(move |id| {
                     saved_for_delete
                         .lock()
@@ -552,6 +556,7 @@ fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext
         last_seq: 0,
         role_id: None,
         role_name: None,
+        custom_title: None,
     };
 
     window.update(|window, cx| {
@@ -623,6 +628,7 @@ fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppC
             last_seq: 0,
             role_id: None,
             role_name: None,
+            custom_title: None,
         };
         let restored_id = store.update(cx, |store, cx| {
             store.restore_saved_session(&saved, window, cx)
@@ -692,6 +698,7 @@ fn store_set_smooth_scroll_propagates_to_open_new_and_restored_sessions(cx: &mut
             last_seq: 0,
             role_id: None,
             role_name: None,
+            custom_title: None,
         };
         let restored_id = store.update(cx, |store, cx| {
             store.restore_saved_session(&saved, window, cx)
@@ -719,7 +726,7 @@ fn store_set_smooth_scroll_propagates_to_open_new_and_restored_sessions(cx: &mut
 #[gpui::test]
 fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestAppContext) {
     use crate::image_viewer::OpenImageViewerRequested;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     cx.update(crate::init);
 
@@ -768,8 +775,8 @@ fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestApp
 
 #[gpui::test]
 fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAppContext) {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
     cx.update(crate::init);
 
@@ -810,6 +817,7 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
             last_seq: 0,
             role_id: None,
             role_name: None,
+            custom_title: None,
         },
         SavedAgentSession {
             id: "older-id".to_string(),
@@ -827,6 +835,7 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
             last_seq: 0,
             role_id: None,
             role_name: None,
+            custom_title: None,
         },
     ]));
     let save_calls = Arc::new(AtomicUsize::new(0));
@@ -861,14 +870,17 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
                         .find(|x| x.id == id)
                         .map(|x| x.items_json.clone())
                 }),
+                load_tool_blob: Arc::new(|_| None),
                 search_snippets: Arc::new(move |_, _| Vec::new()),
-                save: Arc::new(move |rec| {
+                save: Arc::new(move |payload| {
+                    let rec = payload.into_saved_session();
                     save_calls_ref.fetch_add(1, Ordering::Relaxed);
                     let mut guard = saved_for_save.lock().expect("save");
                     guard.retain(|x| x.id != rec.id);
-                    guard.push(rec.clone());
+                    guard.push(rec);
                     guard.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
                 }),
+                rename: Arc::new(|_, _| {}),
                 delete: Arc::new(move |id| {
                     saved_for_delete
                         .lock()
@@ -1169,8 +1181,8 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
     use agent_client_protocol::v1::schema::{
         ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
     };
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
     cx.update(crate::init);
 
@@ -1196,6 +1208,7 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
         last_seq: 0,
         role_id: None,
         role_name: None,
+        custom_title: None,
     }]));
     let save_calls = Arc::new(AtomicUsize::new(0));
     let saved_for_load = Arc::clone(&saved_store);
@@ -1229,13 +1242,16 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
                         .find(|x| x.id == id)
                         .map(|x| x.items_json.clone())
                 }),
+                load_tool_blob: Arc::new(|_| None),
                 search_snippets: Arc::new(move |_, _| Vec::new()),
-                save: Arc::new(move |rec| {
+                save: Arc::new(move |payload| {
+                    let rec = payload.into_saved_session();
                     save_calls_ref.fetch_add(1, Ordering::Relaxed);
                     let mut guard = saved_for_save.lock().expect("save");
                     guard.retain(|x| x.id != rec.id);
-                    guard.push(rec.clone());
+                    guard.push(rec);
                 }),
+                rename: Arc::new(|_, _| {}),
                 delete: Arc::new(move |id| {
                     saved_for_delete
                         .lock()
@@ -1769,7 +1785,7 @@ fn all_agents_avatar_applies_globally_allows_overrides_and_resets_cleanly(cx: &m
 fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut TestAppContext) {
     use crate::acp_client::{AcpCommand, AcpEvent, AcpLaunchConfig, RemoteAcpConnector};
     use futures::future::BoxFuture;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     #[derive(Clone, Default)]
     struct RecordingConnector {
@@ -1828,6 +1844,7 @@ fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut Test
                 last_seq: 17,
                 role_id: None,
                 role_name: None,
+                custom_title: None,
             })
         });
         s
@@ -1970,8 +1987,8 @@ fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut Test
 
 #[gpui::test]
 fn project_picker_pill_lists_projects_and_emits_selection_requests(cx: &mut gpui::TestAppContext) {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
     cx.update(crate::init);
 
@@ -2146,8 +2163,8 @@ fn launch_project_override_does_not_overwrite_workspace_worktrees(cx: &mut gpui:
 
 #[gpui::test]
 fn agent_roles_select_keep_profile_and_open_menu(cx: &mut gpui::TestAppContext) {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
     use crate::acp_registry::InstalledAgent;
     use crate::roles::AgentRole;
@@ -2282,4 +2299,651 @@ fn agent_roles_select_keep_profile_and_open_menu(cx: &mut gpui::TestAppContext) 
         store.update(cx, AgentSessionStore::request_manage_roles);
     });
     assert_eq!(manage_hits.load(Ordering::Relaxed), 1);
+}
+
+#[gpui::test]
+fn rapid_inline_image_zoom_debounces_session_persistence_and_flushes_on_quit(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    cx.update(crate::init);
+
+    let fake_png = b"\x89PNG\r\n\x1a\nZOOM_DEBOUNCE_TEST_PNG".to_vec();
+    let initial_items = serde_json::to_string(&crate::PersistedChatSession {
+        items: vec![
+            crate::ChatBlockItem::text(
+                1,
+                1,
+                crate::model::AuthorRole::User,
+                crate::TextKind::Paragraph,
+                "Check this screenshot",
+                None,
+            )
+            .with_turn_bounds(true, false),
+            crate::ChatBlockItem::image(
+                2,
+                1,
+                crate::model::AuthorRole::User,
+                crate::ImageBlock {
+                    image: None,
+                    size: Some((800, 600)),
+                    data: Some(crate::PersistedImage {
+                        data: crate::encode_base64(&fake_png),
+                        mime_type: "image/png".to_string(),
+                        hash: None,
+                    }),
+                    zoom: None,
+                },
+            )
+            .with_turn_bounds(false, true),
+        ],
+        ..Default::default()
+    })
+    .expect("serialize initial items");
+
+    let saved_store = Arc::new(Mutex::new(vec![SavedAgentSession {
+        id: "zoom-sess".to_string(),
+        agent_id: "mock".to_string(),
+        agent_name: "Mock Agent".to_string(),
+        profile: "Default".to_string(),
+        cwd: "/tmp/zoom-test".to_string(),
+        title: "Zoom test".to_string(),
+        message_count: 2,
+        prompt_count: 1,
+        items_json: initial_items,
+        created_at: 1000,
+        updated_at: 1000,
+        remote_host_id: None,
+        last_seq: 0,
+        role_id: None,
+        role_name: None,
+        custom_title: None,
+    }]));
+    let save_calls = Arc::new(AtomicUsize::new(0));
+    let saved_for_load = Arc::clone(&saved_store);
+    let saved_for_items = Arc::clone(&saved_store);
+    let saved_for_save = Arc::clone(&saved_store);
+    let save_calls_ref = Arc::clone(&save_calls);
+    let saved_for_delete = Arc::clone(&saved_store);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| {
+                    saved_for_load
+                        .lock()
+                        .expect("load")
+                        .iter()
+                        .map(|rec| {
+                            let mut meta = rec.clone();
+                            meta.items_json = String::new();
+                            meta
+                        })
+                        .collect()
+                }),
+                load_items: Arc::new(move |id| {
+                    saved_for_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.items_json.clone())
+                }),
+                load_tool_blob: Arc::new(|_| None),
+                search_snippets: Arc::new(|_, _| Vec::new()),
+                save: Arc::new(move |payload| {
+                    let rec = payload.into_saved_session();
+                    save_calls_ref.fetch_add(1, Ordering::Relaxed);
+                    let mut guard = saved_for_save.lock().expect("save");
+                    guard.retain(|x| x.id != rec.id);
+                    guard.push(rec);
+                }),
+                rename: Arc::new(|_, _| {}),
+                delete: Arc::new(move |id| {
+                    saved_for_delete
+                        .lock()
+                        .expect("delete")
+                        .retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        s
+    });
+
+    let (_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (restored_id, chat, img_item_id) = window.update(|window, cx| {
+        let saved = store.read(cx).saved_sessions()[0].clone();
+        let id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(id)
+            .expect("restored session")
+            .chat
+            .clone();
+        let img_id = chat
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .find(|b| b.kind() == crate::BlockKind::Image)
+            .expect("image item")
+            .id;
+        (id, chat, img_id)
+    });
+    assert_eq!(save_calls.load(Ordering::Relaxed), 0);
+
+    // 1. Simulate a 50-tick pinch zoom gesture: must NOT synchronously persist on every frame.
+    let mut final_zoom = 1.0f32;
+    for _ in 0..50 {
+        window.update(|_, cx| {
+            chat.update(cx, |view, cx| {
+                view.zoom_inline_image_by(img_item_id, 1.01, 0.0, cx);
+                final_zoom = view.inline_image_zoom(img_item_id);
+            });
+        });
+    }
+    window.run_until_parked();
+    assert_eq!(
+        save_calls.load(Ordering::Relaxed),
+        0,
+        "rapid inline image zoom ticks must be debounced rather than persisting per frame"
+    );
+
+    // 2. Once the debounce window elapses, exactly ONE save persists the final zoom level.
+    window.executor().advance_clock(Duration::from_millis(600));
+    window.run_until_parked();
+    assert_eq!(save_calls.load(Ordering::Relaxed), 1);
+    let persisted_zoom = {
+        let guard = saved_store.lock().expect("saved store");
+        let parsed =
+            crate::PersistedChatSession::from_json(&guard[0].items_json).expect("parse saved");
+        parsed
+            .items
+            .iter()
+            .find_map(|b| b.as_image().and_then(|img| img.zoom))
+            .expect("persisted zoom")
+    };
+    assert!((persisted_zoom - final_zoom).abs() < 0.01);
+
+    // 3. Another zoom burst followed immediately by persist_pending_sessions (quit) flushes
+    //    synchronously and cancels the pending debounce timer so no duplicate save fires later.
+    let mut second_zoom = final_zoom;
+    for _ in 0..20 {
+        window.update(|_, cx| {
+            chat.update(cx, |view, cx| {
+                view.zoom_inline_image_by(img_item_id, 0.99, 0.0, cx);
+                second_zoom = view.inline_image_zoom(img_item_id);
+            });
+        });
+    }
+    assert_eq!(save_calls.load(Ordering::Relaxed), 1);
+    window.update(|_, cx| {
+        store.update(cx, AgentSessionStore::persist_pending_sessions);
+    });
+    assert_eq!(save_calls.load(Ordering::Relaxed), 2);
+    window.executor().advance_clock(Duration::from_millis(600));
+    window.run_until_parked();
+    assert_eq!(
+        save_calls.load(Ordering::Relaxed),
+        2,
+        "debounce timer must be cancelled after explicit flush"
+    );
+    let flushed_zoom = {
+        let guard = saved_store.lock().expect("saved store");
+        let parsed =
+            crate::PersistedChatSession::from_json(&guard[0].items_json).expect("parse flushed");
+        parsed
+            .items
+            .iter()
+            .find_map(|b| b.as_image().and_then(|img| img.zoom))
+            .expect("flushed zoom")
+    };
+    assert!((flushed_zoom - second_zoom).abs() < 0.01);
+    let _ = restored_id;
+}
+
+#[gpui::test]
+fn offloaded_collapsed_tool_loads_lazily_on_expand_and_evicts_on_collapse(cx: &mut TestAppContext) {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    cx.update(crate::init);
+
+    let blob_store: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let saved_store: Arc<Mutex<Vec<SavedAgentSession>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let blobs_for_save = Arc::clone(&blob_store);
+    let blobs_for_load = Arc::clone(&blob_store);
+    let saved_for_load = Arc::clone(&saved_store);
+    let saved_for_items = Arc::clone(&saved_store);
+    let saved_for_save = Arc::clone(&saved_store);
+    let saved_for_delete = Arc::clone(&saved_store);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| {
+                    saved_for_load
+                        .lock()
+                        .expect("load")
+                        .iter()
+                        .map(|rec| {
+                            let mut meta = rec.clone();
+                            meta.items_json = String::new();
+                            meta
+                        })
+                        .collect()
+                }),
+                load_items: Arc::new(move |id| {
+                    saved_for_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.items_json.clone())
+                }),
+                load_tool_blob: Arc::new(move |hash| {
+                    blobs_for_load.lock().expect("blobs").get(hash).cloned()
+                }),
+                search_snippets: Arc::new(|_, _| Vec::new()),
+                save: Arc::new(move |mut payload| {
+                    {
+                        let mut guard = blobs_for_save.lock().expect("save blob");
+                        for prepared in payload.tool_blobs.drain(..) {
+                            guard.insert(prepared.hash, prepared.json);
+                        }
+                    }
+                    for item in payload
+                        .session
+                        .items
+                        .iter_mut()
+                        .chain(payload.session.collapsed_groups.values_mut().flatten())
+                    {
+                        if let Some(tool) = item.as_tool_call_mut()
+                            && let Some(prepared) = crate::compact_and_extract_tool_blob(tool)
+                        {
+                            blobs_for_save
+                                .lock()
+                                .expect("save blob")
+                                .insert(prepared.hash, prepared.json);
+                            tool.evict_body();
+                        }
+                    }
+                    let rec = payload.into_saved_session();
+                    let mut guard = saved_for_save.lock().expect("save");
+                    guard.retain(|x| x.id != rec.id);
+                    guard.push(rec);
+                }),
+                rename: Arc::new(|_, _| {}),
+                delete: Arc::new(move |id| {
+                    saved_for_delete
+                        .lock()
+                        .expect("delete")
+                        .retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        s
+    });
+
+    let (_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (sess_id, chat, tool_item_id) = window.update(|window, cx| {
+        let sid = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
+        let chat = store.read(cx).get(sid).expect("session").chat.clone();
+        let tid = chat.update(cx, |view, _| {
+            view.model.items.push(
+                crate::ChatBlockItem::tool_call(
+                    701,
+                    1,
+                    crate::ToolCallBlock {
+                        tool_id: "lazy-tool-1".into(),
+                        badge: crate::ToolBadge::Run,
+                        status: crate::ToolStatus::Completed,
+                        title: "Run tests".into(),
+                        detail: "lazy_payload_body_content".to_string(),
+                        diffs: Vec::new(),
+                        body_blob: None,
+                        content_revision: 0,
+                    },
+                )
+                .with_turn_bounds(true, true),
+            );
+            view.apply_ops(vec![crate::model::ListOp::Reset(view.model.items.len())]);
+            701u64
+        });
+        store.update(cx, |s, cx| s.persist_session_by_id(sid, cx));
+        (sid, chat, tid)
+    });
+
+    // After persistence, the collapsed completed tool body is offloaded from RAM.
+    window.update(|_, cx| {
+        let view = chat.read(cx);
+        let (_, expanded, tool) = view
+            .model
+            .find_tool_call_by_id(tool_item_id)
+            .expect("tool present");
+        assert!(!expanded);
+        assert!(tool.is_body_offloaded());
+        assert_eq!(tool.detail, "");
+    });
+
+    // Expanding triggers async lazy hydration from `load_tool_blob`.
+    window.update(|_, cx| {
+        chat.update(cx, |view, cx| {
+            let idx = view
+                .model
+                .items
+                .iter()
+                .position(|b| b.id == tool_item_id)
+                .expect("tool idx");
+            view.toggle_expanded(idx, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let view = chat.read(cx);
+        let (_, expanded, tool) = view
+            .model
+            .find_tool_call_by_id(tool_item_id)
+            .expect("tool present");
+        assert!(expanded);
+        assert!(!tool.is_body_offloaded());
+        assert_eq!(tool.detail, "lazy_payload_body_content");
+    });
+
+    // Collapsing re-evicts the body from RAM immediately.
+    window.update(|_, cx| {
+        chat.update(cx, |view, cx| {
+            let idx = view
+                .model
+                .items
+                .iter()
+                .position(|b| b.id == tool_item_id)
+                .expect("tool idx");
+            view.toggle_expanded(idx, cx);
+        });
+    });
+    window.update(|_, cx| {
+        let view = chat.read(cx);
+        let (_, expanded, tool) = view
+            .model
+            .find_tool_call_by_id(tool_item_id)
+            .expect("tool present");
+        assert!(!expanded);
+        assert!(tool.is_body_offloaded());
+        assert_eq!(tool.detail, "");
+    });
+    let _ = sess_id;
+}
+
+#[test]
+fn restore_tool_diffs_keeps_offloaded_state_when_replayed_tool_has_detail() {
+    let mut old_model = crate::model::ChatSessionModel::default();
+    let mut edit_tool = crate::ToolCallBlock {
+        tool_id: "edit-1".into(),
+        badge: crate::ToolBadge::Edit,
+        status: crate::ToolStatus::Completed,
+        title: "Edit src/lib.rs".into(),
+        detail: "Edited src/lib.rs".to_string(),
+        diffs: vec![crate::ToolDiff::new(
+            "src/lib.rs",
+            Some("fn a() {}\n".to_string()),
+            "fn b() {}\n".to_string(),
+        )],
+        body_blob: None,
+        content_revision: 0,
+    };
+    let _ = crate::compact_and_extract_tool_blob(&mut edit_tool).expect("blob");
+    edit_tool.evict_body();
+    assert!(edit_tool.is_body_offloaded());
+    old_model
+        .items
+        .push(crate::ChatBlockItem::tool_call(1, 1, edit_tool));
+    let saved_diffs = old_model.tool_diffs_snapshot();
+
+    // Replay recreated the Edit tool with non-empty `detail` but empty `diffs`.
+    let mut replayed_model = crate::model::ChatSessionModel::default();
+    replayed_model.items.push(crate::ChatBlockItem::tool_call(
+        1,
+        1,
+        crate::ToolCallBlock {
+            tool_id: "edit-1".into(),
+            badge: crate::ToolBadge::Edit,
+            status: crate::ToolStatus::Completed,
+            title: "Edit src/lib.rs".into(),
+            detail: "Edited src/lib.rs".to_string(),
+            diffs: Vec::new(),
+            body_blob: None,
+            content_revision: 0,
+        },
+    ));
+    replayed_model.restore_tool_diffs(&saved_diffs);
+
+    let restored = replayed_model.items[0].as_tool_call().expect("tool");
+    assert_eq!(restored.diffs.len(), 1);
+    assert!(
+        restored.is_body_offloaded(),
+        "restoring stripped diffs with body_blob must remain offloaded so lazy hydration reloads hunks"
+    );
+}
+
+#[gpui::test]
+fn stale_in_flight_tool_blob_load_does_not_overwrite_updated_tool(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    cx.update(crate::init);
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_for_loader = Arc::clone(&gate);
+    let stale_body = serde_json::to_string(&crate::OffloadedToolBody {
+        detail: "STALE_OLD_BODY".to_string(),
+        diffs: Vec::new(),
+    })
+    .expect("serialize stale body");
+
+    let (view, window) = cx.add_window_view(|window, cx| {
+        let mut chat =
+            crate::ChatView::new(window, cx).with_tool_blob_loader(Some(Arc::new(move |_hash| {
+                let (lock, cv) = &*gate_for_loader;
+                let mut ready = lock.lock().expect("lock");
+                while !*ready {
+                    ready = cv.wait(ready).expect("wait");
+                }
+                Some(stale_body.clone())
+            })));
+        chat.model.items = vec![
+            crate::ChatBlockItem::tool_call(
+                501,
+                1,
+                crate::ToolCallBlock {
+                    tool_id: "t-stale".into(),
+                    badge: crate::ToolBadge::Run,
+                    status: crate::ToolStatus::Completed,
+                    title: "Run cmd".into(),
+                    detail: String::new(),
+                    diffs: Vec::new(),
+                    body_blob: Some("old_hash".to_string()),
+                    content_revision: 0,
+                },
+            )
+            .with_turn_bounds(true, true),
+        ];
+        chat.apply_ops(vec![crate::model::ListOp::Reset(chat.model.items.len())]);
+        chat
+    });
+
+    // Expand tool -> starts async load for "old_hash".
+    window.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_expanded(0, cx);
+        });
+    });
+
+    // Before the background load completes, the tool is updated with fresh live data (body_blob = None).
+    window.update(|_, cx| {
+        view.update(cx, |v, _| {
+            let tool = v.model.items[0].as_tool_call_mut().expect("tool");
+            tool.detail = "FRESH_LIVE_BODY".to_string();
+            tool.body_blob = None;
+        });
+    });
+
+    // Release the blocked background loader and let the task complete.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().expect("lock") = true;
+        cv.notify_all();
+    }
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let v = view.read(cx);
+        let tool = v.model.items[0].as_tool_call().expect("tool");
+        assert_eq!(
+            tool.detail, "FRESH_LIVE_BODY",
+            "stale in-flight blob load must not overwrite newer tool body"
+        );
+    });
+}
+
+#[test]
+fn prepare_completed_tools_skips_already_hashed_tools() {
+    let mut model = crate::model::ChatSessionModel::default();
+    model.items.push(crate::ChatBlockItem::tool_call(
+        1,
+        1,
+        crate::ToolCallBlock {
+            tool_id: "t1".into(),
+            badge: crate::ToolBadge::Run,
+            status: crate::ToolStatus::Completed,
+            title: "Run tests".into(),
+            detail: "ok".to_string(),
+            diffs: Vec::new(),
+            body_blob: None,
+            content_revision: 0,
+        },
+    ));
+
+    let first = model.prepare_completed_tools_for_persistence(None);
+    assert_eq!(first.len(), 1);
+    assert!(
+        model.items[0]
+            .as_tool_call()
+            .expect("tool")
+            .body_blob
+            .is_some()
+    );
+
+    // Second call on an already-prepared (e.g. expanded) tool must not re-serialize/re-hash.
+    let second = model.prepare_completed_tools_for_persistence(None);
+    assert_eq!(second.len(), 0);
+}
+
+#[gpui::test]
+fn rename_session_persists_custom_title_and_survives_restore(cx: &mut gpui::TestAppContext) {
+    let saved_store = Arc::new(std::sync::Mutex::new(Vec::<SavedAgentSession>::new()));
+    let saved_for_load = Arc::clone(&saved_store);
+    let saved_for_items = Arc::clone(&saved_store);
+    let saved_for_save = Arc::clone(&saved_store);
+    let saved_for_rename = Arc::clone(&saved_store);
+    let saved_for_delete = Arc::clone(&saved_store);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| saved_for_load.lock().expect("load").clone()),
+                load_items: Arc::new(move |id| {
+                    saved_for_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.items_json.clone())
+                }),
+                load_tool_blob: Arc::new(|_| None),
+                search_snippets: Arc::new(|_, _| Vec::new()),
+                save: Arc::new(move |payload| {
+                    let rec = payload.into_saved_session();
+                    let mut guard = saved_for_save.lock().expect("save");
+                    guard.retain(|x| x.id != rec.id);
+                    guard.push(rec);
+                }),
+                rename: Arc::new(move |id, title| {
+                    let mut guard = saved_for_rename.lock().expect("rename");
+                    for x in guard.iter_mut() {
+                        if x.id == id {
+                            x.title = title.to_string();
+                            x.custom_title = Some(title.to_string());
+                        }
+                    }
+                }),
+                delete: Arc::new(move |id| {
+                    saved_for_delete
+                        .lock()
+                        .expect("delete")
+                        .retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        s
+    });
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let (running_id, persistent_id) = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let running_id = panel.read(cx).active_session_id().expect("running id");
+        let chat = store.read(cx).get(running_id).expect("sess").chat.clone();
+        chat.update(cx, |chat, cx| {
+            chat.input_state
+                .update(cx, |input, cx| input.set_value("привет", cx));
+            chat.submit_input(cx);
+        });
+        store.update(cx, |s, cx| s.persist_session_by_id(running_id, cx));
+        let pid = store
+            .read(cx)
+            .get(running_id)
+            .and_then(|s| s.persistent_id.clone())
+            .expect("pid");
+        (running_id, pid)
+    });
+
+    let restored_id = window.update(|window, cx| {
+        // Rename running session -> updates running title, saved_sessions, and callback.
+        store.update(cx, |s, cx| {
+            assert!(s.rename_session(running_id, "  Renamed Task  ", cx));
+            assert!(!s.rename_session(running_id, "   ", cx));
+            let sess = s.get(running_id).expect("running");
+            assert_eq!(sess.title(cx).as_ref(), "Renamed Task");
+            assert_eq!(s.saved_sessions()[0].title, "Renamed Task");
+            assert_eq!(
+                s.saved_sessions()[0].custom_title.as_deref(),
+                Some("Renamed Task")
+            );
+        });
+        assert_eq!(saved_store.lock().expect("saved")[0].title, "Renamed Task");
+
+        // Close running session, rename saved session directly, then restore it -> preserves custom title!
+        store.update(cx, |s, cx| {
+            s.close_session(running_id, cx);
+            assert!(s.rename_session_by_persistent_id(&persistent_id, "Restored Custom Title", cx));
+        });
+        let saved = saved_store.lock().expect("saved")[0].clone();
+        store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx))
+    });
+    store.read_with(cx, |s, cx| {
+        let restored = s.get(restored_id).expect("restored session");
+        assert_eq!(restored.title(cx).as_ref(), "Restored Custom Title");
+    });
 }

@@ -174,8 +174,12 @@ impl AgentPanel {
             let short_id: String = info.session_id.chars().take(8).collect();
             let saved_meta = store_ref.saved_session_meta(&info.session_id);
             let (agent_name, profile_opt) = store_ref.resolve_remote_agent_label(info);
-            let title = saved_meta
-                .and_then(|m| crate::model::clean_saved_session_title(&m.title))
+            let title = store_ref
+                .custom_title_for(&info.session_id)
+                .map(str::to_string)
+                .or_else(|| {
+                    saved_meta.and_then(|m| crate::model::clean_saved_session_title(&m.title))
+                })
                 .unwrap_or_else(|| format!("{agent_name} · {short_id}"));
             let host_label = if info.host_label.is_empty() {
                 info.host_id.as_str()

@@ -1,12 +1,16 @@
 //! Inline image attachments: zoom math, zoom pill/container rendering, and PNG normalization.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, CursorStyle, FontWeight, Image, ImageFormat, MouseButton, PinchEvent,
-    ScrollDelta, ScrollEvent, SharedString, Window, div, img, prelude::*, px, rgb, rgba,
+    App, Context, CursorStyle, EntityId, FontWeight, Image, ImageCacheError, ImageFormat,
+    ImageSource, MouseButton, PinchEvent, RenderImage, ScrollDelta, ScrollEvent, SharedString,
+    Task, Window, div, img, prelude::*, px, rgb, rgba,
 };
 #[cfg(test)]
 use gpui::{Bounds, Pixels};
@@ -253,6 +257,7 @@ pub(crate) fn render_inline_image_zoom_pill(
         .px(px(2.))
         .rounded(px(6.))
         .bg(theme.overlay_scrim)
+        .cursor(CursorStyle::Arrow)
         .items_center()
         .gap(px(1.))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -277,7 +282,7 @@ pub(crate) fn render_inline_image_zoom_pill(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if can_zoom_out { fg } else { disabled_fg })
             .when(can_zoom_out, |d| {
-                d.cursor(CursorStyle::PointingHand)
+                d.cursor(CursorStyle::Arrow)
                     .hover(move |s| s.bg(hover_btn))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |ev, win, cx| {
@@ -299,7 +304,7 @@ pub(crate) fn render_inline_image_zoom_pill(
             .text_size(px(10.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
-            .cursor(CursorStyle::PointingHand)
+            .cursor(CursorStyle::Arrow)
             .hover(move |s| s.bg(hover_btn))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |ev, win, cx| {
@@ -321,7 +326,7 @@ pub(crate) fn render_inline_image_zoom_pill(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if can_zoom_in { fg } else { disabled_fg })
             .when(can_zoom_in, |d| {
-                d.cursor(CursorStyle::PointingHand)
+                d.cursor(CursorStyle::Arrow)
                     .hover(move |s| s.bg(hover_btn))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |ev, win, cx| {
@@ -349,8 +354,539 @@ pub(crate) fn take_recorded_image_bounds() -> Vec<Bounds<Pixels>> {
     TEST_RECORDED_IMAGE_BOUNDS.with(|b| std::mem::take(&mut *b.borrow_mut()))
 }
 
-pub(crate) fn build_inline_image_container(
-    image: Arc<Image>,
+/// Maximum number of decoded inline chat images retained in RAM + GPU atlas per `ChatView`.
+/// Visible images are always protected from eviction; offscreen images beyond this cap are
+/// evicted LRU and dropped from GPUI's GPU texture atlas via `cx.drop_image`.
+pub(crate) const MAX_CACHED_INLINE_IMAGES: usize = 4;
+
+/// Retina 2× dimensions matching the default `440×280` inline image container.
+/// Decoding 1× chat previews to this cap shrinks decoded BGRA8 RAM + Metal VRAM by ~3–8×
+/// while keeping inline previews razor-sharp on 2× `HiDPI` displays.
+pub(crate) const INLINE_IMAGE_PREVIEW_MAX_W: u32 = 880;
+pub(crate) const INLINE_IMAGE_PREVIEW_MAX_H: u32 = 560;
+/// Zoom level above which inline chat/composer images upgrade to full native resolution.
+pub(crate) const INLINE_IMAGE_FULL_QUALITY_ZOOM_THRESHOLD: f32 = 1.05;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InlineImageQuality {
+    /// Downscaled to fit `880×560` (2× Retina inline box).
+    Preview,
+    /// Full native image resolution (zoomed inline images and `ImageViewerModal`).
+    Full,
+}
+
+impl InlineImageQuality {
+    #[inline]
+    pub(crate) fn for_inline_zoom(zoom: f32) -> Self {
+        if zoom.is_finite() && zoom > INLINE_IMAGE_FULL_QUALITY_ZOOM_THRESHOLD {
+            Self::Full
+        } else {
+            Self::Preview
+        }
+    }
+}
+
+fn decode_preview_from_decoder(
+    mut decoder: impl image::ImageDecoder,
+) -> Result<(Arc<RenderImage>, InlineImageQuality), ImageCacheError> {
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut dyn_img = image::DynamicImage::from_decoder(decoder).map_err(ImageCacheError::from)?;
+    dyn_img.apply_orientation(orientation);
+
+    let was_downscaled = dyn_img.width() > INLINE_IMAGE_PREVIEW_MAX_W
+        || dyn_img.height() > INLINE_IMAGE_PREVIEW_MAX_H;
+    if was_downscaled {
+        dyn_img = dyn_img.resize(
+            INLINE_IMAGE_PREVIEW_MAX_W,
+            INLINE_IMAGE_PREVIEW_MAX_H,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+
+    let mut rgba = dyn_img.into_rgba8();
+    // GPUI's `RenderImage` stores pixels in BGRA8 order.
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let quality = if was_downscaled {
+        InlineImageQuality::Preview
+    } else {
+        InlineImageQuality::Full
+    };
+    Ok((
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            rgba
+        )])),
+        quality,
+    ))
+}
+
+fn decode_preview_render_image(
+    image: &Image,
+) -> Result<Option<(Arc<RenderImage>, InlineImageQuality)>, ImageCacheError> {
+    match image.format() {
+        ImageFormat::Png => {
+            let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(image.bytes()))
+                .map_err(ImageCacheError::from)?;
+            if decoder.is_apng().unwrap_or(false) {
+                return Ok(None);
+            }
+            decode_preview_from_decoder(decoder).map(Some)
+        }
+        ImageFormat::Jpeg => {
+            let decoder = image::ImageReader::with_format(
+                std::io::Cursor::new(image.bytes()),
+                image::ImageFormat::Jpeg,
+            )
+            .into_decoder()
+            .map_err(ImageCacheError::from)?;
+            decode_preview_from_decoder(decoder).map(Some)
+        }
+        ImageFormat::Webp => {
+            let Ok(decoder) =
+                image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(image.bytes()))
+            else {
+                return Ok(None);
+            };
+            if decoder.has_animation() {
+                return Ok(None);
+            }
+            decode_preview_from_decoder(decoder).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn decode_inline_render_image(
+    image: &Image,
+    quality: InlineImageQuality,
+    svg_renderer: gpui::SvgRenderer,
+) -> Result<(Arc<RenderImage>, InlineImageQuality), ImageCacheError> {
+    if quality == InlineImageQuality::Preview
+        && let Some(decoded) = decode_preview_render_image(image)?
+    {
+        return Ok(decoded);
+    }
+    let render_img = image
+        .to_image_data(svg_renderer)
+        .map_err(ImageCacheError::from)?;
+    Ok((render_img, InlineImageQuality::Full))
+}
+
+enum InlineImageEntryState {
+    Loading {
+        request_id: u64,
+        target: InlineImageQuality,
+        /// Previous preview kept visible during `Preview -> Full` upgrade to avoid blank flashes.
+        fallback: Option<Arc<RenderImage>>,
+        /// All views (including `CachedChatRowView` wrappers) that painted this entry while
+        /// loading and must be notified once decoding finishes.
+        waiting_views: smallvec::SmallVec<[EntityId; 2]>,
+        #[allow(dead_code)]
+        task: Task<()>,
+    },
+    Loaded {
+        image: Arc<RenderImage>,
+        quality: InlineImageQuality,
+        /// Set when a `Preview -> Full` upgrade failed so subsequent renders keep showing
+        /// the preview fallback instead of infinitely re-spawning decode tasks.
+        full_failed: bool,
+    },
+    Failed(ImageCacheError),
+}
+
+impl InlineImageEntryState {
+    fn into_render_image(self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Loaded { image, .. } => Some(image),
+            Self::Loading { fallback, .. } => fallback,
+            Self::Failed(_) => None,
+        }
+    }
+}
+
+struct InlineImageEntry {
+    last_used: u64,
+    state: InlineImageEntryState,
+}
+
+/// Per-view bounded LRU cache for decoded inline `RenderImage`s.
+///
+/// Bypasses GPUI's unbounded global `App::loading_assets` table so scrolling past dozens
+/// of screenshots does not permanently leak decoded bitmaps and Metal textures, supports
+/// downscaled 2× Retina inline previews with seamless full-resolution upgrades on zoom,
+/// and immediately drops all GPU textures when a session or modal closes.
+#[derive(Default)]
+pub(crate) struct BoundedInlineImageCache {
+    entries: HashMap<u64, InlineImageEntry>,
+    clock: u64,
+}
+
+impl std::fmt::Debug for BoundedInlineImageCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedInlineImageCache")
+            .field("entries", &self.entries.len())
+            .field("clock", &self.clock)
+            .finish()
+    }
+}
+
+impl BoundedInlineImageCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_ready(&self, image_id: u64, required: InlineImageQuality) -> bool {
+        match self.entries.get(&image_id).map(|entry| &entry.state) {
+            Some(InlineImageEntryState::Loaded { quality, .. }) => *quality >= required,
+            Some(InlineImageEntryState::Failed(_)) => true,
+            Some(InlineImageEntryState::Loading { .. }) | None => false,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn contains_id(&self, id: u64) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_quality_and_size(
+        &self,
+        id: u64,
+    ) -> Option<(InlineImageQuality, u32, u32)> {
+        let entry = self.entries.get(&id)?;
+        match &entry.state {
+            InlineImageEntryState::Loaded { image, quality, .. } => {
+                let sz = image.size(0);
+                Some((
+                    *quality,
+                    sz.width.0.max(0) as u32,
+                    sz.height.0.max(0) as u32,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    pub(crate) fn image_source(
+        cache: Rc<RefCell<Self>>,
+        image: Arc<Image>,
+        quality: InlineImageQuality,
+    ) -> ImageSource {
+        // GPUI's `ImageSource::Custom` wraps the single-threaded UI loader closure in `Arc`.
+        #[allow(clippy::arc_with_non_send_sync)]
+        ImageSource::Custom(Arc::new(move |window, cx| {
+            let current_view = window.current_view();
+            let image_id = image.id();
+            let fallback: Option<Arc<RenderImage>>;
+            let mut inherited_waiters: smallvec::SmallVec<[EntityId; 2]> =
+                smallvec::SmallVec::new();
+            {
+                let mut guard = cache.borrow_mut();
+                let tick = guard.tick();
+                if let Some(entry) = guard.entries.get_mut(&image_id) {
+                    entry.last_used = tick;
+                    match &mut entry.state {
+                        InlineImageEntryState::Loading {
+                            target,
+                            fallback,
+                            waiting_views,
+                            ..
+                        } if *target >= quality => {
+                            if !waiting_views.contains(&current_view) {
+                                waiting_views.push(current_view);
+                            }
+                            return fallback.as_ref().map(|img| Ok(Arc::clone(img)));
+                        }
+                        InlineImageEntryState::Loaded {
+                            image: render_img,
+                            quality: loaded_q,
+                            full_failed,
+                        } if *loaded_q >= quality || *full_failed => {
+                            return Some(Ok(Arc::clone(render_img)));
+                        }
+                        InlineImageEntryState::Failed(err) => {
+                            return Some(Err(err.clone()));
+                        }
+                        InlineImageEntryState::Loaded {
+                            image: render_img, ..
+                        } => {
+                            fallback = Some(Arc::clone(render_img));
+                        }
+                        InlineImageEntryState::Loading {
+                            fallback: existing_fallback,
+                            waiting_views,
+                            ..
+                        } => {
+                            fallback = existing_fallback.clone();
+                            inherited_waiters.extend(waiting_views.iter().copied());
+                        }
+                    }
+                } else {
+                    fallback = None;
+                }
+            }
+
+            if !inherited_waiters.contains(&current_view) {
+                inherited_waiters.push(current_view);
+            }
+            let request_id = cache.borrow_mut().tick();
+            let svg_renderer = cx.svg_renderer();
+            let image_for_bg = Arc::clone(&image);
+            let cache_for_done = Rc::clone(&cache);
+            let task = cx.spawn(async move |cx| {
+                let decoded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        decode_inline_render_image(&image_for_bg, quality, svg_renderer)
+                    })
+                    .await;
+                cx.update(|cx| {
+                    let mut views_to_notify: smallvec::SmallVec<[EntityId; 2]> =
+                        smallvec::SmallVec::new();
+                    let mut drop_images: Vec<Arc<RenderImage>> = Vec::new();
+                    {
+                        let mut guard = cache_for_done.borrow_mut();
+                        let matches_active = matches!(
+                            guard.entries.get(&image_id).map(|e| &e.state),
+                            Some(InlineImageEntryState::Loading {
+                                request_id: active_id,
+                                ..
+                            }) if *active_id == request_id
+                        );
+                        if matches_active {
+                            if let Some(entry) = guard.entries.get_mut(&image_id) {
+                                let prev = std::mem::replace(
+                                    &mut entry.state,
+                                    InlineImageEntryState::Failed(ImageCacheError::Asset(
+                                        SharedString::new_static(""),
+                                    )),
+                                );
+                                let (prev_fallback, prev_waiters) = match prev {
+                                    InlineImageEntryState::Loading {
+                                        fallback,
+                                        waiting_views,
+                                        ..
+                                    } => (fallback, waiting_views),
+                                    other => (other.into_render_image(), smallvec::SmallVec::new()),
+                                };
+                                match decoded {
+                                    Ok((render_img, resolved_quality)) => {
+                                        if let Some(old) = prev_fallback {
+                                            drop_images.push(old);
+                                        }
+                                        entry.state = InlineImageEntryState::Loaded {
+                                            image: render_img,
+                                            quality: resolved_quality,
+                                            full_failed: false,
+                                        };
+                                        views_to_notify = prev_waiters;
+                                    }
+                                    Err(err) => {
+                                        if let Some(old) = prev_fallback {
+                                            // Keep previous preview visible if upgrade failed and
+                                            // do not retry Full decoding on subsequent renders.
+                                            entry.state = InlineImageEntryState::Loaded {
+                                                image: old,
+                                                quality: InlineImageQuality::Preview,
+                                                full_failed: true,
+                                            };
+                                        } else {
+                                            entry.state = InlineImageEntryState::Failed(err);
+                                            views_to_notify = prev_waiters;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Ok((render_img, _)) = decoded {
+                            drop_images.push(render_img);
+                        }
+                    }
+                    for render_img in drop_images {
+                        cx.drop_image(render_img, None);
+                    }
+                    for view_id in views_to_notify {
+                        cx.notify(view_id);
+                    }
+                });
+            });
+
+            let mut guard = cache.borrow_mut();
+            let tick = guard.tick();
+            guard.entries.insert(
+                image_id,
+                InlineImageEntry {
+                    last_used: tick,
+                    state: InlineImageEntryState::Loading {
+                        request_id,
+                        target: quality,
+                        fallback: fallback.clone(),
+                        waiting_views: inherited_waiters,
+                        task,
+                    },
+                },
+            );
+            fallback.map(Ok)
+        }))
+    }
+
+    /// Evicts oldest offscreen entries when the cache exceeds `MAX_CACHED_INLINE_IMAGES` and
+    /// drops their GPU textures via `cx.drop_image`. Returns the evicted `gpui::Image::id()`s.
+    pub(crate) fn prune_offscreen(
+        &mut self,
+        protected_image_ids: &HashSet<u64>,
+        cx: &mut App,
+    ) -> Vec<u64> {
+        if self.entries.len() <= MAX_CACHED_INLINE_IMAGES {
+            return Vec::new();
+        }
+        let target_drop = self.entries.len() - MAX_CACHED_INLINE_IMAGES;
+        let mut evictable: Vec<(u64, u64)> = self
+            .entries
+            .iter()
+            .filter(|(id, _)| !protected_image_ids.contains(id))
+            .map(|(&id, entry)| (entry.last_used, id))
+            .collect();
+        if evictable.is_empty() {
+            return Vec::new();
+        }
+        if target_drop < evictable.len() {
+            evictable.select_nth_unstable_by_key(target_drop - 1, |&(age, _)| age);
+        }
+        let drop_n = target_drop.min(evictable.len());
+        let mut evicted_ids = Vec::with_capacity(drop_n);
+        let mut images_to_drop = Vec::new();
+        for &(_, id) in &evictable[..drop_n] {
+            if let Some(entry) = self.entries.remove(&id) {
+                evicted_ids.push(id);
+                if let Some(render_img) = entry.state.into_render_image() {
+                    images_to_drop.push(render_img);
+                }
+            }
+        }
+        for render_img in images_to_drop {
+            cx.drop_image(render_img, None);
+        }
+        evicted_ids
+    }
+
+    pub(crate) fn retain_where(&mut self, mut keep: impl FnMut(u64) -> bool, cx: &mut App) {
+        let mut images_to_drop = Vec::new();
+        self.entries.retain(|&id, entry| {
+            if keep(id) {
+                true
+            } else {
+                let prev = std::mem::replace(
+                    &mut entry.state,
+                    InlineImageEntryState::Failed(ImageCacheError::Asset(
+                        SharedString::new_static(""),
+                    )),
+                );
+                if let Some(render_img) = prev.into_render_image() {
+                    images_to_drop.push(render_img);
+                }
+                false
+            }
+        });
+        for render_img in images_to_drop {
+            cx.drop_image(render_img, None);
+        }
+    }
+
+    pub(crate) fn retain_ids(&mut self, active_ids: &HashSet<u64>, cx: &mut App) {
+        self.retain_where(|id| active_ids.contains(&id), cx);
+    }
+
+    pub(crate) fn clear(&mut self, cx: Option<&mut App>) {
+        self.clock = 0;
+        if let Some(cx) = cx {
+            for (_, entry) in self.entries.drain() {
+                if let Some(render_img) = entry.state.into_render_image() {
+                    cx.drop_image(render_img, None);
+                }
+            }
+        } else {
+            self.entries.clear();
+        }
+    }
+
+    /// Moves decoded `Loaded` entries from `self` into `dest` without dropping their GPU
+    /// textures, so moving an image from `PromptInput` into `ChatView` on submit renders on
+    /// frame 0 with zero re-decode and zero flicker.
+    pub(crate) fn transfer_loaded_into(&mut self, dest: &mut Self, cx: &mut App) {
+        let mut to_transfer = Vec::new();
+        for (&id, entry) in &self.entries {
+            if matches!(entry.state, InlineImageEntryState::Loaded { .. }) {
+                to_transfer.push(id);
+            }
+        }
+        if to_transfer.is_empty() {
+            return;
+        }
+        let mut drop_images = Vec::new();
+        for id in to_transfer {
+            let Some(entry) = self.entries.remove(&id) else {
+                continue;
+            };
+            let InlineImageEntryState::Loaded {
+                image,
+                quality,
+                full_failed,
+            } = entry.state
+            else {
+                continue;
+            };
+            let dest_has_better_or_equal = matches!(
+                dest.entries.get(&id).map(|e| &e.state),
+                Some(InlineImageEntryState::Loaded {
+                    quality: existing_q,
+                    ..
+                }) if *existing_q >= quality
+            );
+            if dest_has_better_or_equal {
+                drop_images.push(image);
+                continue;
+            }
+            let tick = dest.tick();
+            if let Some(prev) = dest.entries.insert(
+                id,
+                InlineImageEntry {
+                    last_used: tick,
+                    state: InlineImageEntryState::Loaded {
+                        image,
+                        quality,
+                        full_failed,
+                    },
+                },
+            ) && let Some(old_img) = prev.state.into_render_image()
+            {
+                drop_images.push(old_img);
+            }
+        }
+        for render_img in drop_images {
+            cx.drop_image(render_img, None);
+        }
+    }
+}
+
+pub(crate) fn build_inline_image_container_with_source(
+    source: impl Into<ImageSource>,
     disp_w: f32,
     disp_h: f32,
 ) -> gpui::Div {
@@ -362,7 +898,7 @@ pub(crate) fn build_inline_image_container(
         .aspect_ratio(aspect)
         .rounded(px(8.))
         .overflow_hidden()
-        .child(img(image).size_full().object_fit(gpui::ObjectFit::Contain));
+        .child(img(source).size_full().object_fit(gpui::ObjectFit::Contain));
     #[cfg(test)]
     let container = container.child(
         gpui::canvas(
@@ -819,5 +1355,268 @@ mod tests {
             normalize_inline_image_with_limit(one_by_one, "image/png", ImageFormat::Png, 1568, 1)
                 .is_none()
         );
+    }
+
+    #[gpui::test]
+    fn bounded_inline_image_cache_evicts_oldest_offscreen_entries_and_protects_visible(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{
+            BoundedInlineImageCache, InlineImageEntry, InlineImageEntryState,
+            MAX_CACHED_INLINE_IMAGES,
+        };
+        use gpui::{ImageCacheError, SharedString};
+        use std::collections::HashSet;
+
+        let mut cache = BoundedInlineImageCache::new();
+        let mut ids = Vec::new();
+        let dummy_err = ImageCacheError::Asset(SharedString::new_static("test"));
+        for i in 0..(MAX_CACHED_INLINE_IMAGES + 5) {
+            let id = (i as u64) + 100;
+            let tick = cache.tick();
+            cache.entries.insert(
+                id,
+                InlineImageEntry {
+                    last_used: tick,
+                    state: InlineImageEntryState::Failed(dummy_err.clone()),
+                },
+            );
+            ids.push(id);
+        }
+        assert_eq!(cache.entry_count(), MAX_CACHED_INLINE_IMAGES + 5);
+
+        // Protect the oldest entry (ids[0]) as if it were still visible in the viewport.
+        let mut protected = HashSet::new();
+        protected.insert(ids[0]);
+        let evicted = cx.update(|cx| cache.prune_offscreen(&protected, cx));
+        assert_eq!(evicted.len(), 5);
+        assert_eq!(cache.entry_count(), MAX_CACHED_INLINE_IMAGES);
+        assert!(
+            cache.entries.contains_key(&ids[0]),
+            "visible protected image must never be evicted"
+        );
+        for evicted_id in &evicted {
+            assert!(!cache.entries.contains_key(evicted_id));
+        }
+
+        cx.update(|cx| cache.clear(Some(cx)));
+        assert_eq!(cache.entry_count(), 0);
+    }
+
+    #[test]
+    fn preview_decode_downscales_large_images_to_bgra8_and_marks_small_as_full() {
+        use super::{
+            INLINE_IMAGE_PREVIEW_MAX_H, INLINE_IMAGE_PREVIEW_MAX_W, InlineImageQuality,
+            decode_preview_render_image,
+        };
+        use gpui::Image;
+
+        // Solid RGBA = (R=10, G=120, B=240, A=255) -> expected BGRA = (240, 120, 10, 255).
+        let large_rgba = image::RgbaImage::from_pixel(1568, 1000, image::Rgba([10, 120, 240, 255]));
+        let mut large_png = Vec::new();
+        large_rgba
+            .write_to(
+                &mut std::io::Cursor::new(&mut large_png),
+                image::ImageFormat::Png,
+            )
+            .expect("encode large png");
+        let large_img = Image::from_bytes(ImageFormat::Png, large_png);
+
+        let (render_img, quality) = decode_preview_render_image(&large_img)
+            .expect("decode preview")
+            .expect("handled png");
+        assert_eq!(quality, InlineImageQuality::Preview);
+        let sz = render_img.size(0);
+        assert!(sz.width.0 > 0 && sz.width.0 <= INLINE_IMAGE_PREVIEW_MAX_W as i32);
+        assert!(sz.height.0 > 0 && sz.height.0 <= INLINE_IMAGE_PREVIEW_MAX_H as i32);
+        assert_eq!(sz.height.0, INLINE_IMAGE_PREVIEW_MAX_H as i32);
+        let bytes = render_img.as_bytes(0).expect("bgra bytes");
+        assert_eq!(&bytes[..4], &[240, 120, 10, 255]);
+
+        let small_png = encode_test_png(300, 200, false);
+        let small_img = Image::from_bytes(ImageFormat::Png, small_png);
+        let (small_render, small_q) = decode_preview_render_image(&small_img)
+            .expect("decode small")
+            .expect("handled small png");
+        assert_eq!(small_q, InlineImageQuality::Full);
+        assert_eq!(small_render.size(0).width.0, 300);
+        assert_eq!(small_render.size(0).height.0, 200);
+    }
+
+    #[gpui::test]
+    fn bounded_cache_upgrades_preview_to_full_without_blank_frame(cx: &mut gpui::TestAppContext) {
+        use super::{BoundedInlineImageCache, InlineImageQuality};
+        use gpui::{Image, ImageSource, Render, div, img, prelude::*, px};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        struct TestImageView {
+            cache: Rc<RefCell<BoundedInlineImageCache>>,
+            image: Arc<Image>,
+            quality: InlineImageQuality,
+            last_probe: Rc<RefCell<Option<(i32, i32)>>>,
+        }
+
+        impl Render for TestImageView {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let source = BoundedInlineImageCache::image_source(
+                    Rc::clone(&self.cache),
+                    Arc::clone(&self.image),
+                    self.quality,
+                );
+                let probe = match &source {
+                    ImageSource::Custom(loader) => loader(window, cx).and_then(|res| {
+                        res.ok().map(|img| {
+                            let sz = img.size(0);
+                            (sz.width.0, sz.height.0)
+                        })
+                    }),
+                    _ => None,
+                };
+                *self.last_probe.borrow_mut() = probe;
+                div().w(px(200.)).h(px(200.)).child(img(source))
+            }
+        }
+
+        let large_png = encode_test_png(1200, 800, false);
+        let image = Arc::new(Image::from_bytes(ImageFormat::Png, large_png));
+        let image_id = image.id();
+        let cache = Rc::new(RefCell::new(BoundedInlineImageCache::new()));
+        let last_probe = Rc::new(RefCell::new(None));
+
+        let (view, window_cx) = cx.add_window_view(|_, _| TestImageView {
+            cache: Rc::clone(&cache),
+            image: Arc::clone(&image),
+            quality: InlineImageQuality::Preview,
+            last_probe: Rc::clone(&last_probe),
+        });
+
+        // 1. Preview quality decodes in background to downscaled 2x Retina size.
+        window_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+
+        let (q, w, h) = cache
+            .borrow()
+            .loaded_quality_and_size(image_id)
+            .expect("loaded preview");
+        assert_eq!(q, InlineImageQuality::Preview);
+        assert_eq!((w, h), (840, 560));
+
+        // 2. Request Full quality (as when zoomed > 1x) -> must immediately return the
+        //    existing preview fallback (no blank flash!) while Full decodes in background.
+        window_cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.quality = InlineImageQuality::Full;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        assert_eq!(
+            *last_probe.borrow(),
+            Some((840, 560)),
+            "preview fallback must stay visible while full resolution decodes"
+        );
+
+        window_cx.run_until_parked();
+        let (q_full, w_full, h_full) = cache
+            .borrow()
+            .loaded_quality_and_size(image_id)
+            .expect("upgraded full");
+        assert_eq!(q_full, InlineImageQuality::Full);
+        assert_eq!((w_full, h_full), (1200, 800));
+
+        window_cx.update(|_, cx| cache.borrow_mut().clear(Some(cx)));
+        assert_eq!(cache.borrow().entry_count(), 0);
+    }
+
+    #[gpui::test]
+    fn bounded_cache_does_not_retry_failed_full_upgrade_on_every_render(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{
+            BoundedInlineImageCache, InlineImageEntry, InlineImageEntryState, InlineImageQuality,
+        };
+        use gpui::{Image, Render, div, img, prelude::*, px};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        struct ZoomedImageView {
+            cache: Rc<RefCell<BoundedInlineImageCache>>,
+            image: Arc<Image>,
+        }
+        impl Render for ZoomedImageView {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let source = BoundedInlineImageCache::image_source(
+                    Rc::clone(&self.cache),
+                    Arc::clone(&self.image),
+                    InlineImageQuality::Full,
+                );
+                div().w(px(200.)).h(px(200.)).child(img(source))
+            }
+        }
+
+        // Valid preview render image, paired with corrupted source bytes so `Full` decode fails.
+        let valid_png = encode_test_png(120, 80, false);
+        let valid_img = Image::from_bytes(ImageFormat::Png, valid_png);
+        let (preview_render, _) = super::decode_preview_render_image(&valid_img)
+            .expect("decode valid preview")
+            .expect("preview image");
+
+        let broken_image = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            b"not-a-valid-png".to_vec(),
+        ));
+        let broken_id = broken_image.id();
+        let cache = Rc::new(RefCell::new(BoundedInlineImageCache::new()));
+        cache.borrow_mut().entries.insert(
+            broken_id,
+            InlineImageEntry {
+                last_used: 1,
+                state: InlineImageEntryState::Loaded {
+                    image: preview_render,
+                    quality: InlineImageQuality::Preview,
+                    full_failed: false,
+                },
+            },
+        );
+
+        let (view, window_cx) = cx.add_window_view(|_, _| ZoomedImageView {
+            cache: Rc::clone(&cache),
+            image: Arc::clone(&broken_image),
+        });
+
+        // First render attempts Full upgrade, which fails and keeps Preview fallback.
+        window_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+
+        // Second render must NOT spawn another failing Full decode task.
+        window_cx.update(|window, cx| {
+            view.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+        });
+        let is_loading_again = matches!(
+            cache.borrow().entries.get(&broken_id).map(|e| &e.state),
+            Some(InlineImageEntryState::Loading { .. })
+        );
+        assert!(
+            !is_loading_again,
+            "failed Full upgrade must not infinitely re-spawn decode tasks on every render"
+        );
+
+        window_cx.update(|_, cx| cache.borrow_mut().clear(Some(cx)));
     }
 }

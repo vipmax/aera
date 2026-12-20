@@ -229,7 +229,9 @@ impl ChatView {
     }
 
     fn reset_state_on_session_change(&mut self, cx: &mut Context<Self>) {
-        self.render_cache.clear_for_session_reset(Some(&mut *cx));
+        self.tool_blobs.in_flight.clear();
+        self.tool_blobs.pending_review.clear();
+        self.render_cache.clear_for_session_reset(&mut *cx);
         self.overlays.zoom_pill.clear();
         self.overlays.checkpoint_menu = None;
         self.overlays.selection_menu = None;
@@ -532,8 +534,18 @@ impl ChatView {
                                 ))
                             })
                             .collect();
+                        self.tool_blobs.in_flight.clear();
+                        self.tool_blobs.pending_review.clear();
                         self.render_cache.tool_multibuffers.borrow_mut().clear();
                         self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
+                        self.render_cache
+                            .tool_multibuffer_last_used
+                            .borrow_mut()
+                            .clear();
+                        self.render_cache.tool_multibuffer_clock.set(0);
+                        self.render_cache.pending_tool_mb_prune.set(false);
+                        self.render_cache.last_pruned_tool_mb_vis.set((0, 0, 0, 0));
+                        self.render_cache.last_pruned_image_state.set((0, 0, 0, 0));
                         self.render_cache.table_scrolls.borrow_mut().clear();
                         self.render_cache.mermaid.borrow_mut().clear(cx);
                         self.render_cache.mermaid_states.borrow_mut().clear();
@@ -551,6 +563,21 @@ impl ChatView {
                         let _ = self.model.take_pending_snapshot_ops();
                         self.model.restore_tool_diffs(&saved_diffs);
                         self.model.restore_user_images(&saved_user_images);
+                        let mut active_image_ids: std::collections::HashSet<u64> = self
+                            .model
+                            .items
+                            .iter()
+                            .filter_map(|item| item.as_image()?.image.as_ref().map(|img| img.id()))
+                            .collect();
+                        for queued in &self.queue.queued_prompts {
+                            for img in queued.input.read(cx).images() {
+                                active_image_ids.insert(img.gpui_image.id());
+                            }
+                        }
+                        self.render_cache
+                            .inline_images
+                            .borrow_mut()
+                            .retain_ids(&active_image_ids, cx);
                         let prev_rev = self.model.metadata_revision;
                         self.model.restore_user_checkpoints(&saved_checkpoints);
                         self.model.restore_edited_files(&saved_edited_files);
@@ -558,6 +585,7 @@ impl ChatView {
                         self.model.restore_turn_timestamps(&saved_turn_timestamps);
                         self.model.restore_tool_group_elapsed(&saved_group_elapsed);
                         let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
+                        self.rehydrate_expanded_offloaded_tools(cx);
                         if !saved_draft_keys.is_empty()
                             || self
                                 .queue
@@ -936,7 +964,7 @@ impl ChatView {
         }
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         if let Some(tx) = self.acp.cmd_tx.take() {
             let _ = tx.try_send(AcpCommand::Shutdown);
         }
@@ -955,8 +983,10 @@ impl ChatView {
         }
         self.queue.queued_prompts.clear();
         self.queue.inline_quote_drafts.clear();
+        self.tool_blobs.in_flight.clear();
+        self.tool_blobs.pending_review.clear();
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
-        self.render_cache.clear_for_session_reset(None);
+        self.render_cache.clear_for_session_reset(&mut *cx);
         self.acp.tasks.clear();
     }
 

@@ -1,22 +1,24 @@
 //! SQLite persistence in `~/aera/aera.db`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
+#[cfg(test)]
+use aera_agent_chat::OffloadedToolBody;
 use aera_agent_chat::{
-    PersistedChatSession, SavedAgentSession, decode_base64, encode_base64, extract_search_snippet,
+    PersistedChatSession, PreparedToolBlob, SavedAgentSession, ToolStatus,
+    compact_and_extract_tool_blob, decode_base64, encode_base64, extract_search_snippet,
+    sha256_hex, snippet_from_text,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use rusqlite::{Connection, Result, params, params_from_iter};
+use rusqlite::{Connection, Result, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::content::PanelContent;
 use crate::layout::{DEFAULT_SIDE_WIDTH, MIN_SIDE_WIDTH};
@@ -89,7 +91,8 @@ impl Database {
                 remote_host_id TEXT,
                 last_seq       INTEGER NOT NULL DEFAULT 0,
                 role_id        TEXT,
-                role_name      TEXT
+                role_name      TEXT,
+                custom_title   TEXT
             );
             CREATE TABLE IF NOT EXISTS agent_session_images (
                 hash      TEXT PRIMARY KEY,
@@ -100,6 +103,16 @@ impl Database {
                 session_id TEXT NOT NULL,
                 image_hash TEXT NOT NULL,
                 PRIMARY KEY (session_id, image_hash)
+            );
+            CREATE TABLE IF NOT EXISTS agent_session_tool_blobs (
+                hash        TEXT PRIMARY KEY,
+                data        BLOB NOT NULL,
+                detail_text TEXT
+            );
+            CREATE TABLE IF NOT EXISTS agent_session_tool_blob_refs (
+                session_id TEXT NOT NULL,
+                blob_hash  TEXT NOT NULL,
+                PRIMARY KEY (session_id, blob_hash)
             );
             CREATE TABLE IF NOT EXISTS remote_hosts (
                 id                      TEXT PRIMARY KEY,
@@ -126,6 +139,8 @@ impl Database {
                 ON agent_sessions (updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_agent_session_image_refs_hash
                 ON agent_session_image_refs (image_hash);
+            CREATE INDEX IF NOT EXISTS idx_agent_session_tool_blob_refs_hash
+                ON agent_session_tool_blob_refs (blob_hash);
             CREATE INDEX IF NOT EXISTS idx_remote_projects_host_opened
                 ON remote_projects (host_id, last_opened_at DESC);",
         )?;
@@ -171,6 +186,31 @@ impl Database {
         }
         if !existing_cols.contains("role_name") {
             conn.execute("ALTER TABLE agent_sessions ADD COLUMN role_name TEXT", [])?;
+        }
+        if !existing_cols.contains("custom_title") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN custom_title TEXT",
+                [],
+            )?;
+        }
+
+        let mut has_detail_text_col = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(agent_session_tool_blobs)")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let col_name: String = row.get(1)?;
+                if col_name == "detail_text" {
+                    has_detail_text_col = true;
+                    break;
+                }
+            }
+        }
+        if !has_detail_text_col {
+            conn.execute(
+                "ALTER TABLE agent_session_tool_blobs ADD COLUMN detail_text TEXT",
+                [],
+            )?;
         }
 
         Ok(Self { conn })
@@ -346,7 +386,7 @@ impl Database {
         let sql = format!(
             "SELECT id, agent_id, agent_name, profile, cwd, title,
                     message_count, prompt_count, created_at, updated_at,
-                    remote_host_id, last_seq, role_id, role_name
+                    remote_host_id, last_seq, role_id, role_name, custom_title
              FROM agent_sessions
              {where_clause}
              ORDER BY updated_at DESC"
@@ -374,6 +414,7 @@ impl Database {
                 last_seq: u64::try_from(raw_last_seq).unwrap_or(0),
                 role_id: row.get(12)?,
                 role_name: row.get(13)?,
+                custom_title: row.get(14)?,
             });
         }
         Ok(sessions)
@@ -384,7 +425,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, agent_id, agent_name, profile, cwd, title,
                     message_count, prompt_count, created_at, updated_at,
-                    remote_host_id, last_seq, role_id, role_name
+                    remote_host_id, last_seq, role_id, role_name, custom_title
              FROM agent_sessions
              WHERE id = ?1",
         )?;
@@ -411,6 +452,7 @@ impl Database {
             last_seq: u64::try_from(raw_last_seq).unwrap_or(0),
             role_id: row.get(12)?,
             role_name: row.get(13)?,
+            custom_title: row.get(14)?,
         }))
     }
 
@@ -430,6 +472,19 @@ impl Database {
 
         let json = decode_session_json(items_json, &data_type, data.as_deref())?;
         rehydrate_session_images(&self.conn, json).map(Some)
+    }
+
+    /// Loads and decompresses an offloaded tool-call body payload JSON by its SHA-256 hash.
+    pub fn load_agent_tool_blob(&self, hash: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT data FROM agent_session_tool_blobs WHERE hash = ?1")?;
+        let mut rows = stmt.query(params![hash])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let compressed: Vec<u8> = row.get(0)?;
+        decompress_gzip(&compressed).map(Some)
     }
 
     /// Searches persisted sessions in SQLite and returns `(session_id, snippet)` pairs
@@ -480,116 +535,113 @@ impl Database {
             let data: Option<Vec<u8>> = row.get(3)?;
             let search_text: String = row.get(4)?;
 
-            if data_type == DATA_TYPE_GZIP && !search_text.to_lowercase().contains(query_lower) {
+            if data_type == DATA_TYPE_GZIP
+                && !query_lower.is_ascii()
+                && !search_text.to_lowercase().contains(query_lower)
+            {
                 continue;
             }
             let json = decode_session_json(items_json, &data_type, data.as_deref())?;
-            if let Some(snippet) = extract_search_snippet(&json, query_lower) {
+            if let Some(snippet) = extract_search_snippet(&json, query_lower).or_else(|| {
+                (data_type == DATA_TYPE_GZIP)
+                    .then(|| snippet_from_text(&search_text, query_lower))
+                    .flatten()
+            }) {
                 matches.push((id, snippet));
             }
         }
         Ok(matches)
     }
 
-    /// Inserts or updates a persisted agent session, compressing the JSON payload with gzip
-    /// and deduplicating embedded images into `agent_session_images`.
+    /// Inserts or updates a persisted agent session from serialized `items_json`, compressing
+    /// the JSON payload with gzip and deduplicating embedded images and offloaded tool blobs.
     pub fn upsert_agent_session(&mut self, session: &SavedAgentSession) -> Result<()> {
-        let prepared = prepare_session_payload(&session.items_json)?;
         let tx = self.conn.transaction()?;
-
-        if !prepared.images.is_empty() {
-            let mut img_stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO agent_session_images (hash, mime_type, data)
-                 VALUES (?1, ?2, ?3)",
-            )?;
-            for (hash, mime_type, bytes) in &prepared.images {
-                img_stmt.execute(params![hash, mime_type, bytes])?;
-            }
-        }
-
-        let deleted_refs = tx.execute(
-            "DELETE FROM agent_session_image_refs WHERE session_id = ?1",
-            params![session.id],
-        )?;
-        if !prepared.image_refs.is_empty() {
-            let mut ref_stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO agent_session_image_refs (session_id, image_hash)
-                 VALUES (?1, ?2)",
-            )?;
-            for hash in &prepared.image_refs {
-                ref_stmt.execute(params![session.id, hash])?;
-            }
-        }
-        if deleted_refs > 0 {
-            tx.execute(
-                "DELETE FROM agent_session_images
-                 WHERE hash NOT IN (SELECT image_hash FROM agent_session_image_refs)",
-                [],
-            )?;
-        }
-
-        tx.execute(
-            "INSERT INTO agent_sessions (
-                id, agent_id, agent_name, profile, cwd, title,
-                message_count, prompt_count, items_json, data_type, data, search_text,
-                created_at, updated_at, remote_host_id, last_seq, role_id, role_name
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-             ON CONFLICT(id) DO UPDATE SET
-                agent_id       = excluded.agent_id,
-                agent_name     = excluded.agent_name,
-                profile        = excluded.profile,
-                cwd            = excluded.cwd,
-                title          = excluded.title,
-                message_count  = excluded.message_count,
-                prompt_count   = excluded.prompt_count,
-                items_json     = '',
-                data_type      = excluded.data_type,
-                data           = excluded.data,
-                search_text    = excluded.search_text,
-                updated_at     = excluded.updated_at,
-                remote_host_id = excluded.remote_host_id,
-                last_seq       = MAX(agent_sessions.last_seq, excluded.last_seq),
-                role_id        = excluded.role_id,
-                role_name      = excluded.role_name",
-            params![
-                session.id,
-                session.agent_id,
-                session.agent_name,
-                session.profile,
-                session.cwd,
-                session.title,
-                i64::try_from(session.message_count).unwrap_or(i64::MAX),
-                i64::try_from(session.prompt_count).unwrap_or(i64::MAX),
-                DATA_TYPE_GZIP,
-                prepared.compressed_json,
-                prepared.search_text,
-                session.created_at,
-                session.updated_at,
-                session.remote_host_id,
-                i64::try_from(session.last_seq).unwrap_or(i64::MAX),
-                session.role_id,
-                session.role_name,
-            ],
-        )?;
+        let mut prepared = prepare_session_payload(&tx, &session.items_json)?;
+        write_prepared_agent_session(&tx, session, &mut prepared)?;
         tx.commit()
     }
 
-    /// Deletes a persisted agent session by id and prunes unreferenced image blobs.
+    /// Inserts or updates a persisted agent session directly from a structured
+    /// `PersistedChatSession`, avoiding a redundant JSON serialize/parse round-trip.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn upsert_agent_session_with_payload(
+        &mut self,
+        meta: &SavedAgentSession,
+        session: PersistedChatSession,
+    ) -> Result<()> {
+        self.upsert_agent_session_with_blobs(meta, session, Vec::new())
+    }
+
+    /// Inserts or updates a persisted agent session along with any precomputed tool blobs
+    /// preserved across coalesced saves.
+    pub fn upsert_agent_session_with_blobs(
+        &mut self,
+        meta: &SavedAgentSession,
+        session: PersistedChatSession,
+        precomputed_tool_blobs: Vec<PreparedToolBlob>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut prepared =
+            prepare_session_payload_from_session(&tx, session, precomputed_tool_blobs)?;
+        write_prepared_agent_session(&tx, meta, &mut prepared)?;
+        tx.commit()
+    }
+
+    /// Renames a persisted agent session's title and `custom_title` without altering message payloads.
+    pub fn rename_agent_session(&mut self, id: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_sessions SET title = ?2, custom_title = ?2 WHERE id = ?1",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a persisted agent session by id and prunes unreferenced image and tool blobs.
     pub fn delete_agent_session(&mut self, id: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM agent_sessions WHERE id = ?1", params![id])?;
-        let deleted_refs = tx.execute(
-            "DELETE FROM agent_session_image_refs WHERE session_id = ?1",
-            params![id],
+
+        let removed_images = load_session_refs(
+            &tx,
+            "SELECT image_hash FROM agent_session_image_refs WHERE session_id = ?1",
+            id,
         )?;
-        if deleted_refs > 0 {
+        if !removed_images.is_empty() {
             tx.execute(
-                "DELETE FROM agent_session_images
-                 WHERE hash NOT IN (SELECT image_hash FROM agent_session_image_refs)",
-                [],
+                "DELETE FROM agent_session_image_refs WHERE session_id = ?1",
+                params![id],
             )?;
+            let mut prune_img_stmt = tx.prepare_cached(
+                "DELETE FROM agent_session_images
+                 WHERE hash = ?1
+                   AND NOT EXISTS (SELECT 1 FROM agent_session_image_refs WHERE image_hash = ?1)",
+            )?;
+            for hash in &removed_images {
+                prune_img_stmt.execute(params![hash])?;
+            }
         }
+
+        let removed_blobs = load_session_refs(
+            &tx,
+            "SELECT blob_hash FROM agent_session_tool_blob_refs WHERE session_id = ?1",
+            id,
+        )?;
+        if !removed_blobs.is_empty() {
+            tx.execute(
+                "DELETE FROM agent_session_tool_blob_refs WHERE session_id = ?1",
+                params![id],
+            )?;
+            let mut prune_blob_stmt = tx.prepare_cached(
+                "DELETE FROM agent_session_tool_blobs
+                 WHERE hash = ?1
+                   AND NOT EXISTS (SELECT 1 FROM agent_session_tool_blob_refs WHERE blob_hash = ?1)",
+            )?;
+            for hash in &removed_blobs {
+                prune_blob_stmt.execute(params![hash])?;
+            }
+        }
+
         tx.commit()
     }
 
@@ -751,7 +803,14 @@ pub struct StartupSnapshot {
 }
 
 enum DbCmd {
-    UpsertSession(SavedAgentSession),
+    UpsertSession {
+        id: String,
+        generation: u64,
+    },
+    RenameSession {
+        id: String,
+        title: String,
+    },
     DeleteSession(String),
     LoadSessions {
         cwds: Vec<String>,
@@ -763,6 +822,10 @@ enum DbCmd {
     },
     LoadSessionItems {
         id: String,
+        reply: mpsc::SyncSender<Option<String>>,
+    },
+    LoadToolBlob {
+        hash: String,
         reply: mpsc::SyncSender<Option<String>>,
     },
     SearchSnippets {
@@ -798,13 +861,100 @@ fn log_db_err<T>(op: &str, res: Result<T>) -> Option<T> {
     }
 }
 
+struct StructuredUpsert {
+    meta: SavedAgentSession,
+    session: PersistedChatSession,
+    tool_blobs: Vec<PreparedToolBlob>,
+}
+
+enum PendingUpsert {
+    Raw(Box<SavedAgentSession>),
+    Structured(Box<StructuredUpsert>),
+}
+
+struct DbQueueState {
+    closed: bool,
+    next_gen: u64,
+    ops: VecDeque<DbCmd>,
+    pending_upserts: HashMap<String, (u64, PendingUpsert)>,
+}
+
+impl DbQueueState {
+    /// Enqueues or coalesces a pending session upsert, preserving any precomputed tool blobs
+    /// from the superseded snapshot so newly offloaded bodies are never dropped before hitting
+    /// SQLite. Returns `(superseded_payload_to_drop_outside_lock, should_notify_worker)`.
+    fn enqueue_upsert(
+        &mut self,
+        id: String,
+        mut payload: PendingUpsert,
+    ) -> (Option<PendingUpsert>, bool) {
+        if self.closed {
+            return (Some(payload), false);
+        }
+        if let Some((_, existing)) = self.pending_upserts.get_mut(&id) {
+            if let (PendingUpsert::Structured(prev), PendingUpsert::Structured(next)) =
+                (&mut *existing, &mut payload)
+                && !prev.tool_blobs.is_empty()
+            {
+                if next.tool_blobs.is_empty() {
+                    std::mem::swap(&mut prev.tool_blobs, &mut next.tool_blobs);
+                } else {
+                    let mut seen: HashSet<String> =
+                        next.tool_blobs.iter().map(|b| b.hash.clone()).collect();
+                    for blob in prev.tool_blobs.drain(..) {
+                        if !seen.contains(&blob.hash) {
+                            seen.insert(blob.hash.clone());
+                            next.tool_blobs.push(blob);
+                        }
+                    }
+                }
+            }
+            return (Some(std::mem::replace(existing, payload)), false);
+        }
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.pending_upserts
+            .insert(id.clone(), (generation, payload));
+        self.ops.push_back(DbCmd::UpsertSession { id, generation });
+        (None, true)
+    }
+}
+
+struct DbQueueShared {
+    state: Mutex<DbQueueState>,
+    notify: Condvar,
+}
+
+struct DbQueueHandle {
+    shared: Arc<DbQueueShared>,
+}
+
+impl Drop for DbQueueHandle {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        self.shared.notify.notify_all();
+    }
+}
+
 /// Asynchronous persistence handle backed by a single long-lived SQLite worker thread.
 ///
-/// Opens `aera.db` once, queues all writes without blocking the UI thread, and executes
-/// startup reads and `flush` as FIFO barriers over the same connection.
-#[derive(Clone, Debug)]
+/// Opens `aera.db` once, coalesces pending session upserts per session id so bursts of updates
+/// never accumulate gigabytes of stale snapshots in RAM, and executes startup reads and `flush`
+/// as FIFO barriers over the same connection.
+#[derive(Clone)]
 pub struct AppDatabase {
-    tx: mpsc::Sender<DbCmd>,
+    handle: Arc<DbQueueHandle>,
+}
+
+impl std::fmt::Debug for AppDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppDatabase").finish_non_exhaustive()
+    }
 }
 
 impl AppDatabase {
@@ -821,201 +971,389 @@ impl AppDatabase {
     }
 
     fn from_database(mut db: Database) -> Self {
-        let (tx, rx) = mpsc::channel::<DbCmd>();
+        let shared = Arc::new(DbQueueShared {
+            state: Mutex::new(DbQueueState {
+                closed: false,
+                next_gen: 1,
+                ops: VecDeque::new(),
+                pending_upserts: HashMap::new(),
+            }),
+            notify: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
         let spawn_res = std::thread::Builder::new()
             .name("aera-db".to_string())
             .spawn(move || {
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        DbCmd::UpsertSession(session) => {
-                            log_db_err("upsert_agent_session", db.upsert_agent_session(&session));
+                enum WorkerItem {
+                    Upsert(Box<PendingUpsert>),
+                    Cmd(DbCmd),
+                }
+
+                loop {
+                    let next = {
+                        let mut guard = worker_shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while guard.ops.is_empty() && !guard.closed {
+                            guard = worker_shared
+                                .notify
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
-                        DbCmd::DeleteSession(id) => {
-                            log_db_err("delete_agent_session", db.delete_agent_session(&id));
+                        let Some(cmd) = guard.ops.pop_front() else {
+                            break;
+                        };
+                        match cmd {
+                            DbCmd::UpsertSession { id, generation } => {
+                                let matches = guard
+                                    .pending_upserts
+                                    .get(&id)
+                                    .is_some_and(|(pending_gen, _)| *pending_gen == generation);
+                                if matches {
+                                    guard
+                                        .pending_upserts
+                                        .remove(&id)
+                                        .map(|(_, session)| WorkerItem::Upsert(Box::new(session)))
+                                } else {
+                                    None
+                                }
+                            }
+                            other => Some(WorkerItem::Cmd(other)),
                         }
-                        DbCmd::LoadSessions { cwds, reply } => {
-                            let rows =
-                                log_db_err("load_agent_sessions", db.load_agent_sessions(&cwds))
-                                    .unwrap_or_default();
-                            let _ = reply.send(rows);
-                        }
-                        DbCmd::LoadSessionById { id, reply } => {
-                            let session = log_db_err(
-                                "load_agent_session_by_id",
-                                db.load_agent_session_by_id(&id),
-                            )
-                            .flatten();
-                            let _ = reply.send(session);
-                        }
-                        DbCmd::LoadSessionItems { id, reply } => {
-                            let items = log_db_err(
-                                "load_agent_session_items",
-                                db.load_agent_session_items(&id),
-                            )
-                            .flatten();
-                            let _ = reply.send(items);
-                        }
-                        DbCmd::SearchSnippets {
-                            cwds,
-                            query_lower,
-                            reply,
-                        } => {
-                            let snippets = log_db_err(
-                                "search_agent_session_snippets",
-                                db.search_agent_session_snippets(&cwds, &query_lower),
-                            )
-                            .unwrap_or_default();
-                            let _ = reply.send(snippets);
-                        }
-                        DbCmd::LoadStartup(reply) => {
-                            let snapshot = StartupSnapshot {
-                                app_settings_json: log_db_err(
-                                    "load_app_settings_json",
-                                    db.load_app_settings_json(),
+                    };
+                    let Some(item) = next else {
+                        continue;
+                    };
+                    match item {
+                        WorkerItem::Upsert(payload) => match *payload {
+                            PendingUpsert::Raw(session) => {
+                                log_db_err(
+                                    "upsert_agent_session",
+                                    db.upsert_agent_session(&session),
+                                );
+                            }
+                            PendingUpsert::Structured(structured) => {
+                                let StructuredUpsert {
+                                    meta,
+                                    session,
+                                    tool_blobs,
+                                } = *structured;
+                                log_db_err(
+                                    "upsert_agent_session_with_blobs",
+                                    db.upsert_agent_session_with_blobs(&meta, session, tool_blobs),
+                                );
+                            }
+                        },
+                        WorkerItem::Cmd(cmd) => match cmd {
+                            DbCmd::UpsertSession { .. } => {}
+                            DbCmd::RenameSession { id, title } => {
+                                log_db_err(
+                                    "rename_agent_session",
+                                    db.rename_agent_session(&id, &title),
+                                );
+                            }
+                            DbCmd::DeleteSession(id) => {
+                                log_db_err("delete_agent_session", db.delete_agent_session(&id));
+                            }
+                            DbCmd::LoadSessions { cwds, reply } => {
+                                let rows = log_db_err(
+                                    "load_agent_sessions",
+                                    db.load_agent_sessions(&cwds),
                                 )
-                                .flatten(),
-                                panels: log_db_err("load_panels", db.load_panels()).flatten(),
-                                window_bounds: log_db_err(
-                                    "load_window_bounds",
-                                    db.load_window_bounds(),
+                                .unwrap_or_default();
+                                let _ = reply.send(rows);
+                            }
+                            DbCmd::LoadSessionById { id, reply } => {
+                                let session = log_db_err(
+                                    "load_agent_session_by_id",
+                                    db.load_agent_session_by_id(&id),
                                 )
-                                .flatten(),
-                                agent_settings: log_db_err(
-                                    "load_agent_settings",
-                                    db.load_agent_settings(),
+                                .flatten();
+                                let _ = reply.send(session);
+                            }
+                            DbCmd::LoadSessionItems { id, reply } => {
+                                let items = log_db_err(
+                                    "load_agent_session_items",
+                                    db.load_agent_session_items(&id),
                                 )
-                                .unwrap_or_default(),
-                                recent_projects: log_db_err(
-                                    "load_recent_projects",
-                                    db.load_recent_projects(),
+                                .flatten();
+                                let _ = reply.send(items);
+                            }
+                            DbCmd::LoadToolBlob { hash, reply } => {
+                                let blob = log_db_err(
+                                    "load_agent_tool_blob",
+                                    db.load_agent_tool_blob(&hash),
                                 )
-                                .unwrap_or_default(),
-                                recent_project_mru: log_db_err(
-                                    "load_recent_project_mru",
-                                    db.load_recent_project_mru(),
+                                .flatten();
+                                let _ = reply.send(blob);
+                            }
+                            DbCmd::SearchSnippets {
+                                cwds,
+                                query_lower,
+                                reply,
+                            } => {
+                                let snippets = log_db_err(
+                                    "search_agent_session_snippets",
+                                    db.search_agent_session_snippets(&cwds, &query_lower),
                                 )
-                                .unwrap_or_default(),
-                                current_project: log_db_err(
-                                    "load_current_project",
-                                    db.load_current_project(),
-                                )
-                                .flatten(),
-                                remote_hosts: log_db_err(
-                                    "load_remote_hosts",
-                                    db.load_remote_hosts(),
-                                )
-                                .unwrap_or_default(),
-                                remote_projects: log_db_err(
-                                    "load_remote_projects",
-                                    db.load_remote_projects(),
-                                )
-                                .unwrap_or_default(),
-                            };
-                            let _ = reply.send(snapshot);
-                        }
-                        DbCmd::SavePanels(panels) => {
-                            log_db_err("save_panels", db.save_panels(&panels));
-                        }
-                        DbCmd::SaveAppSettingsJson(json) => {
-                            log_db_err("save_app_settings_json", db.save_app_settings_json(&json));
-                        }
-                        DbCmd::SaveAgentSetting { key, value } => {
-                            log_db_err("save_agent_setting", db.save_agent_setting(&key, &value));
-                        }
-                        DbCmd::SaveRecentProjects(paths) => {
-                            log_db_err("save_recent_projects", db.save_recent_projects(&paths));
-                        }
-                        DbCmd::SaveRecentProjectMru(keys) => {
-                            log_db_err(
-                                "save_recent_project_mru",
-                                db.save_recent_project_mru(&keys),
-                            );
-                        }
-                        DbCmd::SaveCurrentProject(path) => {
-                            log_db_err("save_current_project", db.save_current_project(&path));
-                        }
-                        DbCmd::SaveWindowBounds(bounds) => {
-                            log_db_err("save_window_bounds", db.save_window_bounds(bounds));
-                        }
-                        DbCmd::UpsertRemoteHost(host) => {
-                            log_db_err("upsert_remote_host", db.upsert_remote_host(&host));
-                        }
-                        DbCmd::DeleteRemoteHost(id) => {
-                            log_db_err("delete_remote_host", db.delete_remote_host(&id));
-                        }
-                        DbCmd::UpsertRemoteProject(project) => {
-                            log_db_err("upsert_remote_project", db.upsert_remote_project(&project));
-                        }
-                        DbCmd::DeleteRemoteProject(id) => {
-                            log_db_err("delete_remote_project", db.delete_remote_project(&id));
-                        }
-                        DbCmd::Flush(reply) => {
-                            let _ = reply.send(());
-                        }
+                                .unwrap_or_default();
+                                let _ = reply.send(snippets);
+                            }
+                            DbCmd::LoadStartup(reply) => {
+                                let snapshot = StartupSnapshot {
+                                    app_settings_json: log_db_err(
+                                        "load_app_settings_json",
+                                        db.load_app_settings_json(),
+                                    )
+                                    .flatten(),
+                                    panels: log_db_err("load_panels", db.load_panels()).flatten(),
+                                    window_bounds: log_db_err(
+                                        "load_window_bounds",
+                                        db.load_window_bounds(),
+                                    )
+                                    .flatten(),
+                                    agent_settings: log_db_err(
+                                        "load_agent_settings",
+                                        db.load_agent_settings(),
+                                    )
+                                    .unwrap_or_default(),
+                                    recent_projects: log_db_err(
+                                        "load_recent_projects",
+                                        db.load_recent_projects(),
+                                    )
+                                    .unwrap_or_default(),
+                                    recent_project_mru: log_db_err(
+                                        "load_recent_project_mru",
+                                        db.load_recent_project_mru(),
+                                    )
+                                    .unwrap_or_default(),
+                                    current_project: log_db_err(
+                                        "load_current_project",
+                                        db.load_current_project(),
+                                    )
+                                    .flatten(),
+                                    remote_hosts: log_db_err(
+                                        "load_remote_hosts",
+                                        db.load_remote_hosts(),
+                                    )
+                                    .unwrap_or_default(),
+                                    remote_projects: log_db_err(
+                                        "load_remote_projects",
+                                        db.load_remote_projects(),
+                                    )
+                                    .unwrap_or_default(),
+                                };
+                                let _ = reply.send(snapshot);
+                            }
+                            DbCmd::SavePanels(panels) => {
+                                log_db_err("save_panels", db.save_panels(&panels));
+                            }
+                            DbCmd::SaveAppSettingsJson(json) => {
+                                log_db_err(
+                                    "save_app_settings_json",
+                                    db.save_app_settings_json(&json),
+                                );
+                            }
+                            DbCmd::SaveAgentSetting { key, value } => {
+                                log_db_err(
+                                    "save_agent_setting",
+                                    db.save_agent_setting(&key, &value),
+                                );
+                            }
+                            DbCmd::SaveRecentProjects(paths) => {
+                                log_db_err("save_recent_projects", db.save_recent_projects(&paths));
+                            }
+                            DbCmd::SaveRecentProjectMru(keys) => {
+                                log_db_err(
+                                    "save_recent_project_mru",
+                                    db.save_recent_project_mru(&keys),
+                                );
+                            }
+                            DbCmd::SaveCurrentProject(path) => {
+                                log_db_err("save_current_project", db.save_current_project(&path));
+                            }
+                            DbCmd::SaveWindowBounds(bounds) => {
+                                log_db_err("save_window_bounds", db.save_window_bounds(bounds));
+                            }
+                            DbCmd::UpsertRemoteHost(host) => {
+                                log_db_err("upsert_remote_host", db.upsert_remote_host(&host));
+                            }
+                            DbCmd::DeleteRemoteHost(id) => {
+                                log_db_err("delete_remote_host", db.delete_remote_host(&id));
+                            }
+                            DbCmd::UpsertRemoteProject(project) => {
+                                log_db_err(
+                                    "upsert_remote_project",
+                                    db.upsert_remote_project(&project),
+                                );
+                            }
+                            DbCmd::DeleteRemoteProject(id) => {
+                                log_db_err("delete_remote_project", db.delete_remote_project(&id));
+                            }
+                            DbCmd::Flush(reply) => {
+                                let _ = reply.send(());
+                            }
+                        },
                     }
                 }
             });
         if spawn_res.is_err() {
-            // If thread creation fails, dropping `rx` makes callers degrade cleanly to no-op/empty.
+            // If thread creation fails, mark closed so callers degrade cleanly to no-op/empty.
+            let mut guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
         }
-        Self { tx }
+        Self {
+            handle: Arc::new(DbQueueHandle { shared }),
+        }
+    }
+
+    fn enqueue(&self, cmd: DbCmd) -> bool {
+        let mut guard = self
+            .handle
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return false;
+        }
+        guard.ops.push_back(cmd);
+        self.handle.shared.notify.notify_one();
+        true
     }
 
     /// Loads startup settings, workspace panels, window bounds, and project metadata once.
     pub fn load_startup_snapshot(&self) -> StartupSnapshot {
         let (reply, rx) = mpsc::sync_channel(1);
-        if self.tx.send(DbCmd::LoadStartup(reply)).is_err() {
+        if !self.enqueue(DbCmd::LoadStartup(reply)) {
             return StartupSnapshot::default();
         }
         rx.recv().unwrap_or_default()
     }
 
     pub fn save_panels(&self, panels: &[SavedPanel; 3]) {
-        let _ = self.tx.send(DbCmd::SavePanels(*panels));
+        let _ = self.enqueue(DbCmd::SavePanels(*panels));
     }
 
     pub fn save_app_settings_json(&self, json: String) {
-        let _ = self.tx.send(DbCmd::SaveAppSettingsJson(json));
+        let _ = self.enqueue(DbCmd::SaveAppSettingsJson(json));
     }
 
     pub fn save_agent_setting(&self, key: String, value: String) {
-        let _ = self.tx.send(DbCmd::SaveAgentSetting { key, value });
+        let _ = self.enqueue(DbCmd::SaveAgentSetting { key, value });
     }
 
     pub fn save_recent_projects(&self, paths: Vec<String>) {
-        let _ = self.tx.send(DbCmd::SaveRecentProjects(paths));
+        let _ = self.enqueue(DbCmd::SaveRecentProjects(paths));
     }
 
     pub fn save_recent_project_mru(&self, keys: Vec<String>) {
-        let _ = self.tx.send(DbCmd::SaveRecentProjectMru(keys));
+        let _ = self.enqueue(DbCmd::SaveRecentProjectMru(keys));
     }
 
     pub fn save_current_project(&self, path: String) {
-        let _ = self.tx.send(DbCmd::SaveCurrentProject(path));
+        let _ = self.enqueue(DbCmd::SaveCurrentProject(path));
     }
 
     pub fn save_window_bounds(&self, bounds: SavedWindowBounds) {
-        let _ = self.tx.send(DbCmd::SaveWindowBounds(bounds));
+        let _ = self.enqueue(DbCmd::SaveWindowBounds(bounds));
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn upsert_agent_session(&self, session: SavedAgentSession) {
-        let _ = self.tx.send(DbCmd::UpsertSession(session));
+        let id = session.id.clone();
+        self.enqueue_upsert(id, PendingUpsert::Raw(Box::new(session)));
+    }
+
+    pub fn upsert_agent_session_payload(
+        &self,
+        meta: SavedAgentSession,
+        session: PersistedChatSession,
+        tool_blobs: Vec<PreparedToolBlob>,
+    ) {
+        let id = meta.id.clone();
+        self.enqueue_upsert(
+            id,
+            PendingUpsert::Structured(Box::new(StructuredUpsert {
+                meta,
+                session,
+                tool_blobs,
+            })),
+        );
+    }
+
+    fn enqueue_upsert(&self, id: String, payload: PendingUpsert) {
+        let replaced = {
+            let mut guard = self
+                .handle
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (replaced, should_notify) = guard.enqueue_upsert(id, payload);
+            if should_notify {
+                self.handle.shared.notify.notify_one();
+            }
+            replaced
+        };
+        drop(replaced);
+    }
+
+    pub fn rename_agent_session(&self, id: String, title: String) {
+        let mut guard = self
+            .handle
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return;
+        }
+        if let Some((_, pending)) = guard.pending_upserts.get_mut(&id) {
+            match pending {
+                PendingUpsert::Raw(session) => {
+                    session.title.clone_from(&title);
+                    session.custom_title = Some(title.clone());
+                }
+                PendingUpsert::Structured(structured) => {
+                    structured.meta.title.clone_from(&title);
+                    structured.meta.custom_title = Some(title.clone());
+                }
+            }
+        }
+        guard.ops.push_back(DbCmd::RenameSession { id, title });
+        self.handle.shared.notify.notify_one();
     }
 
     pub fn delete_agent_session(&self, id: String) {
-        let _ = self.tx.send(DbCmd::DeleteSession(id));
+        let dropped = {
+            let mut guard = self
+                .handle
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closed {
+                return;
+            }
+            let dropped = guard.pending_upserts.remove(&id);
+            guard.ops.push_back(DbCmd::DeleteSession(id));
+            self.handle.shared.notify.notify_one();
+            dropped
+        };
+        drop(dropped);
     }
 
     pub fn load_agent_sessions(&self, cwds: &[String]) -> Vec<SavedAgentSession> {
         let (reply, rx) = mpsc::sync_channel(1);
-        if self
-            .tx
-            .send(DbCmd::LoadSessions {
-                cwds: cwds.to_vec(),
-                reply,
-            })
-            .is_err()
-        {
+        if !self.enqueue(DbCmd::LoadSessions {
+            cwds: cwds.to_vec(),
+            reply,
+        }) {
             return Vec::new();
         }
         rx.recv().unwrap_or_default()
@@ -1023,14 +1361,10 @@ impl AppDatabase {
 
     pub fn load_agent_session_by_id(&self, id: &str) -> Option<SavedAgentSession> {
         let (reply, rx) = mpsc::sync_channel(1);
-        if self
-            .tx
-            .send(DbCmd::LoadSessionById {
-                id: id.to_string(),
-                reply,
-            })
-            .is_err()
-        {
+        if !self.enqueue(DbCmd::LoadSessionById {
+            id: id.to_string(),
+            reply,
+        }) {
             return None;
         }
         rx.recv().ok().flatten()
@@ -1038,14 +1372,21 @@ impl AppDatabase {
 
     pub fn load_agent_session_items(&self, id: &str) -> Option<String> {
         let (reply, rx) = mpsc::sync_channel(1);
-        if self
-            .tx
-            .send(DbCmd::LoadSessionItems {
-                id: id.to_string(),
-                reply,
-            })
-            .is_err()
-        {
+        if !self.enqueue(DbCmd::LoadSessionItems {
+            id: id.to_string(),
+            reply,
+        }) {
+            return None;
+        }
+        rx.recv().ok().flatten()
+    }
+
+    pub fn load_agent_tool_blob(&self, hash: &str) -> Option<String> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if !self.enqueue(DbCmd::LoadToolBlob {
+            hash: hash.to_string(),
+            reply,
+        }) {
             return None;
         }
         rx.recv().ok().flatten()
@@ -1057,65 +1398,282 @@ impl AppDatabase {
         query_lower: &str,
     ) -> Vec<(String, String)> {
         let (reply, rx) = mpsc::sync_channel(1);
-        if self
-            .tx
-            .send(DbCmd::SearchSnippets {
-                cwds: cwds.to_vec(),
-                query_lower: query_lower.to_string(),
-                reply,
-            })
-            .is_err()
-        {
+        if !self.enqueue(DbCmd::SearchSnippets {
+            cwds: cwds.to_vec(),
+            query_lower: query_lower.to_string(),
+            reply,
+        }) {
             return Vec::new();
         }
         rx.recv().unwrap_or_default()
     }
 
     pub fn upsert_remote_host(&self, host: RemoteHostRecord) {
-        let _ = self.tx.send(DbCmd::UpsertRemoteHost(host));
+        let _ = self.enqueue(DbCmd::UpsertRemoteHost(host));
     }
 
     pub fn delete_remote_host(&self, id: String) {
-        let _ = self.tx.send(DbCmd::DeleteRemoteHost(id));
+        let _ = self.enqueue(DbCmd::DeleteRemoteHost(id));
     }
 
     pub fn upsert_remote_project(&self, project: RemoteProjectRecord) {
-        let _ = self.tx.send(DbCmd::UpsertRemoteProject(project));
+        let _ = self.enqueue(DbCmd::UpsertRemoteProject(project));
     }
 
     pub fn delete_remote_project(&self, id: String) {
-        let _ = self.tx.send(DbCmd::DeleteRemoteProject(id));
+        let _ = self.enqueue(DbCmd::DeleteRemoteProject(id));
     }
 
     /// Blocks until every previously queued write has been committed to SQLite.
     pub fn flush(&self) {
         let (reply, rx) = mpsc::sync_channel(1);
-        if self.tx.send(DbCmd::Flush(reply)).is_ok() {
+        if self.enqueue(DbCmd::Flush(reply)) {
             let _ = rx.recv();
         }
     }
+}
+
+#[derive(Deserialize)]
+struct OffloadedToolDetailOnly {
+    #[serde(default)]
+    detail: String,
+}
+
+fn extract_detail_text_from_blob_json(json: &str) -> String {
+    serde_json::from_str::<OffloadedToolDetailOnly>(json)
+        .map_or_default(|b| b.detail.trim().to_string())
+}
+
+fn append_trimmed_search_part(out: &mut String, text: &str) {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+    }
+}
+
+fn load_session_refs(tx: &Transaction<'_>, sql: &str, session_id: &str) -> Result<HashSet<String>> {
+    let mut stmt = tx.prepare_cached(sql)?;
+    let mut rows = stmt.query(params![session_id])?;
+    let mut existing = HashSet::new();
+    while let Some(row) = rows.next()? {
+        existing.insert(row.get(0)?);
+    }
+    Ok(existing)
+}
+
+fn write_prepared_agent_session(
+    tx: &Transaction<'_>,
+    session: &SavedAgentSession,
+    prepared: &mut PreparedSessionPayload,
+) -> Result<()> {
+    if !prepared.images.is_empty() {
+        let mut img_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO agent_session_images (hash, mime_type, data)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for (hash, mime_type, bytes) in &prepared.images {
+            img_stmt.execute(params![hash, mime_type, bytes])?;
+        }
+    }
+
+    let existing_image_refs = load_session_refs(
+        tx,
+        "SELECT image_hash FROM agent_session_image_refs WHERE session_id = ?1",
+        &session.id,
+    )?;
+    let removed_image_refs: Vec<&String> = existing_image_refs
+        .iter()
+        .filter(|h| !prepared.image_refs.contains(h.as_str()))
+        .collect();
+    if !removed_image_refs.is_empty() {
+        let mut del_ref_stmt = tx.prepare_cached(
+            "DELETE FROM agent_session_image_refs WHERE session_id = ?1 AND image_hash = ?2",
+        )?;
+        for hash in &removed_image_refs {
+            del_ref_stmt.execute(params![session.id, hash])?;
+        }
+    }
+    let mut new_image_refs = prepared
+        .image_refs
+        .iter()
+        .filter(|h| !existing_image_refs.contains(h.as_str()))
+        .peekable();
+    if new_image_refs.peek().is_some() {
+        let mut ins_ref_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO agent_session_image_refs (session_id, image_hash)
+             VALUES (?1, ?2)",
+        )?;
+        for hash in new_image_refs {
+            ins_ref_stmt.execute(params![session.id, hash])?;
+        }
+    }
+    if !removed_image_refs.is_empty() {
+        let mut prune_img_stmt = tx.prepare_cached(
+            "DELETE FROM agent_session_images
+             WHERE hash = ?1
+               AND NOT EXISTS (SELECT 1 FROM agent_session_image_refs WHERE image_hash = ?1)",
+        )?;
+        for hash in &removed_image_refs {
+            prune_img_stmt.execute(params![hash])?;
+        }
+    }
+
+    if !prepared.tool_blobs.is_empty() {
+        let mut blob_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO agent_session_tool_blobs (hash, data, detail_text)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for (hash, compressed, detail_text) in &prepared.tool_blobs {
+            blob_stmt.execute(params![hash, compressed, detail_text])?;
+        }
+    }
+
+    let existing_blob_refs = load_session_refs(
+        tx,
+        "SELECT blob_hash FROM agent_session_tool_blob_refs WHERE session_id = ?1",
+        &session.id,
+    )?;
+    let removed_blob_refs: Vec<&String> = existing_blob_refs
+        .iter()
+        .filter(|h| !prepared.tool_blob_refs.contains(h.as_str()))
+        .collect();
+    if !removed_blob_refs.is_empty() {
+        let mut del_ref_stmt = tx.prepare_cached(
+            "DELETE FROM agent_session_tool_blob_refs WHERE session_id = ?1 AND blob_hash = ?2",
+        )?;
+        for hash in &removed_blob_refs {
+            del_ref_stmt.execute(params![session.id, hash])?;
+        }
+    }
+    let mut new_blob_refs = prepared
+        .tool_blob_refs
+        .iter()
+        .filter(|h| !existing_blob_refs.contains(h.as_str()))
+        .peekable();
+    if new_blob_refs.peek().is_some() {
+        let mut ins_ref_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO agent_session_tool_blob_refs (session_id, blob_hash)
+             VALUES (?1, ?2)",
+        )?;
+        for hash in new_blob_refs {
+            ins_ref_stmt.execute(params![session.id, hash])?;
+        }
+    }
+    if !removed_blob_refs.is_empty() {
+        let mut prune_blob_stmt = tx.prepare_cached(
+            "DELETE FROM agent_session_tool_blobs
+             WHERE hash = ?1
+               AND NOT EXISTS (SELECT 1 FROM agent_session_tool_blob_refs WHERE blob_hash = ?1)",
+        )?;
+        for hash in &removed_blob_refs {
+            prune_blob_stmt.execute(params![hash])?;
+        }
+    }
+
+    if !prepared.offloaded_blob_hashes.is_empty() {
+        let mut read_stmt = tx.prepare_cached(
+            "SELECT detail_text, data FROM agent_session_tool_blobs WHERE hash = ?1",
+        )?;
+        let mut backfill_stmt: Option<rusqlite::CachedStatement<'_>> = None;
+        for hash in &prepared.offloaded_blob_hashes {
+            let mut rows = read_stmt.query(params![hash])?;
+            if let Some(row) = rows.next()? {
+                let detail_text: Option<String> = row.get(0)?;
+                if let Some(text) = detail_text {
+                    append_trimmed_search_part(&mut prepared.search_text, &text);
+                } else {
+                    let compressed: Vec<u8> = row.get(1)?;
+                    if let Ok(json) = decompress_gzip(&compressed) {
+                        let extracted = extract_detail_text_from_blob_json(&json);
+                        append_trimmed_search_part(&mut prepared.search_text, &extracted);
+                        let stmt = match backfill_stmt.as_mut() {
+                            Some(s) => s,
+                            None => backfill_stmt.insert(tx.prepare_cached(
+                                "UPDATE agent_session_tool_blobs SET detail_text = ?2 WHERE hash = ?1",
+                            )?),
+                        };
+                        let _ = stmt.execute(params![hash, extracted]);
+                    }
+                }
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO agent_sessions (
+            id, agent_id, agent_name, profile, cwd, title,
+            message_count, prompt_count, items_json, data_type, data, search_text,
+            created_at, updated_at, remote_host_id, last_seq, role_id, role_name, custom_title
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+         ON CONFLICT(id) DO UPDATE SET
+            agent_id       = excluded.agent_id,
+            agent_name     = excluded.agent_name,
+            profile        = excluded.profile,
+            cwd            = excluded.cwd,
+            title          = excluded.title,
+            message_count  = excluded.message_count,
+            prompt_count   = excluded.prompt_count,
+            items_json     = '',
+            data_type      = excluded.data_type,
+            data           = excluded.data,
+            search_text    = excluded.search_text,
+            updated_at     = excluded.updated_at,
+            remote_host_id = excluded.remote_host_id,
+            last_seq       = MAX(agent_sessions.last_seq, excluded.last_seq),
+            role_id        = excluded.role_id,
+            role_name      = excluded.role_name,
+            custom_title   = excluded.custom_title",
+        params![
+            session.id,
+            session.agent_id,
+            session.agent_name,
+            session.profile,
+            session.cwd,
+            session.title,
+            i64::try_from(session.message_count).unwrap_or(i64::MAX),
+            i64::try_from(session.prompt_count).unwrap_or(i64::MAX),
+            DATA_TYPE_GZIP,
+            prepared.compressed_json,
+            prepared.search_text,
+            session.created_at,
+            session.updated_at,
+            session.remote_host_id,
+            i64::try_from(session.last_seq).unwrap_or(i64::MAX),
+            session.role_id,
+            session.role_name,
+            session.custom_title,
+        ],
+    )?;
+    Ok(())
 }
 
 struct PreparedSessionPayload {
     compressed_json: Vec<u8>,
     search_text: String,
     images: Vec<(String, String, Vec<u8>)>,
-    image_refs: Vec<String>,
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    image_refs: HashSet<String>,
+    tool_blobs: Vec<(String, Vec<u8>, String)>,
+    tool_blob_refs: HashSet<String>,
+    offloaded_blob_hashes: HashSet<String>,
 }
 
 fn compress_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     encoder
         .write_all(bytes)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    encoder
+        .finish()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+fn compress_json_gzip<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    serde_json::to_writer(&mut encoder, value)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     encoder
         .finish()
@@ -1154,56 +1712,183 @@ fn extract_items_search_text(session: &PersistedChatSession) -> String {
     out
 }
 
-fn prepare_session_payload(items_json: &str) -> Result<PreparedSessionPayload> {
-    let Some(mut session) = PersistedChatSession::from_json(items_json) else {
+fn prepare_session_payload(conn: &Connection, items_json: &str) -> Result<PreparedSessionPayload> {
+    let Some(session) = PersistedChatSession::from_json(items_json) else {
         return Ok(PreparedSessionPayload {
             compressed_json: compress_gzip(items_json.as_bytes())?,
             search_text: items_json.to_string(),
             images: Vec::new(),
-            image_refs: Vec::new(),
+            image_refs: HashSet::new(),
+            tool_blobs: Vec::new(),
+            tool_blob_refs: HashSet::new(),
+            offloaded_blob_hashes: HashSet::new(),
         });
     };
+    prepare_session_payload_from_session(conn, session, Vec::new())
+}
 
-    let search_text = extract_items_search_text(&session);
-    let mut seen_blobs = HashSet::new();
-    let mut seen_refs = HashSet::new();
+fn prepare_session_payload_from_session(
+    conn: &Connection,
+    mut session: PersistedChatSession,
+    precomputed_tool_blobs: Vec<PreparedToolBlob>,
+) -> Result<PreparedSessionPayload> {
+    let mut search_text = extract_items_search_text(&session);
+    let precomputed_by_hash: HashMap<String, String> = precomputed_tool_blobs
+        .into_iter()
+        .map(|blob| (blob.hash, blob.json))
+        .collect();
+    let mut seen_image_blobs = HashSet::new();
+    let mut image_refs = HashSet::new();
     let mut images = Vec::new();
-    let mut image_refs = Vec::new();
+    let mut seen_tool_blobs = HashSet::new();
+    let mut indexed_precomputed_blobs = HashSet::new();
+    let mut tool_blob_refs = HashSet::new();
+    let mut tool_blobs = Vec::new();
+    let mut offloaded_blob_hashes = HashSet::new();
+    let mut image_exists_stmt =
+        conn.prepare_cached("SELECT 1 FROM agent_session_images WHERE hash = ?1")?;
+    let mut tool_blob_exists_stmt =
+        conn.prepare_cached("SELECT 1 FROM agent_session_tool_blobs WHERE hash = ?1")?;
 
-    for item in &mut session.items {
+    for item in session
+        .items
+        .iter_mut()
+        .chain(session.collapsed_groups.values_mut().flatten())
+    {
         if let Some(img) = item.as_image_mut()
             && let Some(ref mut persisted) = img.data
         {
-            if !persisted.data.is_empty()
+            if let Some(ref hash) = persisted.hash
+                && !hash.is_empty()
+                && (image_refs.contains(hash.as_str())
+                    || image_exists_stmt.exists(params![hash])?)
+            {
+                if !image_refs.contains(hash.as_str()) {
+                    image_refs.insert(hash.clone());
+                }
+                persisted.data.clear();
+            } else if let Some(raw_bytes) = img
+                .image
+                .as_ref()
+                .map(|im| im.bytes())
+                .filter(|bytes| !bytes.is_empty())
+            {
+                let hash = persisted
+                    .hash
+                    .clone()
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| sha256_hex(raw_bytes));
+                if !seen_image_blobs.contains(hash.as_str()) {
+                    seen_image_blobs.insert(hash.clone());
+                    images.push((
+                        hash.clone(),
+                        persisted.mime_type.clone(),
+                        raw_bytes.to_vec(),
+                    ));
+                }
+                if !image_refs.contains(hash.as_str()) {
+                    image_refs.insert(hash.clone());
+                }
+                persisted.hash = Some(hash);
+                persisted.data.clear();
+            } else if !persisted.data.is_empty()
                 && let Some(raw_bytes) = decode_base64(&persisted.data)
                 && !raw_bytes.is_empty()
             {
                 let hash = sha256_hex(&raw_bytes);
-                if seen_blobs.insert(hash.clone()) {
+                if !seen_image_blobs.contains(hash.as_str()) {
+                    seen_image_blobs.insert(hash.clone());
                     images.push((hash.clone(), persisted.mime_type.clone(), raw_bytes));
                 }
-                if seen_refs.insert(hash.clone()) {
-                    image_refs.push(hash.clone());
+                if !image_refs.contains(hash.as_str()) {
+                    image_refs.insert(hash.clone());
                 }
                 persisted.hash = Some(hash);
                 persisted.data.clear();
             } else if let Some(ref hash) = persisted.hash
-                && seen_refs.insert(hash.clone())
+                && !hash.is_empty()
+                && !image_refs.contains(hash.as_str())
             {
-                image_refs.push(hash.clone());
+                image_refs.insert(hash.clone());
+            }
+        } else if let Some(tool) = item.as_tool_call_mut()
+            && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+        {
+            if tool.has_loaded_body() {
+                if let Some(ref hash) = tool.body_blob
+                    && (seen_tool_blobs.contains(hash.as_str())
+                        || tool_blob_exists_stmt.exists(params![hash])?)
+                {
+                    if !tool_blob_refs.contains(hash.as_str()) {
+                        tool_blob_refs.insert(hash.clone());
+                    }
+                    tool.evict_body();
+                } else if let Some(ref hash) = tool.body_blob
+                    && let Some(json) = precomputed_by_hash.get(hash.as_str())
+                {
+                    if !seen_tool_blobs.contains(hash.as_str()) {
+                        let compressed = compress_gzip(json.as_bytes())?;
+                        let detail_text = tool.detail.trim().to_string();
+                        seen_tool_blobs.insert(hash.clone());
+                        tool_blobs.push((hash.clone(), compressed, detail_text));
+                    }
+                    if !tool_blob_refs.contains(hash.as_str()) {
+                        tool_blob_refs.insert(hash.clone());
+                    }
+                    tool.evict_body();
+                } else if let Some(prepared) = compact_and_extract_tool_blob(tool) {
+                    if !seen_tool_blobs.contains(prepared.hash.as_str())
+                        && !tool_blob_exists_stmt.exists(params![&prepared.hash])?
+                    {
+                        let compressed = compress_gzip(prepared.json.as_bytes())?;
+                        let detail_text = tool.detail.trim().to_string();
+                        seen_tool_blobs.insert(prepared.hash.clone());
+                        tool_blobs.push((prepared.hash.clone(), compressed, detail_text));
+                    }
+                    if !tool_blob_refs.contains(prepared.hash.as_str()) {
+                        tool_blob_refs.insert(prepared.hash);
+                    }
+                    tool.evict_body();
+                }
+            } else if let Some(ref hash) = tool.body_blob {
+                if let Some(json) = precomputed_by_hash.get(hash.as_str()) {
+                    let detail_text = if indexed_precomputed_blobs.contains(hash.as_str()) {
+                        None
+                    } else {
+                        let extracted = extract_detail_text_from_blob_json(json);
+                        append_trimmed_search_part(&mut search_text, &extracted);
+                        indexed_precomputed_blobs.insert(hash.clone());
+                        Some(extracted)
+                    };
+                    if !seen_tool_blobs.contains(hash.as_str())
+                        && !tool_blob_exists_stmt.exists(params![hash])?
+                    {
+                        let compressed = compress_gzip(json.as_bytes())?;
+                        let dt =
+                            detail_text.unwrap_or_else(|| extract_detail_text_from_blob_json(json));
+                        seen_tool_blobs.insert(hash.clone());
+                        tool_blobs.push((hash.clone(), compressed, dt));
+                    }
+                } else if !offloaded_blob_hashes.contains(hash.as_str()) {
+                    offloaded_blob_hashes.insert(hash.clone());
+                }
+                if !tool_blob_refs.contains(hash.as_str()) {
+                    tool_blob_refs.insert(hash.clone());
+                }
             }
         }
     }
 
-    let compact_json = serde_json::to_string(&session)
-        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-    let compressed_json = compress_gzip(compact_json.as_bytes())?;
+    let compressed_json = compress_json_gzip(&session)?;
 
     Ok(PreparedSessionPayload {
         compressed_json,
         search_text,
         images,
         image_refs,
+        tool_blobs,
+        tool_blob_refs,
+        offloaded_blob_hashes,
     })
 }
 
@@ -1218,7 +1903,11 @@ fn rehydrate_session_images(conn: &Connection, json: String) -> Result<String> {
     let mut modified = false;
     let mut stmt = conn.prepare_cached("SELECT data FROM agent_session_images WHERE hash = ?1")?;
 
-    for item in &mut session.items {
+    for item in session
+        .items
+        .iter_mut()
+        .chain(session.collapsed_groups.values_mut().flatten())
+    {
         if let Some(img) = item.as_image_mut()
             && let Some(ref mut persisted) = img.data
             && persisted.data.is_empty()
@@ -1420,6 +2109,7 @@ mod tests {
             last_seq: 0,
             role_id: Some("code-reviewer".to_string()),
             role_name: Some("Code Reviewer".to_string()),
+            custom_title: None,
         };
         let s2 = SavedAgentSession {
             id: "sess-2".to_string(),
@@ -1437,6 +2127,7 @@ mod tests {
             last_seq: 0,
             role_id: None,
             role_name: None,
+            custom_title: None,
         };
 
         db.upsert_agent_session(&s1).expect("insert s1");
@@ -1507,6 +2198,7 @@ mod tests {
             last_seq: 0,
             role_id: None,
             role_name: None,
+            custom_title: None,
         };
         db.upsert_agent_session(&sess).expect("insert");
 
@@ -1564,6 +2256,7 @@ mod tests {
             last_seq: 0,
             role_id: None,
             role_name: None,
+            custom_title: None,
         }
     }
 
@@ -1846,6 +2539,7 @@ mod tests {
             last_seq: 42,
             role_id: Some("perf-profiler".to_string()),
             role_name: Some("Performance Profiler".to_string()),
+            custom_title: None,
         };
         db.upsert_agent_session(&sess).expect("upsert");
 
@@ -1864,5 +2558,653 @@ mod tests {
             .load_agent_sessions(&["remote://host-gpu/srv/app".to_string()])
             .expect("reload");
         assert_eq!(reloaded[0].last_seq, 42);
+    }
+
+    #[test]
+    fn app_database_coalesces_burst_upserts_and_preserves_delete_order() {
+        let worker = AppDatabase::open_in_memory().expect("worker db");
+
+        // Burst of 50 updates for the same session ID must coalesce cleanly to the final snapshot.
+        for i in 0..50usize {
+            let mut sess = make_session_with_image("burst-1", &format!("snapshot-{i}"), b"img");
+            sess.updated_at = i64::try_from(1000 + i).expect("ts");
+            worker.upsert_agent_session(sess);
+        }
+        worker.flush();
+        let loaded = worker
+            .load_agent_session_items("burst-1")
+            .expect("burst session persisted");
+        assert!(loaded.contains("snapshot-49"));
+        assert!(!loaded.contains("snapshot-0"));
+
+        // Upsert -> Delete -> Upsert must preserve order and retain the post-delete session.
+        let s_old = make_session_with_image("order-1", "before-delete", b"img-a");
+        let s_new = make_session_with_image("order-1", "after-delete", b"img-b");
+        worker.upsert_agent_session(s_old);
+        worker.delete_agent_session("order-1".to_string());
+        worker.upsert_agent_session(s_new);
+        worker.flush();
+        let loaded_order = worker
+            .load_agent_session_items("order-1")
+            .expect("post-delete session must survive");
+        assert!(loaded_order.contains("after-delete"));
+        assert!(!loaded_order.contains("before-delete"));
+
+        // Upsert -> Delete must end deleted.
+        let s_drop = make_session_with_image("drop-1", "will-be-deleted", b"img-c");
+        worker.upsert_agent_session(s_drop);
+        worker.delete_agent_session("drop-1".to_string());
+        worker.flush();
+        assert!(worker.load_agent_session_items("drop-1").is_none());
+    }
+
+    #[test]
+    fn upsert_reuses_existing_image_blobs_and_restores_if_missing() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let raw = b"\x89PNG\r\n\x1a\nREUSED_BLOB_BYTES".to_vec();
+        let s1 = make_session_with_image("reuse-1", "First save", &raw);
+        db.upsert_agent_session(&s1).expect("first upsert");
+
+        // Loaded JSON contains both `hash: Some(...)` and rehydrated `data`.
+        let loaded_json = db
+            .load_agent_session_items("reuse-1")
+            .expect("load")
+            .expect("present");
+        let mut s2 = s1.clone();
+        s2.items_json = loaded_json.clone();
+        db.upsert_agent_session(&s2)
+            .expect("second upsert reuses blob");
+
+        let reloaded = db
+            .load_agent_session_items("reuse-1")
+            .expect("reload")
+            .expect("still present");
+        let parsed = PersistedChatSession::from_json(&reloaded).expect("parse");
+        let img = parsed
+            .items
+            .iter()
+            .find_map(|b| b.as_image().and_then(|i| i.data.as_ref()))
+            .expect("image data");
+        assert_eq!(img.data, encode_base64(&raw));
+
+        // If the blob row was missing despite `hash: Some(...)`, upsert falls back to base64.
+        db.conn
+            .execute("DELETE FROM agent_session_images", [])
+            .expect("wipe blobs");
+        db.upsert_agent_session(&s2)
+            .expect("upsert restores missing blob");
+        let blob_count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_session_images", [], |r| {
+                r.get(0)
+            })
+            .expect("count restored blobs");
+        assert_eq!(blob_count, 1);
+    }
+
+    #[test]
+    fn extracts_compacts_deduplicates_and_prunes_tool_blobs_including_collapsed_groups() {
+        use aera_agent_chat::{ToolBadge, ToolCallBlock, ToolDiff};
+
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let old_lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+        let mut new_lines = old_lines.clone();
+        new_lines[1] = "line 2 edited".to_string();
+        new_lines[25] = "line 26 edited".to_string();
+        let shared_diff = ToolDiff::new(
+            "src/shared.rs",
+            Some(old_lines.join("\n")),
+            new_lines.join("\n"),
+        );
+
+        let build_payload = |id: &str, group_detail: &str| {
+            let mut collapsed_groups = HashMap::new();
+            collapsed_groups.insert(
+                10,
+                vec![ChatBlockItem::tool_call(
+                    2,
+                    1,
+                    ToolCallBlock {
+                        tool_id: "collapsed-read".into(),
+                        badge: ToolBadge::Read,
+                        status: ToolStatus::Completed,
+                        title: "Read hidden.rs".into(),
+                        detail: group_detail.to_string(),
+                        diffs: Vec::new(),
+                        body_blob: None,
+                        content_revision: 0,
+                    },
+                )],
+            );
+            let session = PersistedChatSession {
+                items: vec![
+                    ChatBlockItem::tool_call(
+                        1,
+                        1,
+                        ToolCallBlock {
+                            tool_id: "edit-1".into(),
+                            badge: ToolBadge::Edit,
+                            status: ToolStatus::Completed,
+                            title: "Edit src/shared.rs".into(),
+                            detail: "top-level unique token".to_string(),
+                            diffs: vec![shared_diff.clone()],
+                            body_blob: None,
+                            content_revision: 0,
+                        },
+                    )
+                    .with_turn_bounds(true, false),
+                    ChatBlockItem::tool_group(3, 1, 10, "Worked (1 read)")
+                        .with_turn_bounds(false, true),
+                ],
+                collapsed_groups,
+                ..Default::default()
+            };
+            let meta = SavedAgentSession {
+                id: id.to_string(),
+                agent_id: "mock".to_string(),
+                agent_name: "Mock".to_string(),
+                profile: "Default".to_string(),
+                cwd: "/tmp/tool-blobs".to_string(),
+                title: "Tool blobs".to_string(),
+                message_count: 2,
+                prompt_count: 1,
+                items_json: String::new(),
+                created_at: 100,
+                updated_at: 200,
+                remote_host_id: None,
+                last_seq: 0,
+                role_id: None,
+                role_name: None,
+                custom_title: None,
+            };
+            (meta, session)
+        };
+
+        let (m1, p1) = build_payload("tb-1", "secret_collapsed_needle_alpha");
+        let (m2, p2) = build_payload("tb-2", "secret_collapsed_needle_beta");
+        db.upsert_agent_session_with_payload(&m1, p1)
+            .expect("upsert tb-1");
+        db.upsert_agent_session_with_payload(&m2, p2)
+            .expect("upsert tb-2");
+
+        // Shared top-level edit blob is deduplicated across tb-1 & tb-2 (3 unique blobs total).
+        let blob_count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_session_tool_blobs", [], |r| {
+                r.get(0)
+            })
+            .expect("count tool blobs");
+        assert_eq!(blob_count, 3);
+
+        // Loaded session JSON has offloaded bodies (empty detail/old_text/new_text) + body_blob hashes.
+        let loaded_json = db
+            .load_agent_session_items("tb-1")
+            .expect("load tb-1")
+            .expect("present");
+        let parsed = PersistedChatSession::from_json(&loaded_json).expect("parse");
+        let edit_tool = parsed.items[0].as_tool_call().expect("edit tool");
+        assert!(edit_tool.is_body_offloaded());
+        assert_eq!(edit_tool.diffs[0].added_lines, 2);
+        assert_eq!(edit_tool.diffs[0].deleted_lines, 2);
+        let edit_hash = edit_tool.body_blob.as_deref().expect("edit hash");
+        let blob_json = db
+            .load_agent_tool_blob(edit_hash)
+            .expect("load blob")
+            .expect("blob exists");
+        let body: OffloadedToolBody = serde_json::from_str(&blob_json).expect("parse blob");
+        assert_eq!(body.detail, "top-level unique token");
+        assert_eq!(body.diffs.len(), 1);
+        assert_eq!(body.diffs[0].hunks.len(), 2);
+        assert!(body.diffs[0].old_text.is_none());
+        assert_eq!(body.diffs[0].new_text, "");
+
+        // Re-saving the offloaded session preserves search_text & tool_blob_refs cleanly.
+        db.upsert_agent_session_with_payload(&m1, parsed)
+            .expect("re-upsert offloaded tb-1");
+        let hits = db
+            .search_agent_session_snippets(&[], "secret_collapsed_needle_alpha")
+            .expect("search offloaded");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "tb-1");
+
+        // Deleting tb-1 prunes its unique collapsed blob while keeping the shared edit blob.
+        db.delete_agent_session("tb-1").expect("delete tb-1");
+        let after_first: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_session_tool_blobs", [], |r| {
+                r.get(0)
+            })
+            .expect("count after first delete");
+        assert_eq!(after_first, 2);
+
+        db.delete_agent_session("tb-2").expect("delete tb-2");
+        let after_second: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_session_tool_blobs", [], |r| {
+                r.get(0)
+            })
+            .expect("count after second delete");
+        assert_eq!(after_second, 0);
+    }
+
+    #[test]
+    fn app_database_worker_loads_tool_blobs_in_fifo_order() {
+        use aera_agent_chat::{ToolBadge, ToolCallBlock};
+
+        let worker = AppDatabase::open_in_memory().expect("worker db");
+        let mut tool = ToolCallBlock {
+            tool_id: "fifo-tool".into(),
+            badge: ToolBadge::Run,
+            status: ToolStatus::Completed,
+            title: "Run cargo test".into(),
+            detail: "all tests passed".to_string(),
+            diffs: Vec::new(),
+            body_blob: None,
+            content_revision: 0,
+        };
+        let prepared = compact_and_extract_tool_blob(&mut tool).expect("hash");
+        let expected_hash = prepared.hash.clone();
+        let session = PersistedChatSession {
+            items: vec![ChatBlockItem::tool_call(1, 1, tool).with_turn_bounds(true, true)],
+            ..Default::default()
+        };
+        let meta = SavedAgentSession {
+            id: "fifo-sess".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/fifo".to_string(),
+            title: "FIFO".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 10,
+            updated_at: 20,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+        };
+        worker.upsert_agent_session_payload(meta, session, vec![prepared]);
+        // No explicit flush needed: FIFO queue serves LoadToolBlob after UpsertSession.
+        let loaded = worker
+            .load_agent_tool_blob(&expected_hash)
+            .expect("blob must be visible after queued upsert");
+        assert!(loaded.contains("all tests passed"));
+    }
+
+    #[test]
+    fn upsert_updates_search_text_when_message_count_unchanged_with_offloaded_blobs() {
+        use aera_agent_chat::{AuthorRole, TextKind, ToolBadge, ToolCallBlock};
+
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let meta = SavedAgentSession {
+            id: "search-reuse-1".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/search-reuse".to_string(),
+            title: "Search reuse".to_string(),
+            message_count: 2,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 100,
+            updated_at: 200,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+        };
+        let initial = PersistedChatSession {
+            items: vec![
+                ChatBlockItem::tool_call(
+                    1,
+                    1,
+                    ToolCallBlock {
+                        tool_id: "t1".into(),
+                        badge: ToolBadge::Run,
+                        status: ToolStatus::Completed,
+                        title: "Run cmd".into(),
+                        detail: "hidden_tool_detail_needle".to_string(),
+                        diffs: Vec::new(),
+                        body_blob: None,
+                        content_revision: 0,
+                    },
+                )
+                .with_turn_bounds(true, false),
+                ChatBlockItem::text(
+                    2,
+                    1,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    "original_alpha_phrase",
+                    None,
+                )
+                .with_turn_bounds(false, true),
+            ],
+            ..Default::default()
+        };
+        db.upsert_agent_session_with_payload(&meta, initial)
+            .expect("initial upsert");
+
+        // Reload offloaded session, update text in-place (message_count stays 2, same blob ref).
+        let loaded_json = db
+            .load_agent_session_items("search-reuse-1")
+            .expect("load")
+            .expect("present");
+        let mut updated = PersistedChatSession::from_json(&loaded_json).expect("parse");
+        assert!(
+            updated.items[0]
+                .as_tool_call()
+                .expect("tool")
+                .is_body_offloaded()
+        );
+        updated.items[1] = ChatBlockItem::text(
+            2,
+            1,
+            AuthorRole::Agent,
+            TextKind::Paragraph,
+            "updated_beta_phrase",
+            None,
+        )
+        .with_turn_bounds(false, true);
+
+        db.upsert_agent_session_with_payload(&meta, updated)
+            .expect("second upsert");
+
+        let new_hits = db
+            .search_agent_session_snippets(&[], "updated_beta_phrase")
+            .expect("search updated text");
+        assert_eq!(
+            new_hits.len(),
+            1,
+            "updated text must be indexed even when message_count is unchanged"
+        );
+        let blob_hits = db
+            .search_agent_session_snippets(&[], "hidden_tool_detail_needle")
+            .expect("search offloaded tool detail");
+        assert_eq!(blob_hits.len(), 1);
+    }
+
+    #[test]
+    fn coalesced_upsert_does_not_lose_newly_offloaded_tool_blob() {
+        use aera_agent_chat::{ToolBadge, ToolCallBlock};
+
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let mut tool = ToolCallBlock {
+            tool_id: "coalesce-tool".into(),
+            badge: ToolBadge::Run,
+            status: ToolStatus::Completed,
+            title: "Run build".into(),
+            detail: "unique_coalesced_tool_output".to_string(),
+            diffs: Vec::new(),
+            body_blob: None,
+            content_revision: 0,
+        };
+        let prepared = compact_and_extract_tool_blob(&mut tool).expect("prepared blob");
+        let hash = prepared.hash.clone();
+
+        let meta = SavedAgentSession {
+            id: "coalesce-sess".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/coalesce".to_string(),
+            title: "Coalesce".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 10,
+            updated_at: 20,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+        };
+
+        // Snapshot 1: tool still has loaded body in RAM and carries its prepared blob.
+        let session_loaded = PersistedChatSession {
+            items: vec![ChatBlockItem::tool_call(1, 1, tool.clone()).with_turn_bounds(true, true)],
+            ..Default::default()
+        };
+        // UI immediately evicts collapsed tool body from RAM; Snapshot 2 arrives before worker pops Snapshot 1.
+        tool.evict_body();
+        assert!(tool.is_body_offloaded());
+        let mut meta2 = meta.clone();
+        meta2.updated_at = 21;
+        let session_offloaded = PersistedChatSession {
+            items: vec![ChatBlockItem::tool_call(1, 1, tool).with_turn_bounds(true, true)],
+            ..Default::default()
+        };
+
+        // Deterministically coalesce Snapshot 2 over Snapshot 1 via DbQueueState::enqueue_upsert.
+        let mut state = DbQueueState {
+            closed: false,
+            next_gen: 1,
+            ops: VecDeque::new(),
+            pending_upserts: HashMap::new(),
+        };
+        let _ = state.enqueue_upsert(
+            "coalesce-sess".to_string(),
+            PendingUpsert::Structured(Box::new(StructuredUpsert {
+                meta,
+                session: session_loaded,
+                tool_blobs: vec![prepared],
+            })),
+        );
+        let _ = state.enqueue_upsert(
+            "coalesce-sess".to_string(),
+            PendingUpsert::Structured(Box::new(StructuredUpsert {
+                meta: meta2,
+                session: session_offloaded,
+                tool_blobs: Vec::new(),
+            })),
+        );
+
+        let (_, pending) = state
+            .pending_upserts
+            .remove("coalesce-sess")
+            .expect("pending upsert");
+        match pending {
+            PendingUpsert::Structured(structured) => {
+                let StructuredUpsert {
+                    meta,
+                    session,
+                    tool_blobs,
+                } = *structured;
+                db.upsert_agent_session_with_blobs(&meta, session, tool_blobs)
+                    .expect("upsert coalesced");
+            }
+            PendingUpsert::Raw(s) => {
+                db.upsert_agent_session(&s).expect("upsert raw");
+            }
+        }
+
+        let loaded_blob = db
+            .load_agent_tool_blob(&hash)
+            .expect("query tool blob")
+            .expect("coalesced upsert must not drop newly offloaded tool blob");
+        assert!(loaded_blob.contains("unique_coalesced_tool_output"));
+        let hits = db
+            .search_agent_session_snippets(&[], "unique_coalesced_tool_output")
+            .expect("search coalesced tool output");
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn tool_blob_detail_text_indexes_without_re_decompressing_and_backfills_legacy_null() {
+        use aera_agent_chat::{ToolBadge, ToolCallBlock};
+
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let meta = SavedAgentSession {
+            id: "detail-col-sess".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/detail-col".to_string(),
+            title: "Detail col".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 10,
+            updated_at: 20,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+        };
+        let session = PersistedChatSession {
+            items: vec![
+                ChatBlockItem::tool_call(
+                    1,
+                    1,
+                    ToolCallBlock {
+                        tool_id: "t-detail".into(),
+                        badge: ToolBadge::Run,
+                        status: ToolStatus::Completed,
+                        title: "Run".into(),
+                        detail: "  indexed_detail_token  ".to_string(),
+                        diffs: Vec::new(),
+                        body_blob: None,
+                        content_revision: 0,
+                    },
+                )
+                .with_turn_bounds(true, true),
+            ],
+            ..Default::default()
+        };
+        db.upsert_agent_session_with_payload(&meta, session)
+            .expect("initial upsert");
+
+        let (hash, stored_detail): (String, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT hash, detail_text FROM agent_session_tool_blobs LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("select detail_text");
+        assert_eq!(stored_detail.as_deref(), Some("indexed_detail_token"));
+
+        // Simulate a legacy row whose `detail_text` is NULL and verify re-save backfills it.
+        db.conn
+            .execute(
+                "UPDATE agent_session_tool_blobs SET detail_text = NULL WHERE hash = ?1",
+                params![&hash],
+            )
+            .expect("clear detail_text");
+        let loaded_json = db
+            .load_agent_session_items("detail-col-sess")
+            .expect("load")
+            .expect("present");
+        let reloaded = PersistedChatSession::from_json(&loaded_json).expect("parse");
+        db.upsert_agent_session_with_payload(&meta, reloaded)
+            .expect("re-upsert legacy row");
+        let backfilled: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT detail_text FROM agent_session_tool_blobs WHERE hash = ?1",
+                params![&hash],
+                |r| r.get(0),
+            )
+            .expect("select backfilled");
+        assert_eq!(backfilled.as_deref(), Some("indexed_detail_token"));
+    }
+
+    #[test]
+    fn upsert_recovers_missing_image_blob_from_in_memory_gpui_image() {
+        use std::sync::Arc;
+
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let raw = b"\x89PNG\r\n\x1a\nIN_MEM_RECOVERY_BYTES".to_vec();
+        let hash = sha256_hex(&raw);
+        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, raw.clone()));
+        let meta = SavedAgentSession {
+            id: "img-recover-sess".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/img-recover".to_string(),
+            title: "Img recover".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 10,
+            updated_at: 20,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+        };
+        let session = PersistedChatSession {
+            items: vec![
+                ChatBlockItem::image(
+                    1,
+                    1,
+                    aera_agent_chat::AuthorRole::User,
+                    aera_agent_chat::ImageBlock {
+                        image: Some(gpui_img),
+                        size: Some((10, 10)),
+                        data: Some(PersistedImage {
+                            data: String::new(),
+                            mime_type: "image/png".to_string(),
+                            hash: Some(hash),
+                        }),
+                        zoom: None,
+                    },
+                )
+                .with_turn_bounds(true, true),
+            ],
+            ..Default::default()
+        };
+
+        db.upsert_agent_session_with_payload(&meta, session)
+            .expect("upsert from in-memory gpui::Image");
+        let loaded = db
+            .load_agent_session_items("img-recover-sess")
+            .expect("load")
+            .expect("present");
+        let parsed = PersistedChatSession::from_json(&loaded).expect("parse");
+        let img = parsed.items[0]
+            .as_image()
+            .and_then(|i| i.data.as_ref())
+            .expect("image data");
+        assert_eq!(img.data, encode_base64(&raw));
+    }
+
+    #[test]
+    fn renames_agent_session_and_updates_pending_upserts() {
+        let worker = AppDatabase::open_in_memory().expect("worker db");
+        let meta = SavedAgentSession {
+            id: "rename-sess-1".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/rename".to_string(),
+            title: "Original prompt".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 10,
+            updated_at: 20,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+        };
+        worker.upsert_agent_session(meta);
+        worker.rename_agent_session("rename-sess-1".to_string(), "Custom Task Name".to_string());
+        let loaded = worker
+            .load_agent_session_by_id("rename-sess-1")
+            .expect("renamed session must exist");
+        assert_eq!(loaded.title, "Custom Task Name");
+        assert_eq!(loaded.custom_title.as_deref(), Some("Custom Task Name"));
+        assert_eq!(loaded.updated_at, 20);
     }
 }

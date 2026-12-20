@@ -2238,6 +2238,7 @@ mod tests {
                             last_seq: 4,
                             role_id: None,
                             role_name: None,
+                            custom_title: None,
                         },
                         window,
                         cx,

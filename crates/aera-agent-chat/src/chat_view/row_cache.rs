@@ -223,6 +223,8 @@ pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
             hash_str_identity(&mut h, &tc.detail);
             hash_usize(&mut h, tc.diffs.as_ptr() as usize);
             hash_usize(&mut h, tc.diffs.len());
+            hash_bool(&mut h, tc.body_blob.is_some());
+            hash_bool(&mut h, tc.has_loaded_body());
         }
         BlockPayload::Thought(th) => {
             hash_u64(&mut h, 5);
@@ -673,9 +675,9 @@ impl ChatView {
         if kind == BlockKind::ToolGroup && self.model.is_tool_group_active(item.group_id) {
             return false;
         }
-        if item
-            .as_tool_call()
-            .is_some_and(|tc| tc.status == ToolStatus::InProgress)
+        if item.as_tool_call().is_some_and(|tc| {
+            tc.status == ToolStatus::InProgress || (item.expanded && tc.is_body_offloaded())
+        }) || (item.expanded && self.tool_blobs.in_flight.contains_key(&item.id))
         {
             return false;
         }
@@ -685,16 +687,11 @@ impl ChatView {
         if kind == BlockKind::Image && self.inline_image_zoom_pill_visible(item.id) {
             return false;
         }
-        if !self.queue.inline_quote_drafts.is_empty()
-            && self
-                .queue
-                .inline_quote_drafts
-                .iter()
-                .any(|d| d.multibuffer.is_none() && d.terminal.is_none() && d.item_id == item.id)
-        {
-            return false;
-        }
-        true
+        !self
+            .queue
+            .inline_quote_drafts
+            .iter()
+            .any(|d| d.multibuffer.is_none() && d.terminal.is_none() && d.item_id == item.id)
     }
 
     fn wrap_row_with_live_aura(
@@ -1012,6 +1009,7 @@ mod tests {
             title: "Read Cargo.toml".into(),
             detail: "ok".to_string(),
             diffs: Vec::new(),
+            body_blob: None,
             content_revision: 1,
         }));
         let fp4 = item_render_fingerprint(&item);

@@ -1525,8 +1525,12 @@ impl AgentPanel {
                 let saved_meta = store.saved_session_meta(&info.session_id);
                 let (agent_name, profile_opt) = store.resolve_remote_agent_label(info);
                 let profile = profile_opt.unwrap_or_else(|| "Default".to_string());
-                let title = saved_meta
-                    .and_then(|m| crate::model::clean_saved_session_title(&m.title))
+                let title = store
+                    .custom_title_for(&info.session_id)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        saved_meta.and_then(|m| crate::model::clean_saved_session_title(&m.title))
+                    })
                     .unwrap_or_else(|| format!("{agent_name} · {short_id}"));
                 let role_name = saved_meta.and_then(|m| m.role_name.clone());
                 let msg_count = saved_meta.map_or(0, |m| m.message_count);

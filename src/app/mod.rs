@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aera_agent_chat::{
-    AgentPanel, AgentSessionStore, ChatTheme, OpenedTerminalInlineQuote, SavedAgentSession,
+    AgentPanel, AgentSessionStore, ChatTheme, OpenedTerminalInlineQuote,
     SessionPersistenceCallbacks, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
     WorktreeOption,
 };
@@ -629,8 +629,10 @@ impl AeraApp {
             let db_for_load = session_db_for_store.clone();
             let db_for_by_id = session_db_for_store.clone();
             let db_for_items = session_db_for_store.clone();
+            let db_for_tool_blob = session_db_for_store.clone();
             let db_for_search = session_db_for_store.clone();
             let db_for_save = session_db_for_store.clone();
+            let db_for_rename = session_db_for_store.clone();
             let db_for_delete = session_db_for_store;
             store.set_saved_session_by_id_loader(move |id| {
                 db_for_by_id
@@ -649,14 +651,28 @@ impl AeraApp {
                             .as_ref()
                             .and_then(|db| db.load_agent_session_items(id))
                     }),
+                    load_tool_blob: Arc::new(move |hash| {
+                        db_for_tool_blob
+                            .as_ref()
+                            .and_then(|db| db.load_agent_tool_blob(hash))
+                    }),
                     search_snippets: Arc::new(move |cwds, query| {
                         db_for_search
                             .as_ref()
                             .map_or_default(|db| db.search_agent_session_snippets(cwds, query))
                     }),
-                    save: Arc::new(move |session: &SavedAgentSession| {
+                    save: Arc::new(move |payload: aera_agent_chat::SessionSavePayload| {
                         if let Some(db) = db_for_save.as_ref() {
-                            db.upsert_agent_session(session.clone());
+                            db.upsert_agent_session_payload(
+                                payload.meta,
+                                payload.session,
+                                payload.tool_blobs,
+                            );
+                        }
+                    }),
+                    rename: Arc::new(move |id: &str, title: &str| {
+                        if let Some(db) = db_for_rename.as_ref() {
+                            db.rename_agent_session(id.to_string(), title.to_string());
                         }
                     }),
                     delete: Arc::new(move |id: &str| {
@@ -843,6 +859,13 @@ impl AeraApp {
 
         let projects_search_input = cx.new(|cx| TextInput::new("Filter projects & agents...", cx));
         observe_text_notify(&projects_search_input, cx);
+
+        let projects_rename_input =
+            cx.new(|cx| TextInput::new("Session name...", cx).with_compact(true));
+        cx.subscribe(&projects_rename_input, |this, _, _: &SubmitPrompt, cx| {
+            this.commit_project_session_rename(cx);
+        })
+        .detach();
 
         let history_search_input =
             cx.new(|cx| TextInput::new("Filter commits (message, author, hash)...", cx));
@@ -1179,7 +1202,7 @@ impl AeraApp {
                 reload_in_flight: false,
                 reload_pending: false,
             },
-            projects_panel: ProjectsPanelState::new(projects_search_input),
+            projects_panel: ProjectsPanelState::new(projects_search_input, projects_rename_input),
             repo_watcher,
             watcher_task,
             #[cfg(test)]
@@ -1470,6 +1493,15 @@ impl AeraApp {
             },
             projects_panel: ProjectsPanelState::new(
                 cx.new(|cx| TextInput::new("Filter projects & agents...", cx)),
+                {
+                    let rename_input =
+                        cx.new(|cx| TextInput::new("Session name...", cx).with_compact(true));
+                    cx.subscribe(&rename_input, |this, _, _: &SubmitPrompt, cx| {
+                        this.commit_project_session_rename(cx);
+                    })
+                    .detach();
+                    rename_input
+                },
             ),
             repo_watcher: None,
             watcher_task: None,
@@ -1960,6 +1992,18 @@ impl Render for AeraApp {
                         cx.stop_propagation();
                     } else if this.projects_panel.context_menu.is_some() {
                         this.close_project_session_context_menu(cx);
+                        cx.stop_propagation();
+                    } else if this.projects_panel.renaming_target.is_some() {
+                        let had_focus = this
+                            .projects_panel
+                            .rename_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        this.cancel_project_session_rename(cx);
+                        if had_focus {
+                            window.focus(&this.focus_handle, cx);
+                        }
                         cx.stop_propagation();
                     } else if this.history.context_menu.is_some() {
                         this.close_commit_context_menu(cx);

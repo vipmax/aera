@@ -400,7 +400,15 @@ mod tests {
         let render_cache = ChatRenderCache {
             tool_multibuffers: RefCell::new(BTreeMap::new()),
             tool_multibuffer_subs: RefCell::new(BTreeMap::new()),
+            tool_multibuffer_last_used: RefCell::new(HashMap::new()),
+            tool_multibuffer_clock: Cell::new(0),
+            pending_tool_mb_prune: Cell::new(false),
+            last_pruned_tool_mb_vis: Cell::new((0, 0, 0, 0)),
+            last_pruned_image_state: Cell::new((0, 0, 0, 0)),
             tool_mb_theme: Arc::new(tool_multibuffer_theme(&ChatTheme::vesper())),
+            inline_images: Rc::new(RefCell::new(
+                crate::inline_image::BoundedInlineImageCache::new(),
+            )),
             text: RefCell::new(BoundedBlockCache::new()),
             code: RefCell::new(BoundedBlockCache::new()),
             table: RefCell::new(BoundedBlockCache::new()),

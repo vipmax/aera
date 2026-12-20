@@ -24,18 +24,20 @@ impl ChatView {
     }
 
     pub(crate) fn request_review_diffs_for_item(&mut self, item_id: u64, cx: &mut Context<Self>) {
-        let Some((turn_id, diffs)) = self
-            .model
-            .items
-            .iter()
-            .find(|b| b.id == item_id)
-            .and_then(|b| b.as_tool_call().map(|t| (b.turn_id, t.diffs.clone())))
-        else {
+        let Some((turn_id, _, tool)) = self.model.find_tool_call_by_id(item_id) else {
             return;
         };
-        if diffs.is_empty() {
+        if tool.diffs.is_empty() {
             return;
         }
+        if tool.is_body_offloaded() {
+            if let Some(hash) = tool.body_blob.clone() {
+                self.ensure_tool_blob_loaded(item_id, hash, true, cx);
+                cx.notify();
+            }
+            return;
+        }
+        let diffs = tool.diffs.clone();
         let turn_label = self.model.preceding_user_turn_text(turn_id);
         cx.emit(ReviewDiffsRequested {
             diffs,
@@ -108,7 +110,7 @@ impl ChatView {
             _ => (t.purple_bg, t.purple),
         };
         let has_diffs = !tool.diffs.is_empty();
-        let has_body = has_diffs || !tool.detail.is_empty();
+        let has_body = tool.has_body();
         let (added_lines, deleted_lines) =
             tool.diffs.iter().fold((0usize, 0usize), |(a, d), diff| {
                 (a + diff.added_lines, d + diff.deleted_lines)
@@ -140,7 +142,11 @@ impl ChatView {
             return row.into_any_element();
         }
 
-        let body = self.render_tool_multibuffer(item, cx);
+        let body = if tool.is_body_offloaded() {
+            self.render_tool_loading(item.id)
+        } else {
+            self.render_tool_multibuffer(item, cx)
+        };
 
         div()
             .w_full()
@@ -718,7 +724,12 @@ impl ChatView {
         let can_zoom_in = zoom < max_z - 0.01;
         let show_pill = self.inline_image_zoom_pill_visible(item_id);
 
-        build_inline_image_container(image.clone(), disp_w, disp_h)
+        let image_source = crate::inline_image::BoundedInlineImageCache::image_source(
+            Rc::clone(&self.render_cache.inline_images),
+            image.clone(),
+            crate::inline_image::InlineImageQuality::for_inline_zoom(zoom),
+        );
+        crate::inline_image::build_inline_image_container_with_source(image_source, disp_w, disp_h)
             .id(("chat-img", item_id))
             .on_pinch(cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
                 if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
@@ -906,10 +917,41 @@ impl ChatView {
         }
     }
 
+    fn render_tool_loading(&self, item_id: u64) -> AnyElement {
+        let label = if self.tool_blobs.in_flight.contains_key(&item_id) {
+            "Loading…"
+        } else {
+            "Payload unavailable"
+        };
+        div()
+            .w_full()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.bg)
+            .text_size(px(12.))
+            .text_color(self.theme.dim)
+            .child(label)
+            .into_any_element()
+    }
+
     fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {
         let Some(cache_key) = Self::item_multibuffer_cache_key(item) else {
             return div().into_any_element();
         };
+
+        let next_tick = self
+            .render_cache
+            .tool_multibuffer_clock
+            .get()
+            .wrapping_add(1);
+        self.render_cache.tool_multibuffer_clock.set(next_tick);
+        self.render_cache
+            .tool_multibuffer_last_used
+            .borrow_mut()
+            .insert(item.id, next_tick);
 
         let mut cache = self.render_cache.tool_multibuffers.borrow_mut();
         let (view, total_display_lines, inline_quote_lines) =
@@ -1100,8 +1142,22 @@ pub(super) fn build_diff_multibuffer(
     let mut total_added = 0usize;
     let mut total_deleted = 0usize;
     for diff in diffs {
-        let (hunks, added, deleted) =
-            aera_multibuffer::compute_diff_hunks(diff.old_text.as_deref(), &diff.new_text);
+        let (hunks, added, deleted) = if diff.hunks.is_empty() {
+            aera_multibuffer::compute_diff_hunks(diff.old_text.as_deref(), &diff.new_text)
+        } else {
+            let mut parsed = Vec::with_capacity(diff.hunks.len());
+            let mut file_added = 0usize;
+            let mut file_deleted = 0usize;
+            for th in &diff.hunks {
+                let (hunk, a, d) = th.to_diff_hunk();
+                if hunk.line_count() > 0 {
+                    file_added += a;
+                    file_deleted += d;
+                    parsed.push(hunk);
+                }
+            }
+            (parsed, file_added, file_deleted)
+        };
         total_added += added;
         total_deleted += deleted;
         let total_lines: usize = hunks
@@ -1111,7 +1167,12 @@ pub(super) fn build_diff_multibuffer(
         if total_lines == 0 {
             continue;
         }
-        let status = if diff.old_text.is_none() {
+        let is_added = if diff.hunks.is_empty() {
+            diff.old_text.is_none()
+        } else {
+            deleted == 0 && hunks.iter().all(|h| h.old_range.is_empty())
+        };
+        let status = if is_added {
             aera_multibuffer::FileDiffStatus::Added
         } else {
             aera_multibuffer::FileDiffStatus::Modified

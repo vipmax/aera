@@ -243,6 +243,7 @@ impl ChatSessionModel {
                 PromptPart::Text(text) => self.push_user_text_blocks(text, &mut ops),
                 PromptPart::Image(img) => {
                     let id = self.alloc_id();
+                    let hash = Some(super::sha256_hex(&img.bytes));
                     let item = ChatBlockItem::image(
                         id,
                         self.current_turn_id,
@@ -253,7 +254,7 @@ impl ChatSessionModel {
                             data: Some(PersistedImage {
                                 data: encode_base64(&img.bytes),
                                 mime_type: img.mime_type.to_string(),
-                                hash: None,
+                                hash,
                             }),
                             zoom: crate::inline_image::persisted_inline_zoom(img.zoom),
                         },
@@ -401,6 +402,7 @@ impl ChatSessionModel {
             false
         } else {
             tool.detail.truncate(trimmed_len);
+            tool.body_blob = None;
             tool.bump_revision();
             true
         }
@@ -778,6 +780,7 @@ impl ChatSessionModel {
             {
                 self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
                 tool.diffs = vec![diff];
+                tool.body_blob = None;
                 tool.bump_revision();
                 ops.push(ListOp::Remeasure(idx..idx + 1));
                 return ops;
@@ -794,6 +797,7 @@ impl ChatSessionModel {
                 {
                     self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
                     tool.diffs = vec![diff];
+                    tool.body_blob = None;
                     tool.bump_revision();
                     return ops;
                 }
@@ -806,6 +810,7 @@ impl ChatSessionModel {
             {
                 self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
                 tool.diffs = vec![diff];
+                tool.body_blob = None;
                 tool.bump_revision();
                 ops.push(ListOp::Remeasure(idx..idx + 1));
                 return ops;
@@ -821,6 +826,7 @@ impl ChatSessionModel {
                 {
                     self.pending_edit_snapshots.remove(tool.tool_id.as_ref());
                     tool.diffs = vec![diff];
+                    tool.body_blob = None;
                     tool.bump_revision();
                     return ops;
                 }
@@ -961,9 +967,11 @@ impl ChatSessionModel {
             }
             if !detail.is_empty() {
                 tool.detail = detail.to_string();
+                tool.body_blob = None;
             }
             if tool.diffs.is_empty() && !tool_diffs.is_empty() {
                 tool.diffs = tool_diffs.to_vec();
+                tool.body_blob = None;
             }
             tool.bump_revision();
             true
@@ -1048,6 +1056,7 @@ impl ChatSessionModel {
                             tool.title = title.into_boxed_str();
                             self.active_thought_title_locked = locked;
                         }
+                        tool.body_blob = None;
                         tool.bump_revision();
                         true
                     };
@@ -1095,6 +1104,7 @@ impl ChatSessionModel {
                             title: title.into_boxed_str(),
                             detail,
                             diffs: Vec::new(),
+                            body_blob: None,
                             content_revision: 0,
                         },
                     );
@@ -1361,6 +1371,7 @@ impl ChatSessionModel {
                         title: resolved_title.into_boxed_str(),
                         detail,
                         diffs: tool_diffs,
+                        body_blob: None,
                         content_revision: 0,
                     },
                 );

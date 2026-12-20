@@ -484,6 +484,7 @@ fn compact_tool_row_falls_back_to_detail_when_persisted_search_title_is_empty(
                     title: "".into(),
                     detail: "### Overview: Automated GUI App Demo Recording\nMore text".to_string(),
                     diffs: Vec::new(),
+                    body_blob: None,
                     content_revision: 0,
                 },
             );
@@ -535,6 +536,7 @@ fn build_review_display_map_splits_distant_edits_and_collapses_gap() {
         path: "src/app/projects_panel.rs".to_string(),
         old_text: Some(old),
         new_text: new,
+        hunks: Vec::new(),
         added_lines: 2,
         deleted_lines: 2,
     }];

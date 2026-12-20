@@ -5,9 +5,7 @@ use std::rc::Rc;
 use gpui::{HighlightStyle, StyledText, pulsating_between};
 
 use crate::aura::{AURA_BREATHE_DURATION_MS, synced_pulse_element};
-use crate::inline_image::{
-    build_inline_image_container, compute_inline_zoom_bounds, sanitized_inline_zoom,
-};
+use crate::inline_image::{compute_inline_zoom_bounds, sanitized_inline_zoom};
 use crate::markdown::{
     ParsedBlockKind, parse_markdown_inline_with_links_streaming_themed, split_user_markdown_blocks,
 };
@@ -262,7 +260,9 @@ impl ChatView {
         }
 
         if !main_parts.is_empty() {
+            let inline_cache = Rc::clone(&self.render_cache.inline_images);
             self.input_state.update(cx, |state, cx| {
+                state.transfer_cached_images_into(&inline_cache, cx);
                 state.set_value("", cx);
             });
         }
@@ -564,6 +564,10 @@ impl ChatView {
         let was_at_bottom = self.is_at_bottom();
         while !self.queue.queued_prompts.is_empty() {
             let next = self.queue.queued_prompts.remove(0);
+            let inline_cache = Rc::clone(&self.render_cache.inline_images);
+            next.input.update(cx, |state, cx| {
+                state.transfer_cached_images_into(&inline_cache, cx);
+            });
             let next_focus = next.input.focus_handle(cx);
             let parts = next.parts(cx);
             if parts.is_empty() {
@@ -623,6 +627,10 @@ impl ChatView {
             return;
         }
         let item = self.queue.queued_prompts.remove(ix);
+        let inline_cache = Rc::clone(&self.render_cache.inline_images);
+        item.input.update(cx, |state, cx| {
+            state.transfer_cached_images_into(&inline_cache, cx);
+        });
         let item_focus = item.input.focus_handle(cx);
         if self.dispatch_prompt_parts(parts, true, cx) {
             self.scroll.pending_restore_focus_from.push(item_focus);
@@ -1167,8 +1175,13 @@ impl ChatView {
                                                                     .round()
                                                                     .max(1.0);
                                                             }
-                                                            build_inline_image_container(
+                                                            let image_source = crate::inline_image::BoundedInlineImageCache::image_source(
+                                                                Rc::clone(&self.render_cache.inline_images),
                                                                 image.clone(),
+                                                                crate::inline_image::InlineImageQuality::for_inline_zoom(clamped_zoom),
+                                                            );
+                                                            crate::inline_image::build_inline_image_container_with_source(
+                                                                image_source,
                                                                 disp_w,
                                                                 disp_h,
                                                             )

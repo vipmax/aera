@@ -407,6 +407,7 @@ fn build_hunk_from_group(
     input: &InternedInput<&str>,
     group: &[imara_diff::Hunk],
     prefix_lines: usize,
+    with_word_diffs: bool,
 ) -> (DiffHunk, usize, usize) {
     let (ctx_start_old, ctx_start_new, ctx_end_old, ctx_end_new) =
         group_context_bounds(input, group);
@@ -479,7 +480,9 @@ fn build_hunk_from_group(
         cur_new += 1;
     }
 
-    process_word_diffs_flat(&flat_text, &mut metas);
+    if with_word_diffs {
+        process_word_diffs_flat(&flat_text, &mut metas);
+    }
     let hunk = DiffHunk::from_flat(
         (prefix_lines + ctx_start_old + 1)..(prefix_lines + ctx_end_old + 1),
         (prefix_lines + ctx_start_new + 1)..(prefix_lines + ctx_end_new + 1),
@@ -489,9 +492,11 @@ fn build_hunk_from_group(
     (hunk, added, deleted)
 }
 
-/// Computes separate unified [`DiffHunk`]s (with 3 lines of context around each change group,
-/// hiding longer unchanged gaps between distant edits), plus total `(added, deleted)` counts.
-pub fn compute_diff_hunks(old_text: Option<&str>, new_text: &str) -> (Vec<DiffHunk>, usize, usize) {
+fn compute_diff_hunks_impl(
+    old_text: Option<&str>,
+    new_text: &str,
+    with_word_diffs: bool,
+) -> (Vec<DiffHunk>, usize, usize) {
     let Some(old_str) = old_text else {
         let mut flat_text = String::with_capacity(new_text.len());
         let mut metas = Vec::new();
@@ -544,8 +549,12 @@ pub fn compute_diff_hunks(old_text: Option<&str>, new_text: &str) -> (Vec<DiffHu
     let mut group_start = 0usize;
     while group_start < raw_hunks.len() {
         let group_end = next_hunk_group_end(&raw_hunks, group_start);
-        let (hunk, added, deleted) =
-            build_hunk_from_group(&input, &raw_hunks[group_start..group_end], prefix_lines);
+        let (hunk, added, deleted) = build_hunk_from_group(
+            &input,
+            &raw_hunks[group_start..group_end],
+            prefix_lines,
+            with_word_diffs,
+        );
         total_added += added;
         total_deleted += deleted;
         result.push(hunk);
@@ -553,6 +562,22 @@ pub fn compute_diff_hunks(old_text: Option<&str>, new_text: &str) -> (Vec<DiffHu
     }
 
     (result, total_added, total_deleted)
+}
+
+/// Computes separate unified [`DiffHunk`]s (with 3 lines of context around each change group,
+/// hiding longer unchanged gaps between distant edits), plus total `(added, deleted)` counts.
+pub fn compute_diff_hunks(old_text: Option<&str>, new_text: &str) -> (Vec<DiffHunk>, usize, usize) {
+    compute_diff_hunks_impl(old_text, new_text, true)
+}
+
+/// Computes separate unified [`DiffHunk`]s without word-level diff highlights.
+/// Faster and avoids word-diff allocations when only line text and line numbers are needed
+/// (e.g. compacting diffs for persistence).
+pub fn compute_diff_hunks_plain(
+    old_text: Option<&str>,
+    new_text: &str,
+) -> (Vec<DiffHunk>, usize, usize) {
+    compute_diff_hunks_impl(old_text, new_text, false)
 }
 
 /// Computes a unified [`DiffHunk`] with word-level diff highlights and `(added, deleted)` counts.
@@ -595,7 +620,7 @@ pub fn compute_diff_hunk(old_text: Option<&str>, new_text: &str) -> (DiffHunk, u
         return (DiffHunk::empty(), 0, 0);
     }
 
-    build_hunk_from_group(&input, &hunks, prefix_lines)
+    build_hunk_from_group(&input, &hunks, prefix_lines, true)
 }
 
 #[cfg(test)]

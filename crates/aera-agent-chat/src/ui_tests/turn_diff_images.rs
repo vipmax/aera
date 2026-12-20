@@ -3310,6 +3310,7 @@ fn test_think_tool_call_and_thought_block_render_in_multibuffer(cx: &mut TestApp
                     title: "Inspecting diff".into(),
                     detail: "Line one of reasoning\nLine two of reasoning".to_string(),
                     diffs: Vec::new(),
+                    body_blob: None,
                     content_revision: 1,
                 },
             )

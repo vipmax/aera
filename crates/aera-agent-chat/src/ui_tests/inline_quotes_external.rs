@@ -35,6 +35,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
                         Some("fn demo() {\n    let a = 1;\n    let b = 2;\n}".to_string()),
                         "fn demo() {\n    let a = 10;\n    let b = 20;\n}".to_string(),
                     )],
+                    body_blob: None,
                     content_revision: 0,
                 },
             )
@@ -193,6 +194,7 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
                         None,
                         "pub fn hello() {\n    println!(\"hi\");\n}".to_string(),
                     )],
+                    body_blob: None,
                     content_revision: 0,
                 },
             )

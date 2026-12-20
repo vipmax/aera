@@ -33,7 +33,14 @@ fn cached_home_dir() -> Option<&'static str> {
 pub(crate) struct ProjectSessionContextMenu {
     pub(crate) project_kind: Arc<ProjectNodeKind>,
     pub(crate) target: ProjectAgentTarget,
+    pub(crate) current_title: SharedString,
     pub(crate) position: gpui::Point<gpui::Pixels>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectSessionRenameTarget {
+    Running(usize),
+    Persistent(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,11 +75,14 @@ pub(crate) struct ProjectsPanelState {
     pub(crate) ui_revision: u64,
     pub(crate) tree_cache: Option<ProjectsTreeCache>,
     pub(crate) context_menu: Option<ProjectSessionContextMenu>,
+    pub(crate) renaming_target: Option<ProjectSessionRenameTarget>,
+    pub(crate) rename_input: Entity<TextInput>,
+    pub(crate) rename_focus_sub: Option<gpui::Subscription>,
     pub(crate) scroll_handle: gpui::ScrollHandle,
 }
 
 impl ProjectsPanelState {
-    pub(crate) fn new(search_input: Entity<TextInput>) -> Self {
+    pub(crate) fn new(search_input: Entity<TextInput>, rename_input: Entity<TextInput>) -> Self {
         Self {
             search_open: false,
             search_input,
@@ -88,6 +98,9 @@ impl ProjectsPanelState {
             ui_revision: 0,
             tree_cache: None,
             context_menu: None,
+            renaming_target: None,
+            rename_input,
+            rename_focus_sub: None,
             scroll_handle: gpui::ScrollHandle::new(),
         }
     }
@@ -826,6 +839,7 @@ impl AeraApp {
         &mut self,
         project_kind: Arc<ProjectNodeKind>,
         target: ProjectAgentTarget,
+        current_title: SharedString,
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
@@ -834,6 +848,7 @@ impl AeraApp {
         self.projects_panel.context_menu = Some(ProjectSessionContextMenu {
             project_kind,
             target,
+            current_title,
             position,
         });
         cx.notify();
@@ -841,6 +856,135 @@ impl AeraApp {
 
     pub(crate) fn close_project_session_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.projects_panel.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn is_project_session_renaming(&self, target: &ProjectAgentTarget) -> bool {
+        match (&self.projects_panel.renaming_target, target) {
+            (Some(ProjectSessionRenameTarget::Running(a)), ProjectAgentTarget::Running(b)) => {
+                a == b
+            }
+            (
+                Some(ProjectSessionRenameTarget::Persistent(a)),
+                ProjectAgentTarget::RemoteLive(info),
+            ) => a == &info.session_id,
+            (Some(ProjectSessionRenameTarget::Persistent(a)), ProjectAgentTarget::Saved(saved)) => {
+                a == &saved.id
+            }
+            _ => false,
+        }
+    }
+
+    fn update_cached_saved_session_title(
+        &mut self,
+        persistent_id: &str,
+        new_title: &str,
+        cx: &App,
+    ) {
+        if let Some(entry) = self
+            .projects_panel
+            .saved_sessions_cache
+            .iter_mut()
+            .find(|s| s.id == persistent_id)
+        {
+            entry.title = new_title.to_string();
+            entry.custom_title = Some(new_title.to_string());
+            self.projects_panel.saved_cache_revision =
+                self.projects_panel.saved_cache_revision.wrapping_add(1);
+        }
+        self.projects_panel.last_observed_saved_revision =
+            self.agent_store.read(cx).saved_sessions_revision();
+    }
+
+    pub(super) fn begin_project_session_rename(
+        &mut self,
+        target: ProjectAgentTarget,
+        initial_title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.context_menu = None;
+        if self.projects_panel.renaming_target.is_some() {
+            self.commit_project_session_rename(cx);
+        }
+        let rename_target = match target {
+            ProjectAgentTarget::Running(id) => ProjectSessionRenameTarget::Running(id),
+            ProjectAgentTarget::RemoteLive(info) => {
+                ProjectSessionRenameTarget::Persistent(info.session_id.clone())
+            }
+            ProjectAgentTarget::Saved(saved) => {
+                ProjectSessionRenameTarget::Persistent(saved.id.clone())
+            }
+        };
+        self.projects_panel.rename_input.update(cx, |input, cx| {
+            input.set_value(initial_title, cx);
+            input.select_all_text(cx);
+        });
+        self.projects_panel.renaming_target = Some(rename_target);
+        let focus = self.projects_panel.rename_input.focus_handle(cx);
+        self.projects_panel.rename_focus_sub =
+            Some(cx.on_focus_out(&focus, window, |this, _, _, cx| {
+                this.projects_panel.rename_focus_sub = None;
+                if this.projects_panel.renaming_target.is_some() {
+                    this.commit_project_session_rename(cx);
+                }
+            }));
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn commit_project_session_rename(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.rename_focus_sub = None;
+        let Some(target) = self.projects_panel.renaming_target.take() else {
+            return;
+        };
+        let new_title = self
+            .projects_panel
+            .rename_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if new_title.is_empty() {
+            cx.notify();
+            return;
+        }
+        match target {
+            ProjectSessionRenameTarget::Running(session_id) => {
+                let persistent_id = self
+                    .agent_store
+                    .read(cx)
+                    .get(session_id)
+                    .and_then(|s| s.persistent_id.clone());
+                let renamed = self.agent_store.update(cx, |store, cx| {
+                    store.rename_session(session_id, &new_title, cx)
+                });
+                if renamed {
+                    if let Some(pid) = persistent_id {
+                        self.update_cached_saved_session_title(&pid, &new_title, cx);
+                    }
+                    self.projects_panel.ui_revision =
+                        self.projects_panel.ui_revision.wrapping_add(1);
+                }
+            }
+            ProjectSessionRenameTarget::Persistent(id) => {
+                let renamed = self.agent_store.update(cx, |store, cx| {
+                    store.rename_session_by_persistent_id(&id, &new_title, cx)
+                });
+                if renamed {
+                    self.update_cached_saved_session_title(&id, &new_title, cx);
+                    self.projects_panel.ui_revision =
+                        self.projects_panel.ui_revision.wrapping_add(1);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_project_session_rename(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.rename_focus_sub = None;
+        if self.projects_panel.renaming_target.take().is_some() {
             cx.notify();
         }
     }
@@ -1267,8 +1411,10 @@ impl AeraApp {
                 .or_else(|| store_ref.saved_session_meta(&info.session_id));
             let (agent_name, profile) =
                 store_ref.resolve_remote_agent_label_with_meta(info, saved_meta);
-            let title = saved_meta
-                .and_then(|m| clean_saved_session_title(&m.title))
+            let title = store_ref
+                .custom_title_for(&info.session_id)
+                .map(str::to_string)
+                .or_else(|| saved_meta.and_then(|m| clean_saved_session_title(&m.title)))
                 .unwrap_or_else(|| {
                     let short_id: String = info.session_id.chars().take(8).collect();
                     format!("{agent_name} · {short_id}")
@@ -1956,8 +2102,10 @@ impl AeraApp {
         let status_label = item.status.badge_label();
         let target = item.target.clone();
         let target_for_menu = item.target.clone();
+        let title_for_menu = item.title.clone();
         let kind_for_open = Arc::clone(project_kind);
         let kind_for_menu = Arc::clone(project_kind);
+        let is_renaming = self.is_project_session_renaming(&item.target);
         let is_active_in_agent_panel = match item.target {
             ProjectAgentTarget::Running(sid) => active_agent_sessions.contains(&Some(sid)),
             _ => false,
@@ -1984,6 +2132,10 @@ impl AeraApp {
             .gap(px(6.0))
             .cursor(CursorStyle::PointingHand)
             .on_click(cx.listener(move |this, _, window, cx| {
+                if is_renaming {
+                    this.commit_project_session_rename(cx);
+                    return;
+                }
                 this.open_project_agent_session(&kind_for_open, target.clone(), window, cx);
             }))
             .on_mouse_down(
@@ -1993,6 +2145,7 @@ impl AeraApp {
                     this.open_project_session_context_menu(
                         Arc::clone(&kind_for_menu),
                         target_for_menu.clone(),
+                        title_for_menu.clone(),
                         ev.position,
                         cx,
                     );
@@ -2018,7 +2171,31 @@ impl AeraApp {
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
-                            .child(
+                            .child(if is_renaming {
+                                div()
+                                    .id(("project-session-rename", row_id))
+                                    .debug_selector(move || {
+                                        format!("project-session-rename-{row_id}")
+                                    })
+                                    .w_full()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.row_alt_bg())
+                                    .border_1()
+                                    .border_color(theme.accent.alpha(0.65))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(self.projects_panel.rename_input.clone())
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .text_xs()
                                     .font_weight(if item.status.is_live() {
@@ -2034,8 +2211,9 @@ impl AeraApp {
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
-                                    .child(item.title.clone()),
-                            )
+                                    .child(item.title.clone())
+                                    .into_any_element()
+                            })
                             .child(if let Some(role_name) = item.role_name.clone() {
                                 let agent_part = if let Some(prof) = item.profile.as_deref() {
                                     format!("{} ({prof})", item.agent_name)
@@ -2165,6 +2343,7 @@ impl AeraApp {
         let danger_color = theme.diff_deleted_gutter;
         let position = menu.position;
         let project_kind = menu.project_kind.clone();
+        let rename_title = menu.current_title.clone();
 
         let menu_item =
             |id: &'static str,
@@ -2222,6 +2401,7 @@ impl AeraApp {
                     (copy_id, remote_kill)
                 };
                 let open_kind = project_kind;
+                let rename_title = rename_title.clone();
                 card = card
                     .child(menu_item(
                         "project-ctx-open-session",
@@ -2231,6 +2411,19 @@ impl AeraApp {
                             this.open_project_agent_session(
                                 &open_kind,
                                 ProjectAgentTarget::Running(session_id),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "project-ctx-rename-session",
+                        "Rename Session",
+                        theme.foreground,
+                        Box::new(move |this, window, cx| {
+                            this.begin_project_session_rename(
+                                ProjectAgentTarget::Running(session_id),
+                                &rename_title,
                                 window,
                                 cx,
                             );
@@ -2273,10 +2466,12 @@ impl AeraApp {
             }
             ProjectAgentTarget::RemoteLive(info) => {
                 let info_for_open = info.clone();
+                let info_for_rename = info.clone();
                 let open_kind = project_kind;
                 let copy_id = info.session_id.clone();
                 let host_id = info.host_id.clone();
                 let remote_sid = info.session_id.clone();
+                let rename_title = rename_title.clone();
                 card = card
                     .child(menu_item(
                         "project-ctx-attach-remote-session",
@@ -2286,6 +2481,19 @@ impl AeraApp {
                             this.open_project_agent_session(
                                 &open_kind,
                                 ProjectAgentTarget::RemoteLive(info_for_open.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "project-ctx-rename-session",
+                        "Rename Session",
+                        theme.foreground,
+                        Box::new(move |this, window, cx| {
+                            this.begin_project_session_rename(
+                                ProjectAgentTarget::RemoteLive(info_for_rename.clone()),
+                                &rename_title,
                                 window,
                                 cx,
                             );
@@ -2315,9 +2523,11 @@ impl AeraApp {
             }
             ProjectAgentTarget::Saved(saved) => {
                 let saved_for_open = saved.clone();
+                let saved_for_rename = saved.clone();
                 let open_kind = project_kind;
                 let copy_id = saved.id.clone();
                 let delete_id = saved.id.clone();
+                let rename_title = rename_title.clone();
                 card = card
                     .child(menu_item(
                         "project-ctx-open-session",
@@ -2327,6 +2537,19 @@ impl AeraApp {
                             this.open_project_agent_session(
                                 &open_kind,
                                 ProjectAgentTarget::Saved(saved_for_open.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "project-ctx-rename-session",
+                        "Rename Session",
+                        theme.foreground,
+                        Box::new(move |this, window, cx| {
+                            this.begin_project_session_rename(
+                                ProjectAgentTarget::Saved(saved_for_rename.clone()),
+                                &rename_title,
                                 window,
                                 cx,
                             );
@@ -2616,6 +2839,7 @@ mod tests {
             last_seq: 1,
             role_id: None,
             role_name: None,
+            custom_title: None,
         }
     }
 

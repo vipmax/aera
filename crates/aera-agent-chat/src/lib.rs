@@ -41,11 +41,11 @@ pub use acp_client::{
 };
 pub use acp_registry::{ACPRegistryAgentEntry, InstalledAgent};
 pub use agent_panel::{
-    AgentPanel, AgentSession, AgentSessionStore, ManageRolesRequested, ProjectOption,
-    ProjectSelectionRequested, RemoteActiveSessionInfo, RemoteAgentContext,
+    AgentPanel, AgentSession, AgentSessionStore, LoadToolBlobFn, ManageRolesRequested,
+    ProjectOption, ProjectSelectionRequested, RemoteActiveSessionInfo, RemoteAgentContext,
     RemoteSessionKillRequested, RemoteSessionLiveStatus, RemoteSessionsRefreshRequested,
-    SavedAgentSession, SessionPersistenceCallbacks, WorkInTarget, WorktreeOption,
-    format_relative_time, format_relative_time_at,
+    SavedAgentSession, SessionPersistenceCallbacks, SessionSavePayload, WorkInTarget,
+    WorktreeOption, format_relative_time, format_relative_time_at,
 };
 pub use aura::{AURA_BREATHE_DURATION_MS, next_synced_pulse_delta};
 pub use blocks_ui::build_review_display_map;
@@ -69,10 +69,11 @@ pub use image_viewer::{
 };
 pub use model::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue, ImageBlock,
-    PersistedChatSession, PersistedImage, PlanBlock, SavedEditedFilesTurn, SavedUserCheckpoint,
-    SessionConfigOption, TextKind, ThoughtBlock, ToolBadge, ToolCallBlock, ToolDiff, ToolStatus,
-    clean_saved_session_title, clean_saved_session_title_str, decode_base64, encode_base64,
-    extract_search_snippet,
+    OffloadedToolBody, PersistedChatSession, PersistedImage, PlanBlock, PreparedToolBlob,
+    SavedEditedFilesTurn, SavedUserCheckpoint, SessionConfigOption, TextKind, ThoughtBlock,
+    ToolBadge, ToolCallBlock, ToolDiff, ToolDiffHunk, ToolStatus, clean_saved_session_title,
+    clean_saved_session_title_str, compact_and_extract_tool_blob, decode_base64, encode_base64,
+    extract_search_snippet, sha256_hex, snippet_from_text,
 };
 pub use quote::{OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks};
 pub use roles::{
