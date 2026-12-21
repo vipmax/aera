@@ -4,26 +4,54 @@ set shell := ["zsh", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# Run aera with release optimizations and debug symbols for tracing.
+# Run aera quickly for local development (incremental dev build with optimized dependencies).
 dev:
+    @just _run-app dev
+
+# Run aera with release optimizations and debug symbols for Instruments profiling.
+profile:
+    @just _run-app profiling
+
+# Run all workspace tests quickly (uses cargo-nextest if installed, otherwise skips empty doctests).
+test *args:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        cargo nextest run --workspace --locked {{args}}
+    else
+        cargo test --workspace --locked --lib --bins --tests {{args}}
+    fi
+
+[private]
+_run-app profile="dev":
     #!/usr/bin/env zsh
     set -euo pipefail
 
-    cargo build --profile profiling
-
     target_dir="${CARGO_TARGET_DIR:-target}"
-    bin="$target_dir/profiling/aera"
-    app_dir="$target_dir/profiling/Aera.app"
+    if [[ "{{profile}}" == "dev" ]]; then
+        cargo build
+        profile_dir="debug"
+    else
+        cargo build --profile "{{profile}}"
+        profile_dir="{{profile}}"
+    fi
+
+    bin="$target_dir/$profile_dir/aera"
+    app_dir="$target_dir/$profile_dir/Aera.app"
     contents_dir="$app_dir/Contents"
     macos_dir="$contents_dir/MacOS"
     resources_dir="$contents_dir/Resources"
 
     mkdir -p "$macos_dir" "$resources_dir"
-    rm -f "$macos_dir/aera" "$resources_dir/AppIcon.icns"
+    rm -f "$macos_dir/aera"
     cp -c "$bin" "$macos_dir/aera" 2>/dev/null || cp "$bin" "$macos_dir/aera"
     chmod 755 "$macos_dir/aera"
-    cp -c "assets/AppIcon.icns" "$resources_dir/AppIcon.icns" 2>/dev/null || cp "assets/AppIcon.icns" "$resources_dir/AppIcon.icns"
-    printf 'APPL????' > "$contents_dir/PkgInfo"
+    if [[ ! -f "$resources_dir/AppIcon.icns" || "assets/AppIcon.icns" -nt "$resources_dir/AppIcon.icns" ]]; then
+        cp -c "assets/AppIcon.icns" "$resources_dir/AppIcon.icns" 2>/dev/null || cp "assets/AppIcon.icns" "$resources_dir/AppIcon.icns"
+    fi
+    if [[ ! -f "$contents_dir/PkgInfo" ]]; then
+        printf 'APPL????' > "$contents_dir/PkgInfo"
+    fi
 
     version="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
     version="${version:-0.0.0}"
@@ -66,7 +94,7 @@ dev:
     EOF
 
     plutil -lint "$contents_dir/Info.plist" >/dev/null
-    codesign --force --deep --sign "-" "$app_dir"
+    codesign --force --sign "-" "$app_dir"
     touch "$app_dir"
     RUST_BACKTRACE=1 exec "$macos_dir/aera"
 
@@ -266,12 +294,12 @@ trace duration="20s" template="Time Profiler":
     set -euo pipefail
     app_pid="$(pgrep -n -x aera || true)"
     if [[ -z "$app_pid" ]]; then
-        printf 'No running aera process found. Run: just dev\n' >&2
+        printf 'No running aera process found. Run: just profile\n' >&2
         exit 1
     fi
     app_cmd="$(ps -p "$app_pid" -o args= 2>/dev/null || true)"
     if [[ "$app_cmd" == *"/target/release/aera"* ]]; then
-        printf 'Warning: attached to stripped release binary (%s); function names may be missing. Prefer: just dev\n' "$app_cmd" >&2
+        printf 'Warning: attached to stripped release binary (%s); function names may be missing. Prefer: just profile\n' "$app_cmd" >&2
     fi
     mkdir -p tmp/traces
     trace_file="tmp/traces/aera-trace-$(date +%Y%m%d-%H%M%S).trace"

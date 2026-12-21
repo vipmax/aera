@@ -146,6 +146,7 @@ unreadable_literal = "allow"
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+opt-level = 2
 debug = false
 
 [profile.release]
@@ -164,3 +165,6 @@ opt-level = 3
 inherits = "release"
 debug = "line-tables-only"
 strip = false
+
+[profile.profiling.package."*"]
+debug = false
