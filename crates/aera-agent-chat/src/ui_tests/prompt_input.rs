@@ -122,6 +122,41 @@ fn test_prompt_input_keyboard_editing_word_ops_and_unicode_emoji(cx: &mut TestAp
         assert_eq!(inp.value(), "");
         assert_eq!(inp.core.selected_range, 0..0);
     });
+
+    // DeleteToLineStart (Cmd+Backspace on macOS) deletes to start of current line, then joins lines.
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("первая строка\nвторая строка", cx);
+        });
+    });
+    #[cfg(target_os = "macos")]
+    {
+        cx.simulate_keystrokes("cmd-backspace");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "первая строка\n"
+        );
+        cx.simulate_keystrokes("cmd-backspace");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "первая строка"
+        );
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "первая строка\n"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::text_input::DeleteToLineStart), cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "первая строка\n"
+        );
+    }
 }
 
 #[gpui::test]

@@ -468,10 +468,17 @@ impl BlockViewState {
                         let start = self.line_start_at(self.cursor_pos);
                         #[cfg(not(target_os = "macos"))]
                         let start = self.prev_word_boundary(self.cursor_pos);
-                        if start < self.cursor_pos {
+                        let target = if start < self.cursor_pos {
+                            start
+                        } else if self.cursor_pos > 0 {
+                            self.prev_char_boundary(self.cursor_pos)
+                        } else {
+                            self.cursor_pos
+                        };
+                        if target < self.cursor_pos {
                             self.push_undo();
-                            self.input_text.drain(start..self.cursor_pos);
-                            self.cursor_pos = start;
+                            self.input_text.drain(target..self.cursor_pos);
+                            self.cursor_pos = target;
                             self.goal_col = None;
                             self.refresh_completions(session);
                         }

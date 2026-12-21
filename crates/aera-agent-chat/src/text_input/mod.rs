@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub use aera_ui::text_input::{
-    Backspace, Copy, Cut, Delete, DeleteToNextWord, DeleteToPrevWord, Down, End, Home, Left,
-    MoveToNextWord, MoveToPrevWord, Newline, Paste, Redo, Right, SelectAll, SelectLeft,
+    Backspace, Copy, Cut, Delete, DeleteToLineStart, DeleteToNextWord, DeleteToPrevWord, Down, End,
+    Home, Left, MoveToNextWord, MoveToPrevWord, Newline, Paste, Redo, Right, SelectAll, SelectLeft,
     SelectRight, SelectToNextWord, SelectToPrevWord, Submit, SubmitPrompt, Undo, Up,
 };
 use aera_ui::text_input::{
@@ -1045,6 +1045,30 @@ impl PromptInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    fn delete_to_line_start(
+        &mut self,
+        _: &DeleteToLineStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core.selected_range.is_empty() {
+            let cursor = self.core.cursor_offset();
+            if cursor == 0 {
+                return;
+            }
+            let line_start = self.core.content[..cursor]
+                .rfind('\n')
+                .map_or(0, |idx| idx + 1);
+            let target = if line_start < cursor {
+                line_start
+            } else {
+                self.core.prev_boundary(cursor)
+            };
+            self.select_to(target, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
     fn restore_images_from_history(&mut self, mut images: Vec<InlineImage>, cx: &mut App) {
         for restored in &mut images {
             if let Some(live) = self.images.iter().find(|cur| cur.id == restored.id) {
@@ -1617,6 +1641,7 @@ impl Render for PromptInput {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_to_prev_word))
             .on_action(cx.listener(Self::delete_to_next_word))
+            .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::move_to_prev_word))

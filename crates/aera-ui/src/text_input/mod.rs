@@ -76,6 +76,7 @@ actions!(
         Delete,
         DeleteToPrevWord,
         DeleteToNextWord,
+        DeleteToLineStart,
         Left,
         Right,
         MoveToPrevWord,
@@ -131,6 +132,7 @@ pub fn bind_keys_for_context(cx: &mut App, key_context: &'static str) {
     cx.bind_keys([
         KeyBinding::new("alt-backspace", DeleteToPrevWord, Some(key_context)),
         KeyBinding::new("alt-delete", DeleteToNextWord, Some(key_context)),
+        KeyBinding::new("cmd-backspace", DeleteToLineStart, Some(key_context)),
         KeyBinding::new("alt-left", MoveToPrevWord, Some(key_context)),
         KeyBinding::new("alt-right", MoveToNextWord, Some(key_context)),
         KeyBinding::new("alt-shift-left", SelectToPrevWord, Some(key_context)),
@@ -1502,6 +1504,30 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    fn delete_to_line_start(
+        &mut self,
+        _: &DeleteToLineStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core.selected_range.is_empty() {
+            let cursor = self.core.cursor_offset();
+            if cursor == 0 {
+                return;
+            }
+            let line_start = self.core.content[..cursor]
+                .rfind('\n')
+                .map_or(0, |idx| idx + 1);
+            let target = if line_start < cursor {
+                line_start
+            } else {
+                self.core.prev_boundary(cursor)
+            };
+            self.select_to(target, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         if self.core.undo(()).is_some() {
             cx.notify();
@@ -1880,6 +1906,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_to_prev_word))
             .on_action(cx.listener(Self::delete_to_next_word))
+            .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::move_to_prev_word))
@@ -1999,5 +2026,66 @@ mod blink_tests {
         blink.set_visible(true);
         assert!(blink.is_visible());
         assert!(blink.should_spawn_on_render(4));
+    }
+
+    #[gpui::test]
+    fn delete_to_line_start_clears_line_joins_previous_and_supports_undo(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{DeleteToLineStart, TextInput, Undo, bind_keys};
+        use gpui::Focusable as _;
+
+        cx.update(bind_keys);
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        cx.update(|window, cx| {
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            input.update(cx, |inp, cx| inp.set_value("first line\nsecond line", cx));
+            window.draw(cx).clear(cx);
+        });
+
+        // Deletes current line up to '\n', leaving "first line\n".
+        input.update_in(cx, |inp, window, cx| {
+            inp.delete_to_line_start(&DeleteToLineStart, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "first line\n"
+        );
+
+        // At col 0 of line 2, deletes the preceding '\n'.
+        input.update_in(cx, |inp, window, cx| {
+            inp.delete_to_line_start(&DeleteToLineStart, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "first line"
+        );
+
+        // Undo restores the newline and second line.
+        input.update_in(cx, |inp, window, cx| {
+            inp.undo(&Undo, window, cx);
+            inp.undo(&Undo, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "first line\nsecond line"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            cx.simulate_keystrokes("cmd-backspace");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.value().to_string()),
+                "first line\n"
+            );
+            cx.simulate_keystrokes("cmd-backspace");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.value().to_string()),
+                "first line"
+            );
+            cx.simulate_keystrokes("cmd-backspace");
+            assert_eq!(input.read_with(cx, |inp, _| inp.value().to_string()), "");
+        }
     }
 }

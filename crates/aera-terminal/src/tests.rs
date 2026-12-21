@@ -350,6 +350,43 @@ fn interactive_key_and_mouse_encoding() {
         Some(b"\x03".as_slice())
     );
 
+    let ev_alt_bs = KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            key: "backspace".to_owned(),
+            key_char: None,
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+    assert_eq!(
+        encode_key_event(&ev_alt_bs, false).as_deref(),
+        Some(b"\x1b\x7f".as_slice())
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let ev_cmd_bs = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                key: "backspace".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            encode_key_event(&ev_cmd_bs, false).as_deref(),
+            Some(b"\x15".as_slice())
+        );
+    }
+
     let sgr_press = encode_mouse_event(
         TermMouseButton::Left,
         TermMouseEventType::Press,

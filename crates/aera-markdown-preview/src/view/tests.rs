@@ -1548,4 +1548,21 @@ fn inline_quote_code_block_lines_and_context_menu_escape(cx: &mut TestAppContext
         }
         other => panic!("expected InlineQuoteRequested, got {other:?}"),
     }
+
+    // Search bar supports word/line deletion via Alt+Backspace / Cmd+Backspace.
+    view.update_in(cx, |v, window, cx| {
+        v.open_search(window, cx);
+        v.set_search_query("alpha beta gamma".to_string(), cx);
+    });
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("alt-backspace"));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.search_query().to_string()),
+        "alpha beta "
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        cx.simulate_keystrokes("cmd-backspace");
+        assert_eq!(view.read_with(cx, |v, _| v.search_query().to_string()), "");
+    }
 }

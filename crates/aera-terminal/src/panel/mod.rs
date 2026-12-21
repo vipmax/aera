@@ -1555,6 +1555,7 @@ impl Render for TerminalPanel {
                             }
                             return;
                         }
+                        "backspace" if cfg!(target_os = "macos") => {}
                         _ => {
                             if cfg!(target_os = "macos") {
                                 return;

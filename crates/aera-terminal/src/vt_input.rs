@@ -86,8 +86,13 @@ pub fn encode_key_event(event: &KeyDownEvent, application_cursor_keys: bool) -> 
     let ks = &event.keystroke;
     let mods = &ks.modifiers;
 
-    // Let Cmd+ shortcuts be handled by the view (copy/paste/clear/etc.).
+    // Let Cmd+ shortcuts be handled by the view (copy/paste/clear/etc.), except
+    // macOS Cmd+Backspace which kills to the beginning of the line (Ctrl+U).
     if mods.platform {
+        #[cfg(target_os = "macos")]
+        if !mods.control && !mods.alt && !mods.shift && ks.key == "backspace" {
+            return Some(vec![0x15]);
+        }
         return None;
     }
 
@@ -120,7 +125,12 @@ pub fn encode_key_event(event: &KeyDownEvent, application_cursor_keys: bool) -> 
 
     match ks.key.as_str() {
         "enter" => return Some(vec![b'\r']),
-        "backspace" => return Some(vec![0x7f]),
+        "backspace" => {
+            if mods.alt {
+                return Some(vec![0x1b, 0x7f]);
+            }
+            return Some(vec![0x7f]);
+        }
         "tab" => {
             if mods.shift {
                 return Some(b"\x1b[Z".to_vec());

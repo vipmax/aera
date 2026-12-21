@@ -1126,7 +1126,8 @@ impl MarkdownPreviewView {
         cx: &mut Context<Self>,
     ) {
         let key = ev.keystroke.key.as_str();
-        if aera_ui::is_primary_modifier(&ev.keystroke.modifiers) && key.eq_ignore_ascii_case("v") {
+        let mods = &ev.keystroke.modifiers;
+        if aera_ui::is_primary_modifier(mods) && key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
@@ -1138,13 +1139,35 @@ impl MarkdownPreviewView {
             }
             return;
         }
-        if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control {
+        if key == "backspace" && aera_ui::is_primary_modifier(mods) {
+            if !self.search_query.is_empty() {
+                #[cfg(target_os = "macos")]
+                self.search_query.clear();
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let trimmed = self.search_query.trim_end();
+                    let cut = trimmed.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+                    self.search_query.truncate(cut);
+                }
+                self.recompute_search(true);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if mods.platform || mods.control {
             return;
         }
         match key {
             "backspace" => {
                 if !self.search_query.is_empty() {
-                    self.search_query.pop();
+                    if aera_ui::is_word_modifier(mods) {
+                        let trimmed = self.search_query.trim_end();
+                        let cut = trimmed.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+                        self.search_query.truncate(cut);
+                    } else {
+                        self.search_query.pop();
+                    }
                     self.recompute_search(true);
                     cx.notify();
                 }
