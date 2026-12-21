@@ -16,7 +16,11 @@ const HASH_OBJECT_CHUNK: usize = 200;
 const CAT_FILE_STDIN_BUDGET: usize = 4096;
 
 const LOG_FORMAT: &str = "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%s%x1f%b%x1f";
-const DATE_FORMAT: &str = "--date=format-local:%b %e, %Y";
+// Standard ISO C89 strftime specifiers only (`%-d` / `%e` fail in Windows CRT strftime).
+const DATE_FORMAT: &str = "--date=format:%Y-%m-%d %H:%M";
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 #[derive(Debug, Clone)]
 pub struct RemoteGitService {
@@ -915,6 +919,31 @@ fn fetch_refs_by_commit_hash(repo_root: &Path) -> HashMap<String, Vec<RemoteGitR
     result
 }
 
+fn format_git_date(raw: &str) -> String {
+    let Some((date_part, time_part)) = raw.split_once(' ') else {
+        return raw.to_owned();
+    };
+    let mut parts = date_part.split('-');
+    let (Some(year), Some(month_str), Some(day_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return raw.to_owned();
+    };
+    let Ok(month_idx) = month_str.parse::<usize>() else {
+        return raw.to_owned();
+    };
+    let Some(&month_name) = month_idx.checked_sub(1).and_then(|i| MONTH_NAMES.get(i)) else {
+        return raw.to_owned();
+    };
+    let Ok(day) = day_str.parse::<u8>() else {
+        return raw.to_owned();
+    };
+    if !(1..=31).contains(&day) || year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.to_owned();
+    }
+    format!("{day} {month_name} {year}, {time_part}")
+}
+
 fn parse_log_bytes(
     data: &[u8],
     refs_by_hash: &HashMap<String, Vec<RemoteGitRef>>,
@@ -972,9 +1001,7 @@ fn parse_commit_record(
         .trim()
         .parse::<i64>()
         .unwrap_or(0);
-    let formatted_date = String::from_utf8_lossy(formatted_date_bytes)
-        .trim()
-        .to_owned();
+    let formatted_date = format_git_date(String::from_utf8_lossy(formatted_date_bytes).trim());
 
     let summary_cow = String::from_utf8_lossy(summary_bytes);
     let summary_raw = summary_cow.trim_end_matches(['\r', '\n']);

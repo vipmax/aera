@@ -420,7 +420,11 @@ pub fn build_graph_layout(commits: Arc<[GitCommit]>, include_working_changes: bo
 }
 
 const LOG_FORMAT: &str = "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%s%x1f%b%x1f";
-const DATE_FORMAT: &str = "--date=format:%-d %b %Y, %H:%M";
+// Standard ISO C89 strftime specifiers only (`%-d` / `%e` fail in Windows CRT strftime).
+const DATE_FORMAT: &str = "--date=format:%Y-%m-%d %H:%M";
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// Reads Git commits with topology and metadata from `repo_root`.
 pub fn read_commits(repo_root: &Path, limit: usize, skip: usize) -> Vec<GitCommit> {
@@ -769,9 +773,7 @@ fn parse_commit_record(
         .trim()
         .parse::<i64>()
         .unwrap_or(0);
-    let formatted_date = String::from_utf8_lossy(formatted_date_bytes)
-        .trim()
-        .to_owned();
+    let formatted_date = format_git_date(String::from_utf8_lossy(formatted_date_bytes).trim());
 
     let summary_cow = String::from_utf8_lossy(summary_bytes);
     let summary_raw = summary_cow.trim_end_matches(['\r', '\n']);
@@ -812,6 +814,33 @@ fn parse_commit_record(
         additions,
         deletions,
     })
+}
+
+/// Formats a portable `"YYYY-MM-DD HH:MM"` date from `git log` into `"d MMM yyyy, HH:mm"`.
+/// Falls back to `raw` unchanged if it does not match the ISO pattern.
+fn format_git_date(raw: &str) -> String {
+    let Some((date_part, time_part)) = raw.split_once(' ') else {
+        return raw.to_owned();
+    };
+    let mut parts = date_part.split('-');
+    let (Some(year), Some(month_str), Some(day_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return raw.to_owned();
+    };
+    let Ok(month_idx) = month_str.parse::<usize>() else {
+        return raw.to_owned();
+    };
+    let Some(&month_name) = month_idx.checked_sub(1).and_then(|i| MONTH_NAMES.get(i)) else {
+        return raw.to_owned();
+    };
+    let Ok(day) = day_str.parse::<u8>() else {
+        return raw.to_owned();
+    };
+    if !(1..=31).contains(&day) || year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.to_owned();
+    }
+    format!("{day} {month_name} {year}, {time_part}")
 }
 
 fn parse_shortstat(text: &str) -> (usize, usize, usize) {
@@ -1105,5 +1134,64 @@ mod tests {
         let no_match =
             calculate_graph_rows_with_search(commits, "nonexistent-very-long-query", None);
         assert!(no_match.is_empty());
+    }
+
+    #[test]
+    fn formats_iso_git_dates_without_leading_zero() {
+        assert_eq!(format_git_date("2026-01-05 09:05"), "5 Jan 2026, 09:05");
+        assert_eq!(format_git_date("2023-11-14 22:13"), "14 Nov 2023, 22:13");
+        assert_eq!(format_git_date("2026-12-31 00:00"), "31 Dec 2026, 00:00");
+        assert_eq!(format_git_date("14 Nov 2023, 22:13"), "14 Nov 2023, 22:13");
+        assert_eq!(format_git_date(""), "");
+        assert!(!DATE_FORMAT.contains("%-"));
+        assert!(!DATE_FORMAT.contains("%e"));
+    }
+
+    #[test]
+    fn read_commits_works_on_real_git_repo() {
+        let unique = format!(
+            "aera-history-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let dir = std::env::temp_dir().join(unique);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let run_git = |args: &[&str]| {
+            let status = crate::git::git_command()
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_AUTHOR_DATE", "2026-01-05T09:05:00+00:00")
+                .env("GIT_COMMITTER_DATE", "2026-01-05T09:05:00+00:00")
+                .current_dir(&dir)
+                .status();
+            assert!(status.is_ok_and(|s| s.success()), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        assert!(std::fs::write(dir.join("hello.txt"), "hello\n").is_ok());
+        run_git(&["add", "hello.txt"]);
+        run_git(&["commit", "-q", "-m", "initial commit"]);
+
+        let commits = read_commits(&dir, 10, 0);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].summary, "initial commit");
+        assert_eq!(commits[0].formatted_date, "5 Jan 2026, 09:05");
+
+        let single = read_single_commit(&dir, &commits[0].hash, true);
+        assert_eq!(
+            single.as_ref().map(|c| c.hash.as_str()),
+            Some(commits[0].hash.as_str())
+        );
+
+        let found = search_commits_git(&dir, "initial", 10);
+        assert_eq!(found.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
