@@ -1056,7 +1056,7 @@ impl AeraApp {
             })
     }
 
-    pub(super) fn handle_multibuffer_inline_quote(
+    pub(crate) fn handle_multibuffer_inline_quote(
         &mut self,
         mb_view: &Entity<MultiBufferView>,
         ev: &MultiBufferEvent,
@@ -1069,7 +1069,7 @@ impl AeraApp {
         }
     }
 
-    pub(super) fn handle_multibuffer_slots_removed(&mut self, ids: &[u64], cx: &mut Context<Self>) {
+    pub(crate) fn handle_multibuffer_slots_removed(&mut self, ids: &[u64], cx: &mut Context<Self>) {
         if let Some(chat) = self.active_chat_view(cx) {
             chat.update(cx, |chat, cx| {
                 for &id in ids {
@@ -1079,7 +1079,7 @@ impl AeraApp {
         }
     }
 
-    pub(super) fn handle_multibuffer_slots_remapped(
+    pub(crate) fn handle_multibuffer_slots_remapped(
         &mut self,
         remapped: &[aera_multibuffer::RemappedInlineQuoteSlot],
         cx: &mut Context<Self>,
@@ -1609,11 +1609,12 @@ impl AeraApp {
         }
         self.file_context_menu = None;
         let idx = panel_id.index();
-        self.slots[idx].markdown_preview = None;
-        self.slots[idx].markdown_preview_generation =
-            self.slots[idx].markdown_preview_generation.wrapping_add(1);
-        if let Some(gs) = self.slots[idx].global_search.as_mut() {
+        self.clear_markdown_preview_in_panel(panel_id, cx);
+        if let Some(gs) = self.slots[idx].global_search.as_mut()
+            && gs.active
+        {
             gs.active = false;
+            self.detach_global_search_inline_quotes(panel_id, cx);
         }
         self.files.tree.selected_file_path = Some(rel_path.to_string());
         self.review_state = None;

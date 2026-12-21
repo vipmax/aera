@@ -46,11 +46,12 @@ use crate::inline_image::{
 use crate::markdown::MarkdownLink;
 use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp, ToolBadge};
 use crate::quote::{
-    InlineQuoteDraft, MultibufferQuoteTarget, OpenedTerminalInlineQuote,
-    RenderTerminalInlineQuoteSlotFn, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
-    TerminalQuoteTarget, extract_context_for_selection, format_code_location_range,
-    format_code_quote_prompt, format_inline_quote_prompt, format_terminal_quote_prompt,
-    terminal_source_label,
+    InlineQuoteDraft, MarkdownInlineQuoteRequest, MarkdownQuoteCallbacks, MarkdownQuoteTarget,
+    MultibufferQuoteTarget, OpenedMarkdownInlineQuote, OpenedTerminalInlineQuote,
+    RenderMarkdownInlineQuoteSlotFn, RenderTerminalInlineQuoteSlotFn, TerminalInlineQuoteRequest,
+    TerminalQuoteCallbacks, TerminalQuoteTarget, extract_context_for_selection,
+    format_code_location, format_code_location_range, format_code_quote_prompt,
+    format_inline_quote_prompt, format_terminal_quote_prompt, terminal_source_label,
 };
 use crate::selection::{
     ChatSelection, HighlightRun, RenderedTextBlock, ShapedTextCache, SharedHighlights, SharedLinks,

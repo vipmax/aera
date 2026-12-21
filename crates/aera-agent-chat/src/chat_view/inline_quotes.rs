@@ -253,6 +253,8 @@ impl ChatView {
                 term.start_col,
                 d.id,
             )
+        } else if let Some(ref md) = d.markdown {
+            (usize::MAX, 3, md.start_block_id, md.start_offset, 0, d.id)
         } else {
             (item_ix, 0, d.selected_range.start, 0, 0, d.id)
         }
@@ -403,6 +405,7 @@ impl ChatView {
             last_explicit_lines: initial_lines,
             multibuffer: None,
             terminal: None,
+            markdown: None,
             _subscriptions: subscriptions,
         });
 
@@ -569,6 +572,156 @@ impl ChatView {
         })
     }
 
+    pub(crate) fn make_markdown_inline_quote_render(
+        weak_chat: WeakEntity<Self>,
+        draft_id: u64,
+        slot_input: Entity<PromptInput>,
+        selected_text: &str,
+    ) -> RenderMarkdownInlineQuoteSlotFn {
+        let preview_raw = selected_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let hint_text: SharedString = if preview_raw.is_empty() {
+            "Reply to selection".into()
+        } else {
+            format!("Reply to \"{preview_raw}\"").into()
+        };
+        Arc::new(move |_window, app| {
+            let t = ChatTheme::global(app);
+            let danger_bg = t.danger_bg;
+            let danger_fg = t.danger;
+            let user_avatar = weak_chat
+                .upgrade()
+                .and_then(|c| c.read(app).avatars.user_avatar.clone());
+            let input_for_drop = slot_input.clone();
+            let weak_esc = weak_chat.clone();
+            let weak_action = weak_chat.clone();
+            let weak_close = weak_chat.clone();
+
+            div()
+                .id(("md-inline-quote-card", draft_id))
+                .w_full()
+                .pl(px(6.))
+                .pr(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(t.surface)
+                .flex()
+                .flex_row()
+                .gap(px(8.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    input_for_drop.update(cx, |inp, cx| {
+                        inp.insert_image_paths(paths, window, cx);
+                    });
+                })
+                .capture_action(move |_: &ClearSelection, window, cx| {
+                    cx.stop_propagation();
+                    let _ = weak_action.update(cx, |this, cx| {
+                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                    });
+                })
+                .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    let mods = &ev.keystroke.modifiers;
+                    if ev.keystroke.key == "escape"
+                        && !mods.platform
+                        && !mods.control
+                        && !mods.alt
+                        && !mods.shift
+                    {
+                        cx.stop_propagation();
+                        let _ = weak_esc.update(cx, |this, cx| {
+                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .w(px(3.))
+                        .self_stretch()
+                        .my(px(2.))
+                        .flex_shrink_0()
+                        .rounded(px(1.5))
+                        .bg(t.accent),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(match user_avatar {
+                                            Some(img_src) => gpui::img(img_src)
+                                                .w(px(16.))
+                                                .h(px(16.))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .into_any_element(),
+                                            None => {
+                                                crate::avatar_settings::render_default_user_avatar(
+                                                    16., &t,
+                                                )
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(aera_ui::rem_px(11.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(t.muted)
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(hint_text.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("md-iq-cancel", draft_id))
+                                        .flex_shrink_0()
+                                        .px(px(5.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .text_size(aera_ui::rem_px(12.))
+                                        .text_color(t.dim)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            let _ = weak_close.update(cx, |this, cx| {
+                                                this.dismiss_inline_quote(
+                                                    draft_id,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child("×"),
+                                ),
+                        )
+                        .child(div().w_full().min_w_0().child(slot_input.clone())),
+                )
+                .into_any_element()
+        })
+    }
+
     pub fn focus_inline_quote_slot(
         &mut self,
         slot_id: u64,
@@ -579,7 +732,11 @@ impl ChatView {
             .queue
             .inline_quote_drafts
             .iter()
-            .find(|d| d.id == slot_id && d.terminal.as_ref().is_some_and(|t| !t.detached))
+            .find(|d| {
+                d.id == slot_id
+                    && (d.terminal.as_ref().is_some_and(|t| !t.detached)
+                        || d.markdown.as_ref().is_some_and(|m| !m.detached))
+            })
             .map(|d| d.input.clone())?;
         if !initial_char.is_empty() {
             input.update(cx, |inp, cx| inp.insert_text_at_cursor(initial_char, cx));
@@ -588,6 +745,83 @@ impl ChatView {
         self.scroll.pending_focus_handle = Some(focus.clone());
         cx.notify();
         Some(focus)
+    }
+
+    pub fn open_inline_quote_from_markdown(
+        &mut self,
+        req: MarkdownInlineQuoteRequest,
+        callbacks: MarkdownQuoteCallbacks,
+        cx: &mut Context<Self>,
+    ) -> OpenedMarkdownInlineQuote {
+        let draft_id = self.queue.next_inline_quote_id;
+        self.queue.next_inline_quote_id += 1;
+
+        let (input, composer_input, subscriptions, initial_len, initial_lines) =
+            Self::create_inline_quote_inputs(
+                draft_id,
+                InlineQuoteStyle::Compact,
+                &req.initial_char,
+                cx,
+            );
+
+        let render_fn = Self::make_markdown_inline_quote_render(
+            cx.weak_entity(),
+            draft_id,
+            input.clone(),
+            &req.selected_text,
+        );
+        let focus = input.focus_handle(cx);
+        let location = format_code_location(&req.file_path, req.start_lineno, req.end_lineno);
+        let source_label: SharedString = if location.is_empty() {
+            "Markdown preview".into()
+        } else {
+            location.into()
+        };
+
+        self.queue.inline_quote_drafts.push(InlineQuoteDraft {
+            id: draft_id,
+            item_id: u64::MAX,
+            source_label,
+            selected_range: req.start_offset..req.end_offset,
+            selected_text: req.selected_text,
+            context_text: req.context_text,
+            input,
+            composer_input,
+            last_content_len: initial_len,
+            last_image_count: 0,
+            last_explicit_lines: initial_lines,
+            multibuffer: None,
+            terminal: None,
+            markdown: Some(MarkdownQuoteTarget {
+                slot_id: draft_id,
+                file_path: req.file_path,
+                start_block_id: req.start_block_id,
+                start_offset: req.start_offset,
+                start_lineno: req.start_lineno,
+                end_lineno: req.end_lineno,
+                detached: false,
+                callbacks,
+            }),
+            _subscriptions: subscriptions,
+        });
+
+        let weak_dismiss = cx.weak_entity();
+        let dismiss = Arc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = weak_dismiss.update(cx, |this, cx| {
+                this.dismiss_inline_quote(draft_id, Some(window), cx);
+            });
+        });
+
+        self.scroll.pending_focus_handle = Some(focus.clone());
+        self.remeasure_composer_row();
+        cx.notify();
+
+        OpenedMarkdownInlineQuote {
+            slot_id: draft_id,
+            focus_handle: focus,
+            render: render_fn,
+            dismiss,
+        }
     }
 
     pub fn open_inline_quote_from_terminal(
@@ -641,6 +875,7 @@ impl ChatView {
                 detached: false,
                 callbacks,
             }),
+            markdown: None,
             _subscriptions: subscriptions,
         });
 
@@ -668,6 +903,11 @@ impl ChatView {
                 && !term.detached
             {
                 (term.callbacks.remove_slot)(term.slot_id, cx);
+            }
+            if let Some(md) = draft.markdown
+                && !md.detached
+            {
+                (md.callbacks.remove_slot)(md.slot_id, cx);
             }
         }
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
@@ -810,6 +1050,7 @@ impl ChatView {
                 detached: false,
             }),
             terminal: None,
+            markdown: None,
             _subscriptions: subscriptions,
         });
 
@@ -910,6 +1151,9 @@ impl ChatView {
         if let Some(ref mut term) = d.terminal {
             term.detached = true;
         }
+        if let Some(ref mut md) = d.markdown {
+            md.detached = true;
+        }
         if old_item_id != u64::MAX {
             self.remeasure_item_by_id(old_item_id);
         }
@@ -947,6 +1191,10 @@ impl ChatView {
             (t.callbacks.remove_slot)(t.slot_id, cx);
             t.callbacks.focus_source.clone()
         });
+        let removed_md_focus = removed.markdown.as_ref().filter(|m| !m.detached).map(|m| {
+            (m.callbacks.remove_slot)(m.slot_id, cx);
+            m.callbacks.focus_source.clone()
+        });
         if removed.item_id != u64::MAX {
             self.remeasure_item_by_id(removed.item_id);
         }
@@ -972,6 +1220,8 @@ impl ChatView {
                 let focus = mb_ent.focus_handle(cx);
                 window.focus(&focus, cx);
             } else if let Some(focus_source) = removed_term_focus {
+                focus_source(window, cx);
+            } else if let Some(focus_source) = removed_md_focus {
                 focus_source(window, cx);
             } else {
                 window.focus(&self.focus_handle, cx);
@@ -1033,6 +1283,16 @@ impl ChatView {
                 format_terminal_quote_prompt(
                     &term.command,
                     &term.working_directory,
+                    &draft.context_text,
+                    &draft.selected_text,
+                    &joined_user_text,
+                )
+            } else if let Some(ref md) = draft.markdown {
+                format_code_quote_prompt(
+                    &md.file_path,
+                    None,
+                    md.start_lineno,
+                    md.end_lineno,
                     &draft.context_text,
                     &draft.selected_text,
                     &joined_user_text,

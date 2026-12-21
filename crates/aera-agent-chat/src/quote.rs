@@ -96,6 +96,66 @@ impl std::fmt::Debug for OpenedTerminalInlineQuote {
     }
 }
 
+pub type MarkdownSlotRemoveCallback = Arc<dyn Fn(u64, &mut App)>;
+pub type MarkdownFocusSourceCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(Clone)]
+pub struct MarkdownQuoteCallbacks {
+    pub remove_slot: MarkdownSlotRemoveCallback,
+    pub focus_source: MarkdownFocusSourceCallback,
+}
+
+impl std::fmt::Debug for MarkdownQuoteCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkdownQuoteCallbacks")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MarkdownQuoteTarget {
+    pub slot_id: u64,
+    pub file_path: String,
+    pub start_block_id: usize,
+    pub start_offset: usize,
+    pub start_lineno: Option<usize>,
+    pub end_lineno: Option<usize>,
+    pub detached: bool,
+    pub callbacks: MarkdownQuoteCallbacks,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownInlineQuoteRequest {
+    pub file_path: String,
+    pub start_block_id: usize,
+    pub start_offset: usize,
+    pub end_block_id: usize,
+    pub end_offset: usize,
+    pub start_lineno: Option<usize>,
+    pub end_lineno: Option<usize>,
+    pub selected_text: String,
+    pub context_text: String,
+    pub initial_char: String,
+}
+
+pub type RenderMarkdownInlineQuoteSlotFn = Arc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+pub type DismissMarkdownInlineQuoteSlotFn = Arc<dyn Fn(&mut Window, &mut App)>;
+
+pub struct OpenedMarkdownInlineQuote {
+    pub slot_id: u64,
+    pub focus_handle: FocusHandle,
+    pub render: RenderMarkdownInlineQuoteSlotFn,
+    pub dismiss: DismissMarkdownInlineQuoteSlotFn,
+}
+
+impl std::fmt::Debug for OpenedMarkdownInlineQuote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedMarkdownInlineQuote")
+            .field("slot_id", &self.slot_id)
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct InlineQuoteDraft {
     pub id: u64,
     pub item_id: u64,
@@ -110,6 +170,7 @@ pub struct InlineQuoteDraft {
     pub last_explicit_lines: usize,
     pub multibuffer: Option<MultibufferQuoteTarget>,
     pub terminal: Option<TerminalQuoteTarget>,
+    pub markdown: Option<MarkdownQuoteTarget>,
     #[allow(clippy::pub_underscore_fields)]
     pub _subscriptions: Vec<Subscription>,
 }

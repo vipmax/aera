@@ -205,7 +205,7 @@ impl AeraApp {
                 .search_input
                 .update(cx, |input, cx| input.set_value("", cx));
             self.file_context_menu = None;
-            self.clear_all_markdown_previews();
+            self.clear_all_markdown_previews(cx);
             self.commit_diff = None;
             self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
             self.history.reset();
@@ -303,7 +303,7 @@ impl AeraApp {
             .search_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.file_context_menu = None;
-        self.clear_all_markdown_previews();
+        self.clear_all_markdown_previews(cx);
         self.commit_diff = None;
         self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
         self.history.reset();

@@ -42,6 +42,25 @@ impl MultiBufferView {
         jump_to_first: bool,
         cx: &mut Context<Self>,
     ) {
+        let matches = if !self.inline_quote_slots.is_empty() && !matches.is_empty() {
+            let base_dm = self.display_map.with_inline_blocks(Vec::new());
+            matches
+                .into_iter()
+                .filter_map(|m| {
+                    let (ex_idx, code_off) = base_dm.code_anchor_for_display_line(m.row)?;
+                    let row = self
+                        .display_map
+                        .display_line_for_code_anchor(ex_idx, code_off)?;
+                    Some(SearchMatch {
+                        row,
+                        start_col: m.start_col,
+                        end_col: m.end_col,
+                    })
+                })
+                .collect()
+        } else {
+            matches
+        };
         self.search.open = !matches.is_empty();
         self.search.show_bar = false;
         if matches.is_empty() {

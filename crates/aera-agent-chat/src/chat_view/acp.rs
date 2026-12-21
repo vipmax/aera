@@ -982,7 +982,7 @@ impl ChatView {
                 .try_send(crate::elicitation::ElicitationDecision::Cancel);
         }
         self.queue.queued_prompts.clear();
-        self.queue.inline_quote_drafts.clear();
+        self.clear_all_inline_quote_drafts(cx);
         self.tool_blobs.in_flight.clear();
         self.tool_blobs.pending_review.clear();
         self.scroll.restore_tail_on_inline_quote_dismiss = false;

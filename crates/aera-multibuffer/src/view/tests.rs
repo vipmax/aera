@@ -3207,3 +3207,149 @@ fn test_inline_quote_slot_does_not_overlap_previous_line_when_viewport_grows(
         assert!((v.current_scroll_y - 0.0).abs() < 0.01);
     });
 }
+
+#[gpui::test]
+fn inline_quote_works_with_external_search_results_and_remaps_match_rows(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::{Buffer, Excerpt, FileDiffStatus};
+
+    let mut mb = MultiBuffer::new();
+    let b = mb.add_buffer(Buffer::new(
+        "src/search.rs",
+        vec![
+            "fn first_hit() {}".into(),
+            "let middle = 1;".into(),
+            "fn second_hit() {}".into(),
+        ],
+        1,
+        0,
+        0,
+    ));
+    mb.add_excerpt(Excerpt::new(
+        b,
+        "src/search.rs",
+        FileDiffStatus::Modified,
+        0..3,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
+    });
+
+    let requested = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let req_sub = Arc::clone(&requested);
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &MultiBufferEvent, _| {
+            if let MultiBufferEvent::InlineQuoteRequested {
+                selected_text,
+                initial_char,
+                ..
+            } = ev
+            {
+                req_sub
+                    .lock()
+                    .expect("lock")
+                    .push(format!("{selected_text}:{initial_char}"));
+            }
+        })
+    });
+
+    let row0 = view
+        .read_with(cx, |v, _| v.display_map.display_line_for_code_anchor(0, 0))
+        .expect("row 0");
+    let row2 = view
+        .read_with(cx, |v, _| v.display_map.display_line_for_code_anchor(0, 2))
+        .expect("row 2");
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_external_search_results(
+                vec![
+                    SearchMatch {
+                        row: row0,
+                        start_col: 3,
+                        end_col: 12,
+                    },
+                    SearchMatch {
+                        row: row2,
+                        start_col: 3,
+                        end_col: 13,
+                    },
+                ],
+                false,
+                cx,
+            );
+            v.selection = Some(Selection {
+                anchor: DisplayPoint::new(row0, 3),
+                head: DisplayPoint::new(row0, 12),
+            });
+            cx.notify();
+        });
+        let focus = view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("q");
+    cx.run_until_parked();
+    assert_eq!(
+        *requested.lock().expect("lock"),
+        vec!["first_hit:q".to_string()]
+    );
+
+    let line_h = view.read_with(cx, |v, _| v.theme.line_height);
+    // Inserting a 2-line inline quote after code_offset 0 shifts row2 down by 2 lines.
+    view.update(cx, |v, cx| {
+        v.insert_inline_quote_slot(
+            InlineQuoteSlot {
+                block: InlineQuoteBlock {
+                    id: 7,
+                    excerpt_index: 0,
+                    after_code_offset: 0,
+                    height_in_lines: 2,
+                },
+                highlight: QuoteHighlightRange {
+                    block_id: 7,
+                    start_excerpt_index: 0,
+                    start_code_offset: 0,
+                    start_col: 3,
+                    end_excerpt_index: 0,
+                    end_code_offset: 0,
+                    end_col: 12,
+                },
+                render: Arc::new(move |_, _| div().h(px(line_h * 2.0)).into_any_element()),
+            },
+            cx,
+        );
+    });
+
+    let rows_after_insert: Vec<usize> = view.read_with(cx, |v, _| {
+        v.search
+            .results
+            .as_ref()
+            .expect("search results")
+            .matches
+            .iter()
+            .map(|m| m.row)
+            .collect()
+    });
+    assert_eq!(rows_after_insert, vec![row0, row2 + 2]);
+
+    // Removing the inline quote restores original external search match rows.
+    view.update(cx, |v, cx| v.remove_inline_quote_slot(7, cx));
+    let rows_after_remove: Vec<usize> = view.read_with(cx, |v, _| {
+        v.search
+            .results
+            .as_ref()
+            .expect("search results")
+            .matches
+            .iter()
+            .map(|m| m.row)
+            .collect()
+    });
+    assert_eq!(rows_after_remove, vec![row0, row2]);
+}

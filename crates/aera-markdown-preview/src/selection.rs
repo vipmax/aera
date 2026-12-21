@@ -264,7 +264,7 @@ impl<E: Element> Element for TrackHeadingSlug<E> {
 }
 
 /// Renders a `StyledText` block while registering its `TextLayout` for selection,
-/// search highlighting, and link hit-testing.
+/// search highlighting, inline quote highlights, and link hit-testing.
 pub struct SelectableRichText {
     inner: StyledText,
     block_id: usize,
@@ -272,6 +272,9 @@ pub struct SelectableRichText {
     links: Vec<MdLink>,
     selection_range: Option<Range<usize>>,
     selection_bg: Hsla,
+    quote_ranges: Vec<Range<usize>>,
+    quote_bg: Hsla,
+    quote_underline: Hsla,
     search_matches: Vec<(Range<usize>, bool)>,
     search_bg: Hsla,
     search_active_bg: Hsla,
@@ -307,11 +310,27 @@ impl SelectableRichText {
             links,
             selection_range,
             selection_bg,
+            quote_ranges: Vec::new(),
+            quote_bg: gpui::transparent_black(),
+            quote_underline: gpui::transparent_black(),
             search_matches,
             search_bg,
             search_active_bg,
             registry,
         }
+    }
+
+    #[must_use]
+    pub fn with_quote_ranges(
+        mut self,
+        quote_ranges: Vec<Range<usize>>,
+        quote_bg: Hsla,
+        quote_underline: Hsla,
+    ) -> Self {
+        self.quote_ranges = quote_ranges;
+        self.quote_bg = quote_bg;
+        self.quote_underline = quote_underline;
+        self
     }
 }
 
@@ -320,6 +339,7 @@ fn paint_text_range(
     bounds: Bounds<Pixels>,
     range: &Range<usize>,
     bg: Hsla,
+    underline: Option<Hsla>,
     window: &mut Window,
 ) {
     let line_height = layout.line_height();
@@ -339,6 +359,15 @@ fn paint_text_range(
                 ),
                 bg,
             ));
+            if let Some(ul) = underline {
+                window.paint_quad(fill(
+                    Bounds::from_corners(
+                        point(bounds.left(), cur_y + line_height - px(1.5)),
+                        point(bounds.left() + px(6.0), cur_y + line_height),
+                    ),
+                    ul,
+                ));
+            }
         } else if range.start < line_end && range.end > line_start {
             let s0 = range.start.max(line_start) - line_start;
             let s1 = range.end.min(line_end) - line_start;
@@ -369,6 +398,15 @@ fn paint_text_range(
                             ),
                             bg,
                         ));
+                        if let Some(ul) = underline {
+                            window.paint_quad(fill(
+                                Bounds::from_corners(
+                                    point(bounds.left() + x0, vis_y + line_height - px(1.5)),
+                                    point(bounds.left() + x1, vis_y + line_height),
+                                ),
+                                ul,
+                            ));
+                        }
                     }
                 }
                 vis_start = vis_end;
@@ -447,14 +485,28 @@ impl Element for SelectableRichText {
                 } else {
                     self.search_bg
                 };
-                paint_text_range(layout, bounds, &(s..e), bg, window);
+                paint_text_range(layout, bounds, &(s..e), bg, None, window);
+            }
+        }
+        for qr in &self.quote_ranges {
+            let s = qr.start.min(self.plain.len());
+            let e = qr.end.min(self.plain.len());
+            if s < e {
+                paint_text_range(
+                    layout,
+                    bounds,
+                    &(s..e),
+                    self.quote_bg,
+                    Some(self.quote_underline),
+                    window,
+                );
             }
         }
         if let Some(sel) = self.selection_range.as_ref().filter(|r| !r.is_empty()) {
             let s = sel.start.min(self.plain.len());
             let e = sel.end.min(self.plain.len());
             if s < e {
-                paint_text_range(layout, bounds, &(s..e), self.selection_bg, window);
+                paint_text_range(layout, bounds, &(s..e), self.selection_bg, None, window);
             }
         }
         let _ = layout.paint_foreground(window, cx);

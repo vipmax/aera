@@ -884,6 +884,22 @@ impl MultiBufferView {
     fn rebuild_display_map_for_inline_blocks(&mut self) {
         let scroll_anchor = self.capture_scroll_anchor_for_view();
         let saved_sel = self.capture_selection_points();
+        let external_anchors = if self.search.open && !self.search.show_bar {
+            self.search.results.as_ref().map(|res| {
+                let anchored: Vec<_> = res
+                    .matches
+                    .iter()
+                    .filter_map(|m| {
+                        self.display_map
+                            .code_anchor_for_display_line(m.row)
+                            .map(|(ex_idx, code_off)| (ex_idx, code_off, m.start_col, m.end_col))
+                    })
+                    .collect();
+                (anchored, res.current)
+            })
+        } else {
+            None
+        };
         let blocks: Vec<InlineQuoteBlock> = self
             .inline_quote_slots
             .iter()
@@ -897,6 +913,28 @@ impl MultiBufferView {
         self.apply_scroll_anchor_restore(scroll_anchor.as_ref());
         if self.search.open && self.search.show_bar {
             self.recompute_search_matches(false);
+        } else if let Some((anchored, prev_current)) = external_anchors {
+            let remapped: Vec<SearchMatch> = anchored
+                .into_iter()
+                .filter_map(|(ex_idx, code_off, start_col, end_col)| {
+                    self.display_map
+                        .display_line_for_code_anchor(ex_idx, code_off)
+                        .map(|row| SearchMatch {
+                            row,
+                            start_col,
+                            end_col,
+                        })
+                })
+                .collect();
+            if remapped.is_empty() {
+                self.search.results = None;
+            } else {
+                let current = prev_current.map(|c| c.min(remapped.len() - 1));
+                self.search.results = Some(SearchResults {
+                    matches: Arc::from(remapped),
+                    current,
+                });
+            }
         }
     }
 
@@ -1275,7 +1313,10 @@ impl MultiBufferView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus_handle.is_focused(window) || self.is_selecting || self.search.open {
+        if !self.focus_handle.is_focused(window)
+            || self.is_selecting
+            || (self.search.open && self.search.show_bar)
+        {
             return;
         }
         let mods = &ev.keystroke.modifiers;

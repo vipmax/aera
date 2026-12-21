@@ -1012,3 +1012,187 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
         other => panic!("unexpected ACP command: {other:?}"),
     }
 }
+
+#[gpui::test]
+fn markdown_inline_quote_sync_detach_dismiss_and_submit(cx: &mut TestAppContext) {
+    use crate::acp_client::AcpCommand;
+    use crate::quote::{MarkdownInlineQuoteRequest, MarkdownQuoteCallbacks};
+    use agent_client_protocol::v1::schema::ContentBlock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (chat_view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+
+    let removed_slots: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let focus_calls = Arc::new(AtomicUsize::new(0));
+
+    let make_callbacks = || {
+        let r = removed_slots.clone();
+        let f = focus_calls.clone();
+        MarkdownQuoteCallbacks {
+            remove_slot: Arc::new(move |id, _| r.lock().expect("lock").push(id)),
+            focus_source: Arc::new(move |_, _| {
+                f.fetch_add(1, Ordering::Relaxed);
+            }),
+        }
+    };
+
+    let make_req = |block_id: usize, line: usize, selected: &str, context: &str, init: &str| {
+        MarkdownInlineQuoteRequest {
+            file_path: "docs/spec.md".to_string(),
+            start_block_id: block_id,
+            start_offset: 6,
+            end_block_id: block_id,
+            end_offset: 6 + selected.len(),
+            start_lineno: Some(line),
+            end_lineno: Some(line),
+            selected_text: selected.to_string(),
+            context_text: context.to_string(),
+            initial_char: init.to_string(),
+        }
+    };
+
+    // 1. Open markdown quote -> syncs composer, preserves non-empty comment on detach.
+    let opened1 = cx.update(|_, cx| {
+        let cb = make_callbacks();
+        chat_view.update(cx, |c, cx| {
+            c.open_inline_quote_from_markdown(
+                make_req(2, 12, "target phrase", "Alpha target phrase beta.", "w"),
+                cb,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let chat = chat_view.read(cx);
+        assert_eq!(chat.queue.inline_quote_drafts.len(), 1);
+        let d = &chat.queue.inline_quote_drafts[0];
+        assert_eq!(d.source_label.as_ref(), "docs/spec.md:12");
+        assert_eq!(d.input.read(cx).value(), "w");
+        assert_eq!(d.composer_input.read(cx).value(), "w");
+
+        d.input
+            .clone()
+            .update(cx, |inp, cx| inp.insert_text_at_cursor("hy?", cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let d = &chat_view.read(cx).queue.inline_quote_drafts[0];
+        assert_eq!(d.composer_input.read(cx).value(), "why?");
+
+        chat_view.update(cx, |c, cx| {
+            c.detach_or_dismiss_inline_quote(opened1.slot_id, cx);
+        });
+        let chat = chat_view.read(cx);
+        assert_eq!(chat.queue.inline_quote_drafts.len(), 1);
+        assert!(
+            chat.queue.inline_quote_drafts[0]
+                .markdown
+                .as_ref()
+                .is_some_and(|m| m.detached)
+        );
+        assert!(
+            chat_view
+                .update(cx, |c, cx| c.focus_inline_quote_slot(
+                    opened1.slot_id,
+                    "x",
+                    cx
+                ))
+                .is_none()
+        );
+        chat_view.update(cx, |c, cx| {
+            c.dismiss_inline_quote(opened1.slot_id, Some(window), cx);
+        });
+        assert!(chat_view.read(cx).queue.inline_quote_drafts.is_empty());
+    });
+    assert!(removed_slots.lock().expect("lock").is_empty());
+    assert_eq!(focus_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Dismissing active markdown slot invokes remove_slot + focus_source.
+    let opened2 = cx.update(|_, cx| {
+        let cb = make_callbacks();
+        chat_view.update(cx, |c, cx| {
+            c.open_inline_quote_from_markdown(
+                make_req(1, 5, "heading", "Section heading", "a"),
+                cb,
+                cx,
+            )
+        })
+    });
+    cx.update(|window, cx| {
+        chat_view.update(cx, |c, cx| {
+            c.dismiss_inline_quote(opened2.slot_id, Some(window), cx);
+        });
+        assert!(chat_view.read(cx).queue.inline_quote_drafts.is_empty());
+    });
+    assert_eq!(*removed_slots.lock().expect("lock"), vec![opened2.slot_id]);
+    assert_eq!(focus_calls.load(Ordering::Relaxed), 1);
+
+    // 3. Multiple markdown quotes order by block_id and format cleanly on submit.
+    let opened_later = cx.update(|_, cx| {
+        let cb = make_callbacks();
+        chat_view.update(cx, |c, cx| {
+            c.open_inline_quote_from_markdown(
+                make_req(5, 30, "second", "The second point.", "Fix second"),
+                cb,
+                cx,
+            )
+        })
+    });
+    let opened_earlier = cx.update(|_, cx| {
+        let cb = make_callbacks();
+        chat_view.update(cx, |c, cx| {
+            c.open_inline_quote_from_markdown(
+                make_req(1, 4, "first", "The first point.", "Fix"),
+                cb,
+                cx,
+            )
+        })
+    });
+    cx.update(|_, cx| {
+        let focus = chat_view.update(cx, |c, cx| {
+            c.focus_inline_quote_slot(opened_earlier.slot_id, " first", cx)
+        });
+        assert!(focus.is_some());
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        chat_view.update(cx, super::super::chat_view::ChatView::submit_inline_quotes);
+    });
+    let removed = removed_slots.lock().expect("lock").clone();
+    assert!(removed.contains(&opened_later.slot_id));
+    assert!(removed.contains(&opened_earlier.slot_id));
+
+    match cmd_rx.try_recv().expect("ACP SendPrompt sent") {
+        AcpCommand::SendPrompt(blocks) => {
+            let Some(ContentBlock::Text(t)) = blocks.first() else {
+                panic!("expected text block");
+            };
+            let first_pos = t
+                .text
+                .find("> `docs/spec.md:4`\n> The first point.\n> (Focused on: \"first\")\n\nFix first")
+                .expect("first quote formatted");
+            let second_pos = t
+                .text
+                .find("> `docs/spec.md:30`\n> The second point.\n> (Focused on: \"second\")\n\nFix second")
+                .expect("second quote formatted");
+            assert!(
+                first_pos < second_pos,
+                "quotes must be ordered by document block:\n{}",
+                t.text
+            );
+        }
+        other => panic!("unexpected ACP command: {other:?}"),
+    }
+}

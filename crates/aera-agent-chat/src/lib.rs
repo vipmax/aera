@@ -78,7 +78,10 @@ pub use model::{
     clean_saved_session_title_str, compact_and_extract_tool_blob, decode_base64, encode_base64,
     extract_search_snippet, sha256_hex, snippet_from_text,
 };
-pub use quote::{OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks};
+pub use quote::{
+    MarkdownInlineQuoteRequest, MarkdownQuoteCallbacks, OpenedMarkdownInlineQuote,
+    OpenedTerminalInlineQuote, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
+};
 pub use roles::{
     AgentRole, compose_system_prompt, default_agent_roles, normalize_agent_roles,
     sanitize_role_slug, unique_role_id,

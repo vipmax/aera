@@ -1,9 +1,143 @@
 use super::*;
 
 impl AeraApp {
-    pub(super) fn clear_all_markdown_previews(&mut self) {
+    pub(super) fn clear_markdown_preview_in_panel(
+        &mut self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(removed) = self.slots[panel_id.index()].clear_markdown_preview() else {
+            return false;
+        };
+        let slot_ids = removed.view.read(cx).inline_quote_slot_ids();
+        if !slot_ids.is_empty() {
+            self.handle_markdown_preview_slots_removed(&slot_ids, cx);
+        }
+        true
+    }
+
+    pub(super) fn clear_all_markdown_previews(&mut self, cx: &mut Context<Self>) {
+        let mut removed_ids = Vec::new();
         for slot in self.slots.iter_mut() {
-            slot.clear_markdown_preview();
+            if let Some(removed) = slot.clear_markdown_preview() {
+                removed_ids.extend(removed.view.read(cx).inline_quote_slot_ids());
+            }
+        }
+        if !removed_ids.is_empty() {
+            self.handle_markdown_preview_slots_removed(&removed_ids, cx);
+        }
+    }
+
+    pub(super) fn handle_markdown_preview_inline_quote(
+        &mut self,
+        md_ent: &Entity<MarkdownPreviewView>,
+        ev: &MarkdownPreviewEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let MarkdownPreviewEvent::InlineQuoteRequested {
+            file_path,
+            start_block_id,
+            start_offset,
+            end_block_id,
+            end_offset,
+            start_lineno,
+            end_lineno,
+            selected_text,
+            context_text,
+            initial_char,
+        } = ev
+        else {
+            return;
+        };
+        let Some(chat) = self.active_chat_view(cx) else {
+            return;
+        };
+
+        if let Some(existing_slot_id) = md_ent.read(cx).find_inline_quote_slot(
+            *start_block_id,
+            *start_offset,
+            *end_block_id,
+            *end_offset,
+        ) && let Some(focus) = chat.update(cx, |c, cx| {
+            c.focus_inline_quote_slot(existing_slot_id, initial_char, cx)
+        }) {
+            md_ent.update(cx, |v, cx| v.set_pending_inline_focus(focus, cx));
+            return;
+        }
+
+        let weak_for_remove = md_ent.downgrade();
+        let weak_for_focus = md_ent.downgrade();
+        let callbacks = MarkdownQuoteCallbacks {
+            remove_slot: Arc::new(move |slot_id, cx| {
+                let _ = weak_for_remove.update(cx, |v, cx| {
+                    v.remove_inline_quote_slot(slot_id, cx);
+                });
+            }),
+            focus_source: Arc::new(move |window, cx| {
+                if let Ok(focus) = weak_for_focus.update(cx, |v, cx| v.focus_handle(cx)) {
+                    window.focus(&focus, cx);
+                }
+            }),
+        };
+
+        let req = MarkdownInlineQuoteRequest {
+            file_path: file_path.clone(),
+            start_block_id: *start_block_id,
+            start_offset: *start_offset,
+            end_block_id: *end_block_id,
+            end_offset: *end_offset,
+            start_lineno: *start_lineno,
+            end_lineno: *end_lineno,
+            selected_text: selected_text.clone(),
+            context_text: context_text.clone(),
+            initial_char: initial_char.clone(),
+        };
+
+        let opened: OpenedMarkdownInlineQuote = chat.update(cx, |c, cx| {
+            c.open_inline_quote_from_markdown(req, callbacks, cx)
+        });
+
+        let slot = MarkdownInlineQuoteSlot {
+            id: opened.slot_id,
+            after_block_id: *end_block_id,
+            highlight: MarkdownQuoteHighlightRange {
+                slot_id: opened.slot_id,
+                start_block_id: *start_block_id,
+                start_offset: *start_offset,
+                end_block_id: *end_block_id,
+                end_offset: *end_offset,
+            },
+            render: opened.render,
+            on_dismiss: Some(opened.dismiss),
+        };
+
+        md_ent.update(cx, |v, cx| {
+            v.insert_inline_quote_slot(slot, cx);
+            v.set_pending_inline_focus(opened.focus_handle, cx);
+        });
+    }
+
+    pub(super) fn handle_markdown_preview_slots_removed(
+        &mut self,
+        ids: &[u64],
+        cx: &mut Context<Self>,
+    ) {
+        let mut seen = Vec::new();
+        for panel in self.slots.iter().filter_map(|s| s.agent.as_ref()) {
+            if let Some(chat) = panel.read(cx).active_chat_view(cx)
+                && !seen
+                    .iter()
+                    .any(|c: &Entity<aera_agent_chat::ChatView>| c == &chat)
+            {
+                seen.push(chat);
+            }
+        }
+        for chat in seen {
+            chat.update(cx, |chat, cx| {
+                for &id in ids {
+                    chat.detach_or_dismiss_inline_quote(id, cx);
+                }
+            });
         }
     }
 
@@ -46,7 +180,7 @@ impl AeraApp {
         self.open_markdown_preview_by_rel_path_in_panel(panel_id, rel_path, cx);
     }
 
-    pub(super) fn open_markdown_preview_by_rel_path_in_panel(
+    pub(crate) fn open_markdown_preview_by_rel_path_in_panel(
         &mut self,
         panel_id: PanelId,
         rel_path: &str,
@@ -86,8 +220,11 @@ impl AeraApp {
             self.workspace.toggle(panel_id);
             self.workspace.save();
         }
-        if let Some(gs) = self.slots[idx].global_search.as_mut() {
+        if let Some(gs) = self.slots[idx].global_search.as_mut()
+            && gs.active
+        {
             gs.active = false;
+            self.detach_global_search_inline_quotes(panel_id, cx);
         }
 
         if let Some(existing) = &self.slots[idx].markdown_preview
@@ -171,10 +308,11 @@ impl AeraApp {
                 theme,
                 cx,
             )
+            .with_inline_quote_enabled(true)
         });
         let sub = cx.subscribe(
             &view,
-            move |this, _, ev: &MarkdownPreviewEvent, cx| match ev {
+            move |this, md_ent, ev: &MarkdownPreviewEvent, cx| match ev {
                 MarkdownPreviewEvent::CloseRequested => {
                     this.close_markdown_preview_in_panel(panel_id, None, cx);
                 }
@@ -183,6 +321,12 @@ impl AeraApp {
                 }
                 MarkdownPreviewEvent::OpenExternalUrl(url) => {
                     cx.open_url(url);
+                }
+                MarkdownPreviewEvent::InlineQuoteRequested { .. } => {
+                    this.handle_markdown_preview_inline_quote(&md_ent, ev, cx);
+                }
+                MarkdownPreviewEvent::InlineQuoteSlotsRemoved(ids) => {
+                    this.handle_markdown_preview_slots_removed(ids, cx);
                 }
             },
         );
@@ -211,6 +355,12 @@ impl AeraApp {
         } else {
             (None, None)
         };
+        if let Some(prev) = self.slots[panel_id.index()].markdown_preview.take() {
+            let slot_ids = prev.view.read(cx).inline_quote_slot_ids();
+            if !slot_ids.is_empty() {
+                self.handle_markdown_preview_slots_removed(&slot_ids, cx);
+            }
+        }
         self.last_focused_editor_panel = Some(panel_id);
         self.pending_focus = Some(view.read(cx).focus_handle(cx));
         self.slots[panel_id.index()].markdown_preview = Some(ActiveMarkdownPreview {
@@ -251,10 +401,7 @@ impl AeraApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let idx = panel_id.index();
-        self.slots[idx].markdown_preview_generation =
-            self.slots[idx].markdown_preview_generation.wrapping_add(1);
-        if self.slots[idx].markdown_preview.take().is_some() {
+        if self.clear_markdown_preview_in_panel(panel_id, cx) {
             self.last_focused_editor_panel = Some(panel_id);
             let target = self
                 .active_editor_focus_handle_in_panel(panel_id, cx)

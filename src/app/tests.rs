@@ -4436,3 +4436,252 @@ fn branch_popover_rows_preserve_height_and_scroll_at_200_percent_zoom(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn markdown_preview_inline_quote_end_to_end(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::Focusable as _;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-md-inline-quote-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let md_file = dir.join("SPEC.md");
+    std::fs::write(&md_file, "# Spec\n\nAlpha target phrase beta.\n").expect("write md");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Agent, cx);
+        if !app.workspace.panel(PanelId::Left).visible {
+            app.workspace.toggle(PanelId::Left);
+        }
+        let session_id = app
+            .agent_store
+            .update(cx, |store, cx| store.launch_mock_agent(window, cx));
+        if let Some(agent_panel) = app.slots[PanelId::Left.index()].agent.clone() {
+            agent_panel.update(cx, |panel, cx| panel.open_session(session_id, window, cx));
+        }
+        app.open_markdown_preview_in_panel(
+            PanelId::Right,
+            md_file.clone(),
+            "SPEC.md".to_string(),
+            cx,
+        );
+        app
+    });
+
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let (preview_view, chat_view) = app.read_with(cx, |app, cx| {
+        let pv = app.slots[PanelId::Right.index()]
+            .markdown_preview
+            .as_ref()
+            .expect("markdown preview")
+            .view
+            .clone();
+        let chat = app.active_chat_view(cx).expect("active chat view");
+        (pv, chat)
+    });
+
+    // Focus markdown preview, select all, and start typing to trigger inline quote.
+    cx.update(|window, cx| {
+        let focus = preview_view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-a"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("h");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    assert_eq!(
+        preview_view.read_with(cx, |v, _| v.inline_quote_slot_ids().len()),
+        1,
+        "inline quote slot should be inserted into MarkdownPreviewView"
+    );
+    assert!(
+        chat_view.read_with(cx, aera_agent_chat::ChatView::has_sendable_inline_quotes),
+        "typed character should populate sendable inline quote in ChatView"
+    );
+
+    // Pressing Escape inside the focused inline quote dismisses ONLY the quote, keeping preview open.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    assert!(app.read_with(cx, |app, _| {
+        app.slots[PanelId::Right.index()].markdown_preview.is_some()
+    }));
+    assert_eq!(
+        preview_view.read_with(cx, |v, _| v.inline_quote_slot_ids()),
+        Vec::<u64>::new()
+    );
+    assert!(!chat_view.read_with(cx, aera_agent_chat::ChatView::has_sendable_inline_quotes));
+
+    // Open another quote with text, then close the preview -> draft detaches and stays sendable in chat.
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-a"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("k");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert_eq!(
+        preview_view.read_with(cx, |v, _| v.inline_quote_slot_ids().len()),
+        1
+    );
+
+    app.update(cx, |app, cx| {
+        app.close_markdown_preview_in_panel(PanelId::Right, None, cx);
+    });
+    cx.run_until_parked();
+
+    assert!(app.read_with(cx, |app, _| {
+        app.slots[PanelId::Right.index()].markdown_preview.is_none()
+    }));
+    assert!(
+        chat_view.read_with(cx, aera_agent_chat::ChatView::has_sendable_inline_quotes),
+        "non-empty markdown quote must stay preserved in composer when preview closes"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn global_search_inline_quote_end_to_end(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_multibuffer::{DisplayPoint, Selection};
+    use gpui::Focusable as _;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-gs-inline-quote-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(
+        dir.join("needle.rs"),
+        "fn find_me_here() {\n    let value = 42;\n}\n",
+    )
+    .expect("write file");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Agent, cx);
+        if !app.workspace.panel(PanelId::Left).visible {
+            app.workspace.toggle(PanelId::Left);
+        }
+        let session_id = app
+            .agent_store
+            .update(cx, |store, cx| store.launch_mock_agent(window, cx));
+        if let Some(agent_panel) = app.slots[PanelId::Left.index()].agent.clone() {
+            agent_panel.update(cx, |panel, cx| panel.open_session(session_id, window, cx));
+        }
+        app.select_panel_content(PanelId::Right, PanelContent::Editor, cx);
+        if !app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        app.open_global_search(PanelId::Right, window, cx);
+        app
+    });
+
+    app.update(cx, |app, cx| {
+        if let Some(gs) = app.slots[PanelId::Right.index()].global_search.as_mut() {
+            gs.query.query = "find_me_here".to_string();
+        }
+        app.trigger_global_search(PanelId::Right, 0, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let (gs_view, chat_view) = app.read_with(cx, |app, cx| {
+        let gs = app.slots[PanelId::Right.index()]
+            .global_search
+            .as_ref()
+            .expect("global search");
+        let chat = app.active_chat_view(cx).expect("active chat view");
+        (gs.view.clone(), chat)
+    });
+
+    let target_row = gs_view
+        .read_with(cx, |v, _| v.display_map.display_line_for_code_anchor(0, 0))
+        .expect("matched code line");
+
+    cx.update(|window, cx| {
+        gs_view.update(cx, |v, cx| {
+            v.selection = Some(Selection {
+                anchor: DisplayPoint::new(target_row, 3),
+                head: DisplayPoint::new(target_row, 15),
+            });
+            cx.notify();
+        });
+        let focus = gs_view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("w");
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert_eq!(gs_view.read_with(cx, |v, _| v.inline_quote_slots.len()), 1);
+    assert!(chat_view.read_with(cx, aera_agent_chat::ChatView::has_sendable_inline_quotes));
+
+    // Escape dismisses ONLY the inline quote, keeping global search open.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    assert!(app.read_with(cx, |app, _| {
+        app.slots[PanelId::Right.index()]
+            .global_search
+            .as_ref()
+            .is_some_and(|gs| gs.active)
+    }));
+    assert_eq!(gs_view.read_with(cx, |v, _| v.inline_quote_slots.len()), 0);
+    assert!(!chat_view.read_with(cx, aera_agent_chat::ChatView::has_sendable_inline_quotes));
+
+    // Open another quote, then close global search -> non-empty draft stays in chat composer.
+    cx.update(|window, cx| {
+        gs_view.update(cx, |v, cx| {
+            v.selection = Some(Selection {
+                anchor: DisplayPoint::new(target_row, 3),
+                head: DisplayPoint::new(target_row, 15),
+            });
+            cx.notify();
+        });
+        let focus = gs_view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("k");
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(gs_view.read_with(cx, |v, _| v.inline_quote_slots.len()), 1);
+
+    app.update_in(cx, |app, window, cx| {
+        app.close_global_search(PanelId::Right, window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(gs_view.read_with(cx, |v, _| v.inline_quote_slots.len()), 0);
+    assert!(chat_view.read_with(cx, aera_agent_chat::ChatView::has_sendable_inline_quotes));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

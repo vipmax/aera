@@ -9,13 +9,14 @@ use std::time::Duration;
 use aera_mermaid::{MermaidCache, MermaidTheme};
 use aera_syntax::{LexerState, SyntaxHighlighter, TokenType, normalize_code_language};
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element,
-    ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
+    Anchor, AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, Corners, CursorStyle,
+    Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, ImageSource, InspectorElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
-    Render, RenderImage, Resource, RetainAllImageCache, ScrollEvent, ScrollHandle, SharedString,
-    SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, StyledText, Task,
-    UnderlineStyle, Window, actions, div, font, point, prelude::FluentBuilder as _, px, size, svg,
+    Pixels, Point, Render, RenderImage, Resource, RetainAllImageCache, ScrollEvent, ScrollHandle,
+    SharedString, SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled,
+    StyledText, Task, UnderlineStyle, Window, actions, anchored, deferred, div, font, point,
+    prelude::FluentBuilder as _, px, size, svg,
 };
 
 use crate::parser::{
@@ -72,11 +73,57 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+pub type RenderMarkdownInlineQuoteFn = Arc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+pub type DismissMarkdownInlineQuoteFn = Arc<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownQuoteHighlightRange {
+    pub slot_id: u64,
+    pub start_block_id: usize,
+    pub start_offset: usize,
+    pub end_block_id: usize,
+    pub end_offset: usize,
+}
+
+pub struct MarkdownInlineQuoteSlot {
+    pub id: u64,
+    pub after_block_id: usize,
+    pub highlight: MarkdownQuoteHighlightRange,
+    pub render: RenderMarkdownInlineQuoteFn,
+    pub on_dismiss: Option<DismissMarkdownInlineQuoteFn>,
+}
+
+impl std::fmt::Debug for MarkdownInlineQuoteSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkdownInlineQuoteSlot")
+            .field("id", &self.id)
+            .field("after_block_id", &self.after_block_id)
+            .field("highlight", &self.highlight)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkdownPreviewEvent {
     CloseRequested,
-    OpenFileRequested { path: PathBuf, line: Option<usize> },
+    OpenFileRequested {
+        path: PathBuf,
+        line: Option<usize>,
+    },
     OpenExternalUrl(String),
+    InlineQuoteRequested {
+        file_path: String,
+        start_block_id: usize,
+        start_offset: usize,
+        end_block_id: usize,
+        end_offset: usize,
+        start_lineno: Option<usize>,
+        end_lineno: Option<usize>,
+        selected_text: String,
+        context_text: String,
+        initial_char: String,
+    },
+    InlineQuoteSlotsRemoved(Vec<u64>),
 }
 
 impl EventEmitter<MarkdownPreviewEvent> for MarkdownPreviewView {}
@@ -116,6 +163,7 @@ pub struct MarkdownPreviewView {
     source: String,
     document: Arc<ParsedDocument>,
     plain_blocks: Vec<(usize, String)>,
+    block_sources: HashMap<usize, BlockSourceInfo>,
     theme: Arc<MarkdownPreviewTheme>,
     mermaid_theme: Arc<MermaidTheme>,
     mermaid_theme_fingerprint: u64,
@@ -131,10 +179,14 @@ pub struct MarkdownPreviewView {
     selection: Option<TextSelection>,
     is_selecting: bool,
     selection_mode: SelectionMode,
-    mouse_down_pos: Option<gpui::Point<gpui::Pixels>>,
+    mouse_down_pos: Option<Point<Pixels>>,
     hovered_url: Option<String>,
     copied_code_block: Option<usize>,
     copied_seq: u64,
+    inline_quote_enabled: bool,
+    inline_quote_slots: Vec<MarkdownInlineQuoteSlot>,
+    pending_inline_focus: Option<FocusHandle>,
+    context_menu: Option<Point<Pixels>>,
 
     search_open: bool,
     search_query: String,
@@ -168,7 +220,7 @@ impl MarkdownPreviewView {
         cx: &mut Context<Self>,
     ) -> Self {
         let document = Arc::new(parse_markdown(&content));
-        let plain_blocks = collect_plain_blocks(&document);
+        let (plain_blocks, block_sources) = collect_plain_blocks(&document);
         let mermaid_theme = mermaid::mermaid_theme_from_preview(&theme);
         let mermaid_theme_fingerprint = mermaid_theme.fingerprint();
         cx.on_release(|this, cx| {
@@ -184,6 +236,7 @@ impl MarkdownPreviewView {
             source: content,
             document,
             plain_blocks,
+            block_sources,
             theme,
             mermaid_theme: Arc::new(mermaid_theme),
             mermaid_theme_fingerprint,
@@ -203,10 +256,111 @@ impl MarkdownPreviewView {
             hovered_url: None,
             copied_code_block: None,
             copied_seq: 0,
+            inline_quote_enabled: false,
+            inline_quote_slots: Vec::new(),
+            pending_inline_focus: None,
+            context_menu: None,
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
             current_match: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_inline_quote_enabled(mut self, enabled: bool) -> Self {
+        self.inline_quote_enabled = enabled;
+        self
+    }
+
+    pub fn set_inline_quote_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.inline_quote_enabled != enabled {
+            self.inline_quote_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    pub fn inline_quote_slot_ids(&self) -> Vec<u64> {
+        self.inline_quote_slots.iter().map(|s| s.id).collect()
+    }
+
+    pub fn find_inline_quote_slot(
+        &self,
+        start_block_id: usize,
+        start_offset: usize,
+        end_block_id: usize,
+        end_offset: usize,
+    ) -> Option<u64> {
+        self.inline_quote_slots
+            .iter()
+            .find(|s| {
+                s.highlight.start_block_id == start_block_id
+                    && s.highlight.start_offset == start_offset
+                    && s.highlight.end_block_id == end_block_id
+                    && s.highlight.end_offset == end_offset
+            })
+            .map(|s| s.id)
+    }
+
+    pub fn insert_inline_quote_slot(
+        &mut self,
+        slot: MarkdownInlineQuoteSlot,
+        cx: &mut Context<Self>,
+    ) {
+        let slot_id = slot.id;
+        let after_block_id = slot.after_block_id;
+        self.selection = None;
+        self.is_selecting = false;
+        self.context_menu = None;
+        if let Some(existing) = self.inline_quote_slots.iter_mut().find(|s| s.id == slot_id) {
+            *existing = slot;
+        } else {
+            self.inline_quote_slots.push(slot);
+        }
+        let target_bounds = self
+            .text_blocks
+            .borrow()
+            .iter()
+            .find(|b| b.block_id == after_block_id)
+            .map(|b| b.bounds);
+        if let Some(bounds) = target_bounds {
+            self.scroll_bounds_into_view(bounds);
+        }
+        cx.notify();
+    }
+
+    pub fn remove_inline_quote_slot(&mut self, slot_id: u64, cx: &mut Context<Self>) {
+        let before = self.inline_quote_slots.len();
+        self.inline_quote_slots.retain(|s| s.id != slot_id);
+        if self.inline_quote_slots.len() != before {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_inline_quote_slots(&mut self, cx: &mut Context<Self>) {
+        if self.inline_quote_slots.is_empty() {
+            return;
+        }
+        self.inline_quote_slots.clear();
+        cx.notify();
+    }
+
+    pub fn set_pending_inline_focus(&mut self, focus: FocusHandle, cx: &mut Context<Self>) {
+        self.pending_inline_focus = Some(focus);
+        cx.notify();
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn has_context_menu(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -246,9 +400,12 @@ impl MarkdownPreviewView {
         if self.source == content {
             return;
         }
+        let old_plain = std::mem::take(&mut self.plain_blocks);
         self.source = content;
         self.document = Arc::new(parse_markdown(&self.source));
-        self.plain_blocks = collect_plain_blocks(&self.document);
+        let (plain_blocks, block_sources) = collect_plain_blocks(&self.document);
+        self.plain_blocks = plain_blocks;
+        self.block_sources = block_sources;
         self.code_cache.borrow_mut().clear();
         let mut active_keys = HashSet::new();
         mermaid::collect_active_mermaid_keys(
@@ -263,6 +420,38 @@ impl MarkdownPreviewView {
         self.outer_scroll_filter = mermaid::HorizontalScrollFilter::default();
         self.selection = None;
         self.is_selecting = false;
+        self.context_menu = None;
+        if !self.inline_quote_slots.is_empty() {
+            let mut removed_ids = Vec::new();
+            let new_plain = &self.plain_blocks;
+            self.inline_quote_slots.retain(|slot| {
+                let h = &slot.highlight;
+                let sel = TextSelection {
+                    anchor: TextPos {
+                        block_id: h.start_block_id,
+                        offset: h.start_offset,
+                    },
+                    head: TextPos {
+                        block_id: h.end_block_id,
+                        offset: h.end_offset,
+                    },
+                };
+                let old_text = extract_selected_text(&old_plain, sel);
+                let new_text = extract_selected_text(new_plain, sel);
+                let end_exists = new_plain
+                    .binary_search_by_key(&slot.after_block_id, |(id, _)| *id)
+                    .is_ok();
+                if end_exists && !old_text.is_empty() && old_text == new_text {
+                    true
+                } else {
+                    removed_ids.push(slot.id);
+                    false
+                }
+            });
+            if !removed_ids.is_empty() {
+                cx.emit(MarkdownPreviewEvent::InlineQuoteSlotsRemoved(removed_ids));
+            }
+        }
         self.recompute_search(false);
         cx.notify();
     }
@@ -549,6 +738,10 @@ impl MarkdownPreviewView {
     }
 
     fn clear_selection(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.search_open {
             self.close_search(Some(window), cx);
             return;
@@ -559,6 +752,115 @@ impl MarkdownPreviewView {
             return;
         }
         cx.emit(MarkdownPreviewEvent::CloseRequested);
+    }
+
+    fn line_numbers_for_selection(
+        &self,
+        start: TextPos,
+        end: TextPos,
+    ) -> (Option<usize>, Option<usize>) {
+        if start.block_id == end.block_id {
+            let Some(info) = self.block_sources.get(&start.block_id) else {
+                return (None, None);
+            };
+            let plain = self.plain_block_text(start.block_id);
+            match block_line_range(&self.source, info, plain, Some(start.offset..end.offset)) {
+                Some((s, e)) => (Some(s), Some(e)),
+                None => (None, None),
+            }
+        } else {
+            let start_line = self.block_sources.get(&start.block_id).and_then(|info| {
+                let plain = self.plain_block_text(start.block_id);
+                let end_off = plain.map_or(start.offset, str::len);
+                block_line_range(&self.source, info, plain, Some(start.offset..end_off))
+                    .map(|(s, _)| s)
+            });
+            let end_line = self.block_sources.get(&end.block_id).and_then(|info| {
+                let plain = self.plain_block_text(end.block_id);
+                block_line_range(&self.source, info, plain, Some(0..end.offset)).map(|(_, e)| e)
+            });
+            (start_line, end_line.or(start_line))
+        }
+    }
+
+    pub fn request_inline_quote_from_selection(
+        &mut self,
+        initial_char: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.inline_quote_enabled {
+            return false;
+        }
+        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let (start, end) = sel.ordered();
+        let selected_raw = extract_selected_text(&self.plain_blocks, sel);
+        let selected_text = selected_raw.trim().to_string();
+        if selected_text.is_empty() {
+            return false;
+        }
+
+        let context_text = if start.block_id == end.block_id {
+            self.plain_block_text(start.block_id).map_or_else(
+                || selected_text.clone(),
+                |plain| extract_context_for_selection(plain, start.offset..end.offset),
+            )
+        } else {
+            selected_text.clone()
+        };
+
+        let (start_lineno, end_lineno) = self.line_numbers_for_selection(start, end);
+        self.context_menu = None;
+        cx.emit(MarkdownPreviewEvent::InlineQuoteRequested {
+            file_path: self.display_path.clone(),
+            start_block_id: start.block_id,
+            start_offset: start.offset,
+            end_block_id: end.block_id,
+            end_offset: end.offset,
+            start_lineno,
+            end_lineno,
+            selected_text,
+            context_text,
+            initial_char: initial_char.to_string(),
+        });
+        true
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.inline_quote_enabled
+            || !self.focus_handle.is_focused(window)
+            || self.is_selecting
+            || self.search_open
+            || self.context_menu.is_some()
+        {
+            return;
+        }
+        let mods = &ev.keystroke.modifiers;
+        if mods.platform || mods.control || mods.function {
+            return;
+        }
+        let Some(ch) = ev.keystroke.key_char.as_deref() else {
+            return;
+        };
+        if ch.is_empty() || ch.chars().any(char::is_control) || ch.trim().is_empty() {
+            return;
+        }
+        if self.request_inline_quote_from_selection(ch, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.context_menu = Some(ev.position);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn action_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
@@ -575,6 +877,7 @@ impl MarkdownPreviewView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.context_menu = None;
         self.mouse_down_pos = Some(ev.position);
         let hit = {
             let blocks = self.text_blocks.borrow();
@@ -742,6 +1045,9 @@ impl MarkdownPreviewView {
             return;
         }
 
+        if self.context_menu.is_some() {
+            return;
+        }
         let vp = self.scroll_handle.bounds();
         let in_viewport = f32::from(vp.size.height) <= 0.0 || vp.contains(&pos);
         let hovered = if in_viewport {
@@ -887,6 +1193,85 @@ impl MarkdownPreviewView {
         out
     }
 
+    fn quote_ranges_for_block(&self, block_id: usize, block_len: usize) -> Vec<Range<usize>> {
+        if self.inline_quote_slots.is_empty() || block_len == 0 {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        for slot in &self.inline_quote_slots {
+            let h = &slot.highlight;
+            if block_id < h.start_block_id || block_id > h.end_block_id {
+                continue;
+            }
+            let s = if block_id == h.start_block_id {
+                h.start_offset.min(block_len)
+            } else {
+                0
+            };
+            let e = if block_id == h.end_block_id {
+                h.end_offset.min(block_len)
+            } else {
+                block_len
+            };
+            if s < e {
+                ranges.push(s..e);
+            }
+        }
+        ranges
+    }
+
+    fn quote_highlight_colors(&self) -> (Hsla, Hsla) {
+        let accent = self.theme.accent;
+        let bg = accent.opacity(if self.theme.is_dark { 0.22 } else { 0.20 });
+        let ul = accent.opacity(if self.theme.is_dark { 0.72 } else { 0.65 });
+        (bg, ul)
+    }
+
+    fn wrap_with_inline_quote_slots(
+        &self,
+        element: AnyElement,
+        block_range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.inline_quote_slots.is_empty() {
+            return element;
+        }
+        let matching: Vec<(
+            u64,
+            RenderMarkdownInlineQuoteFn,
+            Option<DismissMarkdownInlineQuoteFn>,
+        )> = self
+            .inline_quote_slots
+            .iter()
+            .filter(|s| block_range.contains(&s.after_block_id))
+            .map(|s| (s.id, Arc::clone(&s.render), s.on_dismiss.clone()))
+            .collect();
+        if matching.is_empty() {
+            return element;
+        }
+        let mut container = div().w_full().flex().flex_col().gap(px(8.0)).child(element);
+        for (slot_id, render_fn, on_dismiss) in matching {
+            let rendered = (render_fn)(window, cx);
+            container = container.child(
+                div()
+                    .id(("md-iq-slot", slot_id))
+                    .w_full()
+                    .cursor(CursorStyle::Arrow)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .capture_action(move |_: &ClearSelection, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(ref dismiss) = on_dismiss {
+                            dismiss(window, cx);
+                        }
+                    })
+                    .child(rendered),
+            );
+        }
+        container.into_any_element()
+    }
+
     fn render_rich_text(
         &self,
         block_id: usize,
@@ -942,6 +1327,8 @@ impl MarkdownPreviewView {
             .selection
             .and_then(|sel| sel.range_for_block(block_id, rich.plain.len()));
         let search_ranges = self.search_ranges_for_block(block_id);
+        let quote_ranges = self.quote_ranges_for_block(block_id, rich.plain.len());
+        let (quote_bg, quote_ul) = self.quote_highlight_colors();
 
         SelectableRichText::new(
             styled,
@@ -955,6 +1342,7 @@ impl MarkdownPreviewView {
             theme.search_match_active_bg,
             self.text_blocks.clone(),
         )
+        .with_quote_ranges(quote_ranges, quote_bg, quote_ul)
         .into_any_element()
     }
 
@@ -962,6 +1350,7 @@ impl MarkdownPreviewView {
         &mut self,
         block: &MdBlock,
         cursor: &mut usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
@@ -991,18 +1380,21 @@ impl MarkdownPreviewView {
                     .line_height(px(size_px * 1.32))
                     .font_weight(FontWeight::BOLD)
                     .child(self.render_rich_text(block_id, text, color, true, false));
-                TrackHeadingSlug::new(slug.clone(), self.heading_bounds.clone(), heading_el)
-                    .into_any_element()
+                let el =
+                    TrackHeadingSlug::new(slug.clone(), self.heading_bounds.clone(), heading_el)
+                        .into_any_element();
+                self.wrap_with_inline_quote_slots(el, block_id..(block_id + 1), window, cx)
             }
             MdBlock::Paragraph { text, .. } => {
                 let block_id = *cursor;
                 *cursor += 1;
-                div()
+                let el = div()
                     .w_full()
                     .text_size(px(theme.font_size))
                     .line_height(px(theme.font_size * 1.6))
                     .child(self.render_rich_text(block_id, text, theme.fg, false, false))
-                    .into_any_element()
+                    .into_any_element();
+                self.wrap_with_inline_quote_slots(el, block_id..(block_id + 1), window, cx)
             }
             MdBlock::Images { images, .. } => {
                 let block_id = *cursor;
@@ -1015,10 +1407,10 @@ impl MarkdownPreviewView {
                 items,
                 ..
             } => self
-                .render_list(*ordered, *start, items, cursor, cx)
+                .render_list(*ordered, *start, items, cursor, window, cx)
                 .into_any_element(),
             MdBlock::BlockQuote { alert, blocks, .. } => {
-                self.render_blockquote(*alert, blocks, cursor, cx)
+                self.render_blockquote(*alert, blocks, cursor, window, cx)
             }
             MdBlock::CodeBlock {
                 language,
@@ -1029,14 +1421,15 @@ impl MarkdownPreviewView {
             } => {
                 let block_id = *cursor;
                 *cursor += 1;
-                self.render_code_block(block_id, language, info, code, *fence_closed, cx)
+                let el = self.render_code_block(block_id, language, info, code, *fence_closed, cx);
+                self.wrap_with_inline_quote_slots(el, block_id..(block_id + 1), window, cx)
             }
             MdBlock::Table {
                 alignments,
                 headers,
                 rows,
                 ..
-            } => self.render_table(alignments, headers, rows, cursor),
+            } => self.render_table(alignments, headers, rows, cursor, window, cx),
             MdBlock::ThematicBreak => div()
                 .w_full()
                 .py(px(6.0))
@@ -1059,7 +1452,9 @@ impl MarkdownPreviewView {
                     .selection
                     .and_then(|sel| sel.range_for_block(block_id, content.len()));
                 let search_ranges = self.search_ranges_for_block(block_id);
-                div()
+                let quote_ranges = self.quote_ranges_for_block(block_id, content.len());
+                let (quote_bg, quote_ul) = self.quote_highlight_colors();
+                let el = div()
                     .w_full()
                     .rounded(px(8.0))
                     .bg(theme.surface)
@@ -1080,20 +1475,28 @@ impl MarkdownPreviewView {
                             .font(font(CODE_FONT))
                             .text_size(px(theme.code_font_size * 0.92))
                             .line_height(px(theme.code_font_size * 1.45))
-                            .child(SelectableRichText::new(
-                                styled,
-                                block_id,
-                                plain,
-                                Vec::new(),
-                                sel_range,
-                                theme.selection_bg,
-                                search_ranges,
-                                theme.search_match_bg,
-                                theme.search_match_active_bg,
-                                self.text_blocks.clone(),
-                            )),
+                            .child(
+                                SelectableRichText::new(
+                                    styled,
+                                    block_id,
+                                    plain,
+                                    Vec::new(),
+                                    sel_range,
+                                    theme.selection_bg,
+                                    search_ranges,
+                                    theme.search_match_bg,
+                                    theme.search_match_active_bg,
+                                    self.text_blocks.clone(),
+                                )
+                                .with_quote_ranges(
+                                    quote_ranges,
+                                    quote_bg,
+                                    quote_ul,
+                                ),
+                            ),
                     )
-                    .into_any_element()
+                    .into_any_element();
+                self.wrap_with_inline_quote_slots(el, block_id..(block_id + 1), window, cx)
             }
             MdBlock::HtmlBlock { raw, .. } => {
                 let block_id = *cursor;
@@ -1110,7 +1513,9 @@ impl MarkdownPreviewView {
                     .selection
                     .and_then(|sel| sel.range_for_block(block_id, raw.len()));
                 let search_ranges = self.search_ranges_for_block(block_id);
-                div()
+                let quote_ranges = self.quote_ranges_for_block(block_id, raw.len());
+                let (quote_bg, quote_ul) = self.quote_highlight_colors();
+                let el = div()
                     .w_full()
                     .rounded(px(6.0))
                     .bg(theme.surface)
@@ -1119,19 +1524,27 @@ impl MarkdownPreviewView {
                     .font(font(CODE_FONT))
                     .text_size(px(theme.code_font_size * 0.92))
                     .line_height(px(theme.code_font_size * 1.45))
-                    .child(SelectableRichText::new(
-                        styled,
-                        block_id,
-                        plain,
-                        Vec::new(),
-                        sel_range,
-                        theme.selection_bg,
-                        search_ranges,
-                        theme.search_match_bg,
-                        theme.search_match_active_bg,
-                        self.text_blocks.clone(),
-                    ))
-                    .into_any_element()
+                    .child(
+                        SelectableRichText::new(
+                            styled,
+                            block_id,
+                            plain,
+                            Vec::new(),
+                            sel_range,
+                            theme.selection_bg,
+                            search_ranges,
+                            theme.search_match_bg,
+                            theme.search_match_active_bg,
+                            self.text_blocks.clone(),
+                        )
+                        .with_quote_ranges(
+                            quote_ranges,
+                            quote_bg,
+                            quote_ul,
+                        ),
+                    )
+                    .into_any_element();
+                self.wrap_with_inline_quote_slots(el, block_id..(block_id + 1), window, cx)
             }
             MdBlock::FootnoteDefinition { label, blocks, .. } => {
                 let mut container = div()
@@ -1149,7 +1562,7 @@ impl MarkdownPreviewView {
                     );
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
                 for b in blocks {
-                    body = body.child(self.render_block(b, cursor, cx));
+                    body = body.child(self.render_block(b, cursor, window, cx));
                 }
                 container = container.child(body);
                 container.into_any_element()
@@ -1163,6 +1576,7 @@ impl MarkdownPreviewView {
         start: u64,
         items: &[MdListItem],
         cursor: &mut usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut list_col = div().w_full().flex().flex_col().gap(px(6.0));
@@ -1205,7 +1619,7 @@ impl MarkdownPreviewView {
 
             let mut content_col = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
             for b in &item.blocks {
-                content_col = content_col.child(self.render_block(b, cursor, cx));
+                content_col = content_col.child(self.render_block(b, cursor, window, cx));
             }
 
             list_col = list_col.child(
@@ -1227,6 +1641,7 @@ impl MarkdownPreviewView {
         alert: Option<MdAlertKind>,
         blocks: &[MdBlock],
         cursor: &mut usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
@@ -1253,7 +1668,7 @@ impl MarkdownPreviewView {
             );
         }
         for b in blocks {
-            inner = inner.child(self.render_block(b, cursor, cx));
+            inner = inner.child(self.render_block(b, cursor, window, cx));
         }
 
         div()
@@ -1413,6 +1828,8 @@ impl MarkdownPreviewView {
             .selection
             .and_then(|sel| sel.range_for_block(block_id, code.len()));
         let search_ranges = self.search_ranges_for_block(block_id);
+        let quote_ranges = self.quote_ranges_for_block(block_id, code.len());
+        let (quote_bg, quote_ul) = self.quote_highlight_colors();
 
         div()
             .id(("md-code-scroll", block_id))
@@ -1424,18 +1841,21 @@ impl MarkdownPreviewView {
             .font(font(CODE_FONT))
             .text_size(px(theme.code_font_size))
             .line_height(px(theme.code_font_size * 1.5))
-            .child(SelectableRichText::new(
-                styled,
-                block_id,
-                plain,
-                Vec::new(),
-                sel_range,
-                theme.selection_bg,
-                search_ranges,
-                theme.search_match_bg,
-                theme.search_match_active_bg,
-                self.text_blocks.clone(),
-            ))
+            .child(
+                SelectableRichText::new(
+                    styled,
+                    block_id,
+                    plain,
+                    Vec::new(),
+                    sel_range,
+                    theme.selection_bg,
+                    search_ranges,
+                    theme.search_match_bg,
+                    theme.search_match_active_bg,
+                    self.text_blocks.clone(),
+                )
+                .with_quote_ranges(quote_ranges, quote_bg, quote_ul),
+            )
             .into_any_element()
     }
 
@@ -1505,6 +1925,8 @@ impl MarkdownPreviewView {
         headers: &[RichText],
         rows: &[Vec<RichText>],
         cursor: &mut usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
         let col_count = headers
@@ -1587,14 +2009,16 @@ impl MarkdownPreviewView {
             table_div = table_div.child(row_div);
         }
 
-        div()
+        let table_end = *cursor;
+        let table_el = div()
             .id(("md-table-scroll", table_id))
             .w_full()
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
             .rounded(px(8.0))
             .child(table_div)
-            .into_any_element()
+            .into_any_element();
+        self.wrap_with_inline_quote_slots(table_el, table_id..table_end, window, cx)
     }
 
     fn render_images(&self, images: &[MdImage], block_id: usize) -> impl IntoElement {
@@ -1813,10 +2237,143 @@ impl MarkdownPreviewView {
                     .child("×"),
             )
     }
+    fn render_context_menu(&self, anchor: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let can_copy = self.has_selection();
+        let can_reply = self.inline_quote_enabled && can_copy;
+        let hover_bg = theme.surface_elevated;
+        let fg = theme.fg;
+        let fg_muted = theme.fg_muted;
+        let fg_dim = theme.fg_dim;
+
+        let menu_row =
+            move |id: &'static str, label: &'static str, shortcut: &'static str, enabled: bool| {
+                div()
+                    .id(id)
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .text_size(aera_ui::rem_px(12.0))
+                    .text_color(if enabled { fg } else { fg_dim })
+                    .when(enabled, |d| {
+                        d.hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                    })
+                    .child(label)
+                    .when(!shortcut.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(aera_ui::rem_px(11.0))
+                                .text_color(if enabled { fg_muted } else { fg_dim })
+                                .child(shortcut),
+                        )
+                    })
+            };
+
+        deferred(
+            anchored()
+                .anchor(Anchor::TopLeft)
+                .position(anchor)
+                .snap_to_window_with_margin(px(8.0))
+                .child(
+                    div()
+                        .id("md-preview-context-menu")
+                        .w(px(216.0))
+                        .p(px(5.0))
+                        .rounded(px(10.0))
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_md()
+                        .occlude()
+                        .cursor(CursorStyle::Arrow)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.close_context_menu(cx);
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            menu_row(
+                                "md-ctx-copy",
+                                "Copy",
+                                aera_ui::shortcut_label!("C"),
+                                can_copy,
+                            )
+                            .when(can_copy, |d| {
+                                d.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(text) = this.selected_text() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    }
+                                    this.close_context_menu(cx);
+                                }))
+                            }),
+                        )
+                        .when(self.inline_quote_enabled, |menu| {
+                            menu.child(
+                                menu_row("md-ctx-reply", "Reply to Selection", "", can_reply).when(
+                                    can_reply,
+                                    |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_context_menu(cx);
+                                            this.request_inline_quote_from_selection("", cx);
+                                        }))
+                                    },
+                                ),
+                            )
+                        })
+                        .child(
+                            menu_row(
+                                "md-ctx-find",
+                                "Find in Preview",
+                                aera_ui::shortcut_label!("F"),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.close_context_menu(cx);
+                                    this.open_search(window, cx);
+                                },
+                            )),
+                        )
+                        .when(can_copy, |menu| {
+                            menu.child(
+                                div()
+                                    .h(px(1.0))
+                                    .my(px(2.0))
+                                    .mx(px(4.0))
+                                    .bg(theme.border_subtle),
+                            )
+                            .child(
+                                menu_row("md-ctx-clear", "Clear Selection", "Esc", true).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.selection = None;
+                                        this.is_selecting = false;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+    }
 }
 
 impl Render for MarkdownPreviewView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(focus) = self.pending_inline_focus.take() {
+            window.focus(&focus, cx);
+        }
         let doc = Arc::clone(&self.document);
         let max_width = self.theme.max_width;
         let fg_dim = self.theme.fg_dim;
@@ -1843,7 +2400,7 @@ impl Render for MarkdownPreviewView {
             );
         } else {
             for block in &doc.blocks {
-                doc_column = doc_column.child(self.render_block(block, &mut cursor, cx));
+                doc_column = doc_column.child(self.render_block(block, &mut cursor, window, cx));
             }
             if !doc.footnotes.is_empty() {
                 doc_column = doc_column.child(
@@ -1853,7 +2410,8 @@ impl Render for MarkdownPreviewView {
                         .child(div().w_full().h(px(1.0)).bg(border_subtle)),
                 );
                 for fn_block in &doc.footnotes {
-                    doc_column = doc_column.child(self.render_block(fn_block, &mut cursor, cx));
+                    doc_column =
+                        doc_column.child(self.render_block(fn_block, &mut cursor, window, cx));
                 }
             }
         }
@@ -1880,11 +2438,16 @@ impl Render for MarkdownPreviewView {
             },
         );
 
+        let context_menu_el = self
+            .context_menu
+            .map(|anchor| self.render_context_menu(anchor, cx));
+
         div()
             .image_cache(self.image_cache.clone())
             .id("markdown-preview-root")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::clear_selection))
@@ -1913,6 +2476,10 @@ impl Render for MarkdownPreviewView {
                             .restrict_scroll_to_axis()
                             .track_scroll(&self.scroll_handle)
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(Self::on_right_mouse_down),
+                            )
                             .cursor(if self.hovered_url.is_some() {
                                 CursorStyle::PointingHand
                             } else {
@@ -1957,7 +2524,8 @@ impl Render for MarkdownPreviewView {
                                 .text_ellipsis()
                                 .child(url.clone()),
                         )
-                    }),
+                    })
+                    .when_some(context_menu_el, ParentElement::child),
             )
     }
 }
@@ -1971,4 +2539,7 @@ mod mermaid;
 mod tests;
 
 use image_element::MarkdownImageElement;
-use links::{collect_plain_blocks, normalize_path, percent_decode, split_line_suffix};
+use links::{
+    BlockSourceInfo, block_line_range, collect_plain_blocks, extract_context_for_selection,
+    normalize_path, percent_decode, split_line_suffix,
+};

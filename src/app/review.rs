@@ -22,7 +22,7 @@ impl AeraApp {
         }
 
         if !ev.is_live_update {
-            self.clear_all_markdown_previews();
+            self.clear_all_markdown_previews(cx);
         }
         let diffs = &ev.diffs;
         let raw_patch = ev.raw_patch.as_deref();

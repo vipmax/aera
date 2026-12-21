@@ -1299,3 +1299,253 @@ fn mermaid_copy_icon_button_copies_source_without_layout_shift(cx: &mut TestAppC
         bounds_after.size
     );
 }
+
+#[gpui::test]
+fn inline_quote_type_over_selection_emits_event_and_manages_slots(cx: &mut TestAppContext) {
+    use std::sync::Mutex;
+
+    cx.update(init);
+    let md = "# Intro\n\nAlpha target phrase beta.\n\nSecond paragraph.\n";
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/docs/spec.md"),
+            "docs/spec.md".to_string(),
+            None,
+            md.to_string(),
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+
+    let events: Arc<Mutex<Vec<MarkdownPreviewEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sub = events.clone();
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &MarkdownPreviewEvent, _| {
+            events_sub.lock().expect("lock").push(ev.clone());
+        })
+    });
+
+    cx.update(|window, cx| {
+        let focus = view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // Select "target phrase" in block 1 (first paragraph).
+    let (block_id, start_off, end_off) = view.read_with(cx, |v, _| {
+        let (id, text) = v
+            .plain_blocks
+            .iter()
+            .find(|(_, t)| t.contains("target phrase"))
+            .expect("paragraph block");
+        let s = text.find("target phrase").expect("phrase");
+        (*id, s, s + "target phrase".len())
+    });
+    view.update(cx, |v, cx| {
+        v.selection = Some(TextSelection {
+            anchor: TextPos {
+                block_id,
+                offset: start_off,
+            },
+            head: TextPos {
+                block_id,
+                offset: end_off,
+            },
+        });
+        cx.notify();
+    });
+
+    // Disabled by default: typing must NOT emit InlineQuoteRequested.
+    cx.simulate_keystrokes("w");
+    cx.run_until_parked();
+    assert!(events.lock().expect("lock").is_empty());
+
+    // Enable inline quoting and type "w" over the selection.
+    view.update(cx, |v, cx| v.set_inline_quote_enabled(true, cx));
+    cx.simulate_keystrokes("w");
+    cx.run_until_parked();
+
+    let captured = events.lock().expect("lock").clone();
+    assert_eq!(captured.len(), 1);
+    match &captured[0] {
+        MarkdownPreviewEvent::InlineQuoteRequested {
+            file_path,
+            start_block_id,
+            start_offset,
+            end_block_id,
+            end_offset,
+            start_lineno,
+            end_lineno,
+            selected_text,
+            context_text,
+            initial_char,
+        } => {
+            assert_eq!(file_path, "docs/spec.md");
+            assert_eq!(*start_block_id, block_id);
+            assert_eq!(*start_offset, start_off);
+            assert_eq!(*end_block_id, block_id);
+            assert_eq!(*end_offset, end_off);
+            assert_eq!(*start_lineno, Some(3));
+            assert_eq!(*end_lineno, Some(3));
+            assert_eq!(selected_text, "target phrase");
+            assert_eq!(context_text, "Alpha target phrase beta.");
+            assert_eq!(initial_char, "w");
+        }
+        other => panic!("expected InlineQuoteRequested, got {other:?}"),
+    }
+
+    // Insert slot and verify lookup, highlight range, and rendering.
+    let slot = MarkdownInlineQuoteSlot {
+        id: 42,
+        after_block_id: block_id,
+        highlight: MarkdownQuoteHighlightRange {
+            slot_id: 42,
+            start_block_id: block_id,
+            start_offset: start_off,
+            end_block_id: block_id,
+            end_offset: end_off,
+        },
+        render: Arc::new(|_, _| {
+            div()
+                .debug_selector(|| "test-md-iq-slot".to_string())
+                .h(px(28.0))
+                .child("comment")
+                .into_any_element()
+        }),
+        on_dismiss: None,
+    };
+    view.update(cx, |v, cx| v.insert_inline_quote_slot(slot, cx));
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    assert!(cx.debug_bounds("test-md-iq-slot").is_some());
+    view.read_with(cx, |v, _| {
+        assert!(!v.has_selection());
+        assert_eq!(
+            v.find_inline_quote_slot(block_id, start_off, block_id, end_off),
+            Some(42)
+        );
+        assert_eq!(
+            v.quote_ranges_for_block(block_id, 25),
+            vec![start_off..end_off]
+        );
+    });
+
+    // Editing an unrelated later block preserves the slot.
+    events.lock().expect("lock").clear();
+    view.update(cx, |v, cx| {
+        v.set_content(
+            "# Intro\n\nAlpha target phrase beta.\n\nEdited second paragraph.\n".to_string(),
+            cx,
+        );
+    });
+    assert!(events.lock().expect("lock").is_empty());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.inline_quote_slot_ids()),
+        vec![42]
+    );
+
+    // Modifying the quoted block removes the slot and emits InlineQuoteSlotsRemoved.
+    view.update(cx, |v, cx| {
+        v.set_content("# Intro\n\nCompletely rewritten.\n".to_string(), cx);
+    });
+    assert_eq!(
+        view.read_with(cx, |v, _| v.inline_quote_slot_ids()),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        *events.lock().expect("lock"),
+        vec![MarkdownPreviewEvent::InlineQuoteSlotsRemoved(vec![42])]
+    );
+}
+
+#[gpui::test]
+fn inline_quote_code_block_lines_and_context_menu_escape(cx: &mut TestAppContext) {
+    use std::sync::Mutex;
+
+    cx.update(init);
+    let md = "# Code\n\n```rust\nfn one() {}\nfn two() {}\nfn three() {}\n```\n";
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/CODE.md"),
+            "CODE.md".to_string(),
+            None,
+            md.to_string(),
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+        .with_inline_quote_enabled(true)
+    });
+
+    let events: Arc<Mutex<Vec<MarkdownPreviewEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sub = events.clone();
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &MarkdownPreviewEvent, _| {
+            events_sub.lock().expect("lock").push(ev.clone());
+        })
+    });
+
+    cx.update(|window, cx| {
+        let focus = view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (code_block_id, start_off, end_off) = view.read_with(cx, |v, _| {
+        let (id, text) = v
+            .plain_blocks
+            .iter()
+            .find(|(_, t)| t.contains("fn two()"))
+            .expect("code block");
+        let s = text.find("two").expect("two");
+        (*id, s, s + "two".len())
+    });
+
+    view.update(cx, |v, cx| {
+        v.selection = Some(TextSelection {
+            anchor: TextPos {
+                block_id: code_block_id,
+                offset: start_off,
+            },
+            head: TextPos {
+                block_id: code_block_id,
+                offset: end_off,
+            },
+        });
+        v.context_menu = Some(point(px(40.0), px(40.0)));
+        cx.notify();
+    });
+
+    // Escape closes context menu first without clearing selection or closing preview.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(!v.has_context_menu());
+        assert!(v.has_selection());
+    });
+    assert!(events.lock().expect("lock").is_empty());
+
+    // Triggering quote from code block reports exact fenced code line number (line 5).
+    let emitted = view.update(cx, |v, cx| v.request_inline_quote_from_selection("", cx));
+    assert!(emitted);
+    let captured = events.lock().expect("lock").clone();
+    assert_eq!(captured.len(), 1);
+    match &captured[0] {
+        MarkdownPreviewEvent::InlineQuoteRequested {
+            start_lineno,
+            end_lineno,
+            selected_text,
+            context_text,
+            initial_char,
+            ..
+        } => {
+            assert_eq!(*start_lineno, Some(5));
+            assert_eq!(*end_lineno, Some(5));
+            assert_eq!(selected_text, "two");
+            assert_eq!(context_text, "fn two() {}");
+            assert_eq!(initial_char, "");
+        }
+        other => panic!("expected InlineQuoteRequested, got {other:?}"),
+    }
+}

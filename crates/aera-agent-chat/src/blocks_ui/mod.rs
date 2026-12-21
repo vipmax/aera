@@ -642,7 +642,12 @@ impl ChatView {
         self.queue
             .inline_quote_drafts
             .iter()
-            .filter(|d| d.multibuffer.is_none() && d.terminal.is_none() && d.item_id == item_id)
+            .filter(|d| {
+                d.multibuffer.is_none()
+                    && d.terminal.is_none()
+                    && d.markdown.is_none()
+                    && d.item_id == item_id
+            })
             .collect()
     }
 

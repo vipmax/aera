@@ -13,6 +13,7 @@ pub use parser::{
 };
 pub use theme::MarkdownPreviewTheme;
 pub use view::{
-    ClearSelection, CopySelection, Find, FindNext, FindPrev, MarkdownPreviewEvent,
-    MarkdownPreviewView, SelectAll, init,
+    ClearSelection, CopySelection, DismissMarkdownInlineQuoteFn, Find, FindNext, FindPrev,
+    MarkdownInlineQuoteSlot, MarkdownPreviewEvent, MarkdownPreviewView,
+    MarkdownQuoteHighlightRange, RenderMarkdownInlineQuoteFn, SelectAll, init,
 };

@@ -6,12 +6,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aera_agent_chat::{
-    AgentPanel, AgentSessionStore, ChatTheme, OpenedTerminalInlineQuote,
-    SessionPersistenceCallbacks, TerminalInlineQuoteRequest, TerminalQuoteCallbacks,
-    WorktreeOption,
+    AgentPanel, AgentSessionStore, ChatTheme, MarkdownInlineQuoteRequest, MarkdownQuoteCallbacks,
+    OpenedMarkdownInlineQuote, OpenedTerminalInlineQuote, SessionPersistenceCallbacks,
+    TerminalInlineQuoteRequest, TerminalQuoteCallbacks, WorktreeOption,
 };
 use aera_markdown_preview::{
-    MarkdownPreviewEvent, MarkdownPreviewTheme, MarkdownPreviewView, is_markdown_path,
+    MarkdownInlineQuoteSlot, MarkdownPreviewEvent, MarkdownPreviewTheme, MarkdownPreviewView,
+    MarkdownQuoteHighlightRange, is_markdown_path,
 };
 use aera_multibuffer::{
     DisplayMap, FileDiffStatus, MultiBuffer, MultiBufferEvent, MultiBufferTheme, MultiBufferView,
@@ -1663,7 +1664,8 @@ impl AeraApp {
         match event {
             PanelEvent::SelectContent { panel, content } => {
                 if content != PanelContent::Editor {
-                    self.slots[panel].clear_markdown_preview();
+                    self.clear_markdown_preview_in_panel(panel, cx);
+                    self.detach_global_search_inline_quotes(panel, cx);
                     if self.last_focused_editor_panel == Some(panel) {
                         self.last_focused_editor_panel = None;
                     }
@@ -1677,7 +1679,8 @@ impl AeraApp {
                 self.workspace.save();
             }
             PanelEvent::ClearContent(panel) => {
-                self.slots[panel].clear_markdown_preview();
+                self.clear_markdown_preview_in_panel(panel, cx);
+                self.detach_global_search_inline_quotes(panel, cx);
                 if self.last_focused_editor_panel == Some(panel) {
                     self.last_focused_editor_panel = None;
                 }
@@ -1688,7 +1691,8 @@ impl AeraApp {
                 self.workspace.save();
             }
             PanelEvent::Close(panel) => {
-                self.slots[panel].clear_markdown_preview();
+                self.clear_markdown_preview_in_panel(panel, cx);
+                self.detach_global_search_inline_quotes(panel, cx);
                 if self.last_focused_editor_panel == Some(panel) {
                     self.last_focused_editor_panel = None;
                 }
@@ -2091,7 +2095,11 @@ impl Render for AeraApp {
                     } else if let Some(panel_id) = this.focused_markdown_preview_panel(window, cx)
                         && let Some(preview) = &this.slots[panel_id.index()].markdown_preview
                     {
-                        if preview.view.read(cx).is_search_open() {
+                        if preview.view.read(cx).has_context_menu() {
+                            preview
+                                .view
+                                .update(cx, MarkdownPreviewView::close_context_menu);
+                        } else if preview.view.read(cx).is_search_open() {
                             preview
                                 .view
                                 .update(cx, |v, cx| v.close_search(Some(window), cx));

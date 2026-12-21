@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aera_multibuffer::{
-    DisplayMap, MultiBuffer, MultiBufferTheme, MultiBufferView, ProjectSearchQuery,
-    StreamedSearchHit, append_streamed_search_batch, search_project, update_project_search_files,
-    update_streamed_search_files,
+    DisplayMap, MultiBuffer, MultiBufferEvent, MultiBufferTheme, MultiBufferView,
+    ProjectSearchQuery, StreamedSearchHit, append_streamed_search_batch, search_project,
+    update_project_search_files, update_streamed_search_files,
 };
 use aera_remote::client::RemoteHostClient;
 use aera_remote::protocol::rpc::RpcRequest;
@@ -72,6 +72,7 @@ impl GlobalSearchState {
         let dm = Arc::new(DisplayMap::new(MultiBuffer::new()));
         let view = cx.new(|cx| {
             MultiBufferView::new(dm, mb_theme, cx)
+                .with_inline_quote_enabled(true)
                 .with_file_icon_painter(Some(std::sync::Arc::new(aera_file_icons::paint_file_icon)))
         });
         let query_input = cx.new(|cx| TextInput::new("Find in project...", cx).with_compact(true));
@@ -137,6 +138,27 @@ impl GlobalSearchState {
             }
         });
         let sub_view = cx.observe(&view, |_, _, cx| cx.notify());
+        let sub_events = cx.subscribe(
+            &view,
+            move |this: &mut AeraApp, mb_ent, ev: &MultiBufferEvent, cx| match ev {
+                MultiBufferEvent::InlineQuoteRequested { .. } => {
+                    this.handle_multibuffer_inline_quote(&mb_ent, ev, cx);
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
+                    this.handle_multibuffer_slots_removed(ids, cx);
+                }
+                MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
+                    this.handle_multibuffer_slots_remapped(remapped, cx);
+                }
+                MultiBufferEvent::PreviewMarkdownRequested(path) => {
+                    this.open_markdown_preview_by_rel_path_in_panel(panel_id, path, cx);
+                }
+                MultiBufferEvent::CloseFileRequested(_)
+                | MultiBufferEvent::Edited { .. }
+                | MultiBufferEvent::ExcerptExpanded
+                | MultiBufferEvent::SaveRequested => {}
+            },
+        );
 
         Self {
             active: false,
@@ -155,7 +177,7 @@ impl GlobalSearchState {
             last_submitted_query: None,
             search_task: None,
             active_remote_search: None,
-            _subscriptions: vec![sub_q, sub_inc, sub_exc, sub_view],
+            _subscriptions: vec![sub_q, sub_inc, sub_exc, sub_view, sub_events],
         }
     }
 
@@ -299,12 +321,35 @@ impl AeraApp {
         cx.notify();
     }
 
+    pub(crate) fn detach_global_search_inline_quotes(
+        &mut self,
+        panel_id: PanelId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.slots[panel_id.index()]
+            .global_search
+            .as_ref()
+            .map(|gs| gs.view.clone())
+        else {
+            return;
+        };
+        let removed_ids: Vec<u64> = view.update(cx, |v, cx| {
+            let ids: Vec<u64> = v.inline_quote_slots.iter().map(|s| s.block.id).collect();
+            v.clear_inline_quote_slots(cx);
+            ids
+        });
+        if !removed_ids.is_empty() {
+            self.handle_multibuffer_slots_removed(&removed_ids, cx);
+        }
+    }
+
     pub(crate) fn close_global_search(
         &mut self,
         panel_id: PanelId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.detach_global_search_inline_quotes(panel_id, cx);
         if let Some(gs) = self.slots[panel_id.index()].global_search.as_mut() {
             gs.cancel_active_remote_search();
             gs.active = false;

@@ -210,7 +210,7 @@ impl AeraApp {
     }
 
     pub(super) fn select_working_changes(&mut self, cx: &mut Context<Self>) {
-        self.clear_all_markdown_previews();
+        self.clear_all_markdown_previews(cx);
         self.commit_diff = None;
         self.commit_diff_generation = self.commit_diff_generation.wrapping_add(1);
         self.review_state = None;
@@ -223,7 +223,7 @@ impl AeraApp {
         target_file: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        self.clear_all_markdown_previews();
+        self.clear_all_markdown_previews(cx);
         self.review_state = None;
         self.ensure_editor_panel_visible(cx);
 
