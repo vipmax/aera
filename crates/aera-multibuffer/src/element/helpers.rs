@@ -1,8 +1,8 @@
 use super::{
     App, Bounds, CLOSE_BTN_HIT_LEFT, CODE_FONT, CODE_LEFT_PADDING, CachedLine, DiffLineKind,
-    DisplayMap, DisplayPoint, ExpandDirection, FileDiffStatus, GUTTER_WIDTH, HEADER_HEIGHT,
-    HeaderAction, HeaderStats, HeaderTitle, MultiBufferTheme, PaintFileIconFn, PathBuilder, Pixels,
-    Point, ResolvedDisplayLine, ShapeCache, ShapedLine, SharedString, SyntaxHighlighter, TextAlign,
+    DisplayMap, DisplayPoint, ExpandDirection, FileDiffStatus, GUTTER_WIDTH, HeaderAction,
+    HeaderStats, HeaderTitle, MultiBufferTheme, PaintFileIconFn, PathBuilder, Pixels, Point,
+    ResolvedDisplayLine, ShapeCache, ShapedLine, SharedString, SyntaxHighlighter, TextAlign,
     TextRun, TokenType, Window, can_preview_excerpt, clamp_char_boundary, fill, font,
     header_right_layout, hit_test_header_action_x, paint_chevron, point, prev_char_boundary, px,
     size,
@@ -64,9 +64,10 @@ pub(super) fn shape_header_lines(
         }
     };
 
+    let header_font_size = px(12.5 * theme.zoom());
     let title_shaped = window.text_system().shape_line(
         SharedString::from(title_text.clone()),
-        px(12.5),
+        header_font_size,
         &title_runs,
         None,
     );
@@ -133,7 +134,7 @@ pub(super) fn shape_stats_line(
     }
     Some(window.text_system().shape_line(
         SharedString::from(stats_text),
-        px(12.0),
+        px(12.0 * theme.zoom()),
         &stats_runs,
         None,
     ))
@@ -166,18 +167,24 @@ pub(super) fn paint_header_contents(
         return;
     }
 
+    let scale = theme.zoom();
+    let header_font_size = px(12.5 * scale);
     let mut faded_chevron = chevron_color;
     faded_chevron.a *= text_alpha;
     let title_offset_x = if let Some(paint_icon) = file_icon_painter {
         paint_chevron(
-            point(origin_x + px(16.0), origin_y + line_h * 0.5),
+            point(origin_x + px(16.0 * scale), origin_y + line_h * 0.5),
             is_collapsed,
             faded_chevron,
             window,
         );
-        let icon_size = px(13.0);
+        let icon_scale = aera_ui::icon_scale();
+        let icon_size = px((13.0 * icon_scale).min(f32::from(line_h) - 4.0).max(8.0));
         let icon_bounds = Bounds::new(
-            point(origin_x + px(28.0), origin_y + (line_h - icon_size) * 0.5),
+            point(
+                origin_x + px(28.0 * scale),
+                origin_y + (line_h - icon_size) * 0.5,
+            ),
             size(icon_size, icon_size),
         );
         paint_icon(
@@ -189,15 +196,15 @@ pub(super) fn paint_header_contents(
             window,
             cx,
         );
-        px(47.0)
+        px(28.0 * scale) + icon_size + px(6.0 * scale)
     } else {
         paint_chevron(
-            point(origin_x + px(17.0), origin_y + line_h * 0.5),
+            point(origin_x + px(17.0 * scale), origin_y + line_h * 0.5),
             is_collapsed,
             faded_chevron,
             window,
         );
-        px(34.0)
+        px(34.0 * scale)
     };
 
     let title_x = origin_x + title_offset_x;
@@ -254,7 +261,7 @@ pub(super) fn paint_header_contents(
         };
         let faded_shaped = window.text_system().shape_line(
             SharedString::from(title.text.clone()),
-            px(12.5),
+            header_font_size,
             &runs,
             None,
         );
@@ -294,10 +301,12 @@ pub(super) fn paint_header_contents(
             },
         ];
 
-        let truncated_shaped =
-            window
-                .text_system()
-                .shape_line(SharedString::from(truncated), px(12.5), &runs, None);
+        let truncated_shaped = window.text_system().shape_line(
+            SharedString::from(truncated),
+            header_font_size,
+            &runs,
+            None,
+        );
         let _ = truncated_shaped.paint(
             point(title_x, origin_y),
             line_h,
@@ -319,7 +328,7 @@ pub(super) fn paint_header_contents(
         };
         let name_shaped = window.text_system().shape_line(
             SharedString::from(name_only.to_string()),
-            px(12.5),
+            header_font_size,
             &[run],
             None,
         );
@@ -337,7 +346,7 @@ pub(super) fn paint_header_contents(
     if is_dirty {
         let mut dot_color: gpui::Hsla = theme.cursor.into();
         dot_color.a *= text_alpha;
-        let dot_size = px(6.0);
+        let dot_size = px(6.0 * scale);
         let max_dot_x = (origin_x + width - right_reserved - px(8.0)).max(title_x);
         let dot_x = (title_x + painted_title_w + px(8.0)).min(max_dot_x);
         let dot_bounds = Bounds::new(
@@ -345,7 +354,7 @@ pub(super) fn paint_header_contents(
             size(dot_size, dot_size),
         );
         let mut dot_quad = fill(dot_bounds, dot_color);
-        dot_quad.corner_radii = (3.0).into();
+        dot_quad.corner_radii = (3.0 * scale).into();
         window.paint_quad(dot_quad);
     }
 
@@ -389,12 +398,14 @@ pub(super) fn paint_header_contents(
         if is_preview_hovered {
             let mut hover_bg: gpui::Hsla = theme.fg_muted.into();
             hover_bg.a = 0.16 * text_alpha;
+            let pill_half = px(9.0 * scale);
+            let pill_size = px(18.0 * scale);
             let pill_bounds = Bounds::new(
-                point(center.x - px(9.0), center.y - px(9.0)),
-                size(px(18.0), px(18.0)),
+                point(center.x - pill_half, center.y - pill_half),
+                size(pill_size, pill_size),
             );
             let mut hover_quad = fill(pill_bounds, hover_bg);
-            hover_quad.corner_radii = (4.0).into();
+            hover_quad.corner_radii = (4.0 * scale).into();
             window.paint_quad(hover_quad);
         }
         let mut icon_color: gpui::Hsla = if is_preview_hovered {
@@ -403,7 +414,7 @@ pub(super) fn paint_header_contents(
             theme.fg_muted.into()
         };
         icon_color.a *= text_alpha;
-        paint_preview_icon(center, icon_color, window);
+        paint_preview_icon(center, aera_ui::icon_scale(), icon_color, window);
     }
 
     if let Some(center_right) = layout.close_center_right
@@ -413,12 +424,14 @@ pub(super) fn paint_header_contents(
         if is_close_hovered {
             let mut hover_bg: gpui::Hsla = theme.fg_muted.into();
             hover_bg.a = 0.16 * text_alpha;
+            let pill_half = px(9.0 * scale);
+            let pill_size = px(18.0 * scale);
             let pill_bounds = Bounds::new(
-                point(center.x - px(9.0), center.y - px(9.0)),
-                size(px(18.0), px(18.0)),
+                point(center.x - pill_half, center.y - pill_half),
+                size(pill_size, pill_size),
             );
             let mut hover_quad = fill(pill_bounds, hover_bg);
-            hover_quad.corner_radii = (4.0).into();
+            hover_quad.corner_radii = (4.0 * scale).into();
             window.paint_quad(hover_quad);
         }
         let mut icon_color: gpui::Hsla = if is_close_hovered {
@@ -427,26 +440,37 @@ pub(super) fn paint_header_contents(
             theme.fg_muted.into()
         };
         icon_color.a *= text_alpha;
-        paint_close_icon(center, icon_color, window);
+        paint_close_icon(center, aera_ui::icon_scale(), icon_color, window);
     }
 }
 
-pub(super) fn paint_close_icon(center: Point<Pixels>, color: gpui::Hsla, window: &mut Window) {
-    let mut builder = PathBuilder::stroke(px(1.3));
-    builder.move_to(point(center.x - px(3.5), center.y - px(3.5)));
-    builder.line_to(point(center.x + px(3.5), center.y + px(3.5)));
-    builder.move_to(point(center.x + px(3.5), center.y - px(3.5)));
-    builder.line_to(point(center.x - px(3.5), center.y + px(3.5)));
+pub(super) fn paint_close_icon(
+    center: Point<Pixels>,
+    scale: f32,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    let r = px(3.5 * scale);
+    let mut builder = PathBuilder::stroke(px(1.3 * scale));
+    builder.move_to(point(center.x - r, center.y - r));
+    builder.line_to(point(center.x + r, center.y + r));
+    builder.move_to(point(center.x + r, center.y - r));
+    builder.line_to(point(center.x - r, center.y + r));
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
 }
 
-pub(super) fn paint_preview_icon(center: Point<Pixels>, color: gpui::Hsla, window: &mut Window) {
-    let half_w = 5.4_f32;
-    let half_h = 3.2_f32;
+pub(super) fn paint_preview_icon(
+    center: Point<Pixels>,
+    scale: f32,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    let half_w = 5.4_f32 * scale;
+    let half_h = 3.2_f32 * scale;
     let steps = 10usize;
-    let mut outline = PathBuilder::stroke(px(1.2));
+    let mut outline = PathBuilder::stroke(px(1.2 * scale));
     for i in 0..=steps {
         let t = -1.0 + 2.0 * (i as f32 / steps as f32);
         let x = half_w * t;
@@ -468,8 +492,8 @@ pub(super) fn paint_preview_icon(center: Point<Pixels>, color: gpui::Hsla, windo
         window.paint_path(path, color);
     }
 
-    let radius = 1.5_f32;
-    let mut pupil = PathBuilder::stroke(px(1.15));
+    let radius = 1.5_f32 * scale;
+    let mut pupil = PathBuilder::stroke(px(1.15 * scale));
     for i in 0..=12 {
         let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
         let pt = point(
@@ -491,15 +515,16 @@ pub(super) fn sticky_header_state(
     display_map: &DisplayMap,
     current_scroll: f64,
     line_height: f32,
+    header_height: f32,
 ) -> Option<(usize, f32)> {
-    let first_visible = display_map.line_at_y(current_scroll, line_height, HEADER_HEIGHT);
+    let first_visible = display_map.line_at_y(current_scroll, line_height, header_height);
     let first_loc_idx = display_map.excerpt_index_for_display_line(first_visible)?;
     let header_loc_idx = (0..=first_loc_idx)
         .rev()
         .find(|&idx| display_map.excerpt_locations[idx].has_header)?;
     let header_loc = &display_map.excerpt_locations[header_loc_idx];
     let header_top =
-        display_map.y_for_line(header_loc.display_range.start, line_height, HEADER_HEIGHT);
+        display_map.y_for_line(header_loc.display_range.start, line_height, header_height);
     if current_scroll <= header_top + 0.001 {
         return None;
     }
@@ -512,10 +537,10 @@ pub(super) fn sticky_header_state(
         .find(|loc| loc.has_header)
     {
         let next_header_top =
-            display_map.y_for_line(next_loc.display_range.start, line_height, HEADER_HEIGHT)
+            display_map.y_for_line(next_loc.display_range.start, line_height, header_height)
                 - current_scroll;
-        if next_header_top < f64::from(HEADER_HEIGHT) {
-            sticky_offset_y = next_header_top as f32 - HEADER_HEIGHT;
+        if next_header_top < f64::from(header_height) {
+            sticky_offset_y = next_header_top as f32 - header_height;
         }
     }
     Some((header_loc.excerpt_index, sticky_offset_y))
@@ -547,6 +572,7 @@ pub(super) fn hit_test_header_action_button(
     bounds: Bounds<Pixels>,
     current_scroll: f64,
     line_height: f32,
+    header_height: f32,
     display_map: &DisplayMap,
     cache: &ShapeCache,
 ) -> Option<(HeaderAction, SharedString)> {
@@ -554,9 +580,9 @@ pub(super) fn hit_test_header_action_button(
     let rel_y = f32::from(pos.y - bounds.origin.y);
     let version = display_map.multi_buffer.version;
     if let Some((target_excerpt, sticky_offset_y)) =
-        sticky_header_state(display_map, current_scroll, line_height)
+        sticky_header_state(display_map, current_scroll, line_height, header_height)
         && rel_y >= sticky_offset_y
-        && rel_y < sticky_offset_y + HEADER_HEIGHT
+        && rel_y < sticky_offset_y + header_height
     {
         let excerpt = &display_map.multi_buffer.excerpts[target_excerpt];
         let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
@@ -570,7 +596,7 @@ pub(super) fn hit_test_header_action_button(
         let line_idx = display_map.line_at_y(
             current_scroll + f64::from(rel_y),
             line_height,
-            HEADER_HEIGHT,
+            header_height,
         );
         if let Some(loc_idx) = display_map.excerpt_index_for_display_line(line_idx)
             && let Some(loc) = display_map.excerpt_locations.get(loc_idx)
@@ -595,33 +621,34 @@ pub(super) fn paint_expand_icon(
     color: gpui::Hsla,
     window: &mut Window,
 ) {
-    let mut builder = PathBuilder::stroke(px(1.35));
+    let s = aera_ui::rem_scale(window);
+    let mut builder = PathBuilder::stroke(px(1.35 * s));
     match direction {
         ExpandDirection::Up => {
-            builder.move_to(point(center.x - px(4.0), center.y - px(5.0)));
-            builder.line_to(point(center.x + px(4.0), center.y - px(5.0)));
-            builder.move_to(point(center.x, center.y + px(4.6)));
-            builder.line_to(point(center.x, center.y - px(2.2)));
-            builder.move_to(point(center.x - px(3.5), center.y + px(1.3)));
-            builder.line_to(point(center.x, center.y - px(2.2)));
-            builder.line_to(point(center.x + px(3.5), center.y + px(1.3)));
+            builder.move_to(point(center.x - px(4.0 * s), center.y - px(5.0 * s)));
+            builder.line_to(point(center.x + px(4.0 * s), center.y - px(5.0 * s)));
+            builder.move_to(point(center.x, center.y + px(4.6 * s)));
+            builder.line_to(point(center.x, center.y - px(2.2 * s)));
+            builder.move_to(point(center.x - px(3.5 * s), center.y + px(1.3 * s)));
+            builder.line_to(point(center.x, center.y - px(2.2 * s)));
+            builder.line_to(point(center.x + px(3.5 * s), center.y + px(1.3 * s)));
         }
         ExpandDirection::Down => {
-            builder.move_to(point(center.x - px(4.0), center.y + px(5.0)));
-            builder.line_to(point(center.x + px(4.0), center.y + px(5.0)));
-            builder.move_to(point(center.x, center.y - px(4.6)));
-            builder.line_to(point(center.x, center.y + px(2.2)));
-            builder.move_to(point(center.x - px(3.5), center.y - px(1.3)));
-            builder.line_to(point(center.x, center.y + px(2.2)));
-            builder.line_to(point(center.x + px(3.5), center.y - px(1.3)));
+            builder.move_to(point(center.x - px(4.0 * s), center.y + px(5.0 * s)));
+            builder.line_to(point(center.x + px(4.0 * s), center.y + px(5.0 * s)));
+            builder.move_to(point(center.x, center.y - px(4.6 * s)));
+            builder.line_to(point(center.x, center.y + px(2.2 * s)));
+            builder.move_to(point(center.x - px(3.5 * s), center.y - px(1.3 * s)));
+            builder.line_to(point(center.x, center.y + px(2.2 * s)));
+            builder.line_to(point(center.x + px(3.5 * s), center.y - px(1.3 * s)));
         }
         ExpandDirection::UpAndDown => {
-            builder.move_to(point(center.x - px(3.5), center.y - px(1.6)));
-            builder.line_to(point(center.x, center.y - px(5.1)));
-            builder.line_to(point(center.x + px(3.5), center.y - px(1.6)));
-            builder.move_to(point(center.x - px(3.5), center.y + px(1.6)));
-            builder.line_to(point(center.x, center.y + px(5.1)));
-            builder.line_to(point(center.x + px(3.5), center.y + px(1.6)));
+            builder.move_to(point(center.x - px(3.5 * s), center.y - px(1.6 * s)));
+            builder.line_to(point(center.x, center.y - px(5.1 * s)));
+            builder.line_to(point(center.x + px(3.5 * s), center.y - px(1.6 * s)));
+            builder.move_to(point(center.x - px(3.5 * s), center.y + px(1.6 * s)));
+            builder.line_to(point(center.x, center.y + px(5.1 * s)));
+            builder.line_to(point(center.x + px(3.5 * s), center.y + px(1.6 * s)));
         }
     }
     if let Ok(path) = builder.build() {
@@ -650,7 +677,7 @@ pub(super) fn hit_test_code_position(
     let clamped = display_map.line_at_y(
         current_scroll + f64::from(rel_y),
         theme.line_height,
-        HEADER_HEIGHT,
+        theme.header_height(),
     );
 
     let code_row = find_nearest_code_line(display_map, clamped, prefer_down)?;
@@ -668,7 +695,8 @@ pub(super) fn hit_test_code_position(
     let col = if let Some(CachedLine::Code(code)) = cache.get(code_row, version) {
         code.text.closest_index_for_x(rel_x)
     } else {
-        let code_font = font(CODE_FONT);
+        let mut code_font = font(CODE_FONT);
+        code_font.weight = theme.font_weight;
         let (shaped, _) = shape_code_text(
             text,
             language,

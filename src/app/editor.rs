@@ -1297,7 +1297,8 @@ impl AeraApp {
             };
         TerminalOptions {
             default_display_mode: self.settings.terminal_default_mode.into(),
-            font_size: self.settings.terminal_font_size,
+            font_size: self.effective_terminal_font_size(),
+            font_weight: self.settings.terminal_font_weight.to_gpui(),
             shell: self.settings.terminal_shell_override(),
             command_override: None,
             remote_pty_connector,

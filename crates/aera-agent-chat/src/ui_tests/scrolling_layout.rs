@@ -3671,3 +3671,230 @@ fn test_config_menu_optional_search_filters_and_selects(cx: &mut TestAppContext)
         assert_eq!(v.overlays.config_menu_filter.read(cx).value(), "");
     });
 }
+
+#[gpui::test]
+fn test_first_scroll_after_ui_zoom_remeasures_without_jumps_and_preserves_parse_caches(
+    cx: &mut TestAppContext,
+) {
+    use std::fmt::Write as _;
+
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+    use gpui::Bounds;
+
+    use crate::AcpEvent;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let op = v.model.clear_for_replay();
+        v.apply_ops(vec![op]);
+        v.set_smooth_scroll(false, cx);
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("show long conversation", cx);
+            });
+            v.submit_input(cx);
+
+            let mut body = String::new();
+            for i in 1..=35 {
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                if i % 10 == 0 {
+                    let _ = write!(
+                        body,
+                        "```rust\nfn block_{i}(x: usize) -> usize {{\n    x.saturating_add({i})\n}}\n```"
+                    );
+                } else if i == 15 {
+                    body.push_str("| Col A | Col B |\n| --- | --- |\n| one | two |\n| three | four |");
+                } else {
+                    let _ = write!(
+                        body,
+                        "Paragraph {i}: long enough text to wrap across multiple lines at zoomed UI scale and verify smooth upward scrolling without height jumps."
+                    );
+                }
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(body),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+
+        // Scroll from top to bottom at 100% zoom so every row is measured and parse caches are warm.
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        for _ in 0..40 {
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_by(px(120.));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        }
+        view.update(cx, |v, cx| {
+            v.scroll_to_end();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+
+        let (text_before, code_before, table_before, last_item_ix, height_100) = {
+            let v = view.read(cx);
+            assert_eq!(
+                v.list_state.unmeasured_count_for_test(),
+                0,
+                "all rows should be measured at 100% zoom before zooming"
+            );
+            let last_ix = v.model.items.len() - 1;
+            let h = v
+                .row_bounds(last_ix)
+                .expect("last item bounds at 100% zoom")
+                .size
+                .height;
+            (
+                v.render_cache.text.borrow().len(),
+                v.render_cache.code.borrow().len(),
+                v.render_cache.table.borrow().len(),
+                last_ix,
+                h,
+            )
+        };
+        assert!(text_before > 10, "expected warm text cache before zoom");
+        assert!(code_before >= 3, "expected warm code cache before zoom");
+        assert!(table_before >= 1, "expected warm table cache before zoom");
+
+        // Zoom from 100% -> 200% (theme metrics + window rem size, same palette colors).
+        view.update(cx, |v, cx| {
+            let mut zoomed = v.theme.clone();
+            zoomed.ui_zoom = 2.0;
+            let mut syn = (*zoomed.syntax).clone();
+            syn.font_size *= 2.0;
+            syn.gutter_font_size *= 2.0;
+            syn.line_height *= 2.0;
+            syn.ui_zoom = 2.0;
+            zoomed.syntax = std::sync::Arc::new(syn);
+            v.set_theme(zoomed, cx);
+        });
+        window.set_rem_size(px(aera_ui::DEFAULT_REM_SIZE * 2.0));
+        window.draw(cx).clear(cx);
+
+        let (text_after, code_after, table_after, unmeasured_after_zoom, height_200) = {
+            let v = view.read(cx);
+            let h = v
+                .row_bounds(last_item_ix)
+                .expect("last item bounds at 200% zoom")
+                .size
+                .height;
+            (
+                v.render_cache.text.borrow().len(),
+                v.render_cache.code.borrow().len(),
+                v.render_cache.table.borrow().len(),
+                v.list_state.unmeasured_count_for_test(),
+                h,
+            )
+        };
+        assert_eq!(
+            text_after, text_before,
+            "zoom-only set_theme must preserve parsed markdown text cache"
+        );
+        assert_eq!(
+            code_after, code_before,
+            "zoom-only set_theme must preserve syntax-highlighted code cache"
+        );
+        assert_eq!(
+            table_after, table_before,
+            "zoom-only set_theme must preserve parsed markdown table cache"
+        );
+        assert!(
+            unmeasured_after_zoom > 0,
+            "off-screen rows must be marked unmeasured after zoom so upward anchor protection runs"
+        );
+        assert!(
+            height_200 > height_100 * 1.4,
+            "row height at 200% zoom ({height_200:?}) must grow significantly over 100% zoom ({height_100:?})"
+        );
+
+        // First upward scroll after zoom: every step must shift visible rows down by the exact
+        // scroll delta (no reverse jumps when off-screen rows enter from above).
+        let step = px(32.);
+        let mut checked_steps = 0usize;
+        for step_ix in 0..30 {
+            let before_rows: Vec<(usize, Bounds<Pixels>)> = view
+                .read(cx)
+                .selection_state
+                .rendered_row_bounds
+                .borrow()
+                .clone();
+
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_by(-step);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+
+            let after_rows: Vec<(usize, Bounds<Pixels>)> = view
+                .read(cx)
+                .selection_state
+                .rendered_row_bounds
+                .borrow()
+                .clone();
+
+            if let Some(&(ref_ix, before_b)) = before_rows
+                .iter()
+                .find(|&&(ix, _)| after_rows.iter().any(|&(aix, _)| aix == ix))
+            {
+                let after_b = after_rows
+                    .iter()
+                    .find(|&&(aix, _)| aix == ref_ix)
+                    .map(|&(_, b)| b)
+                    .expect("reference row in after_rows");
+                let actual_shift = after_b.top() - before_b.top();
+                // Stop asserting exact step once we hit the very top of the list.
+                let at_top = view.read(cx).list_state.logical_scroll_top()
+                    == ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    };
+                if !at_top {
+                    assert!(
+                        (actual_shift - step).abs() <= px(1.5),
+                        "step {step_ix} (row {ref_ix}): expected smooth +{step:?} shift on first upward scroll after zoom, got {actual_shift:?} (before={before_b:?}, after={after_b:?})"
+                    );
+                    checked_steps += 1;
+                }
+            }
+        }
+        assert!(
+            checked_steps >= 10,
+            "expected at least 10 verified upward scroll steps, got {checked_steps}"
+        );
+    });
+}

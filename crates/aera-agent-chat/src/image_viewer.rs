@@ -689,7 +689,12 @@ impl ImageViewerModal {
             .when(!enabled, |d| {
                 d.on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             })
-            .child(svg().data(icon_svg).size(px(16.)).text_color(icon_color))
+            .child(
+                svg()
+                    .data(icon_svg)
+                    .size(aera_ui::icon_px(16.))
+                    .text_color(icon_color),
+            )
     }
 }
 

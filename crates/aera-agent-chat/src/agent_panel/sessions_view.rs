@@ -261,7 +261,7 @@ impl AgentPanel {
                             .child(
                                 div()
                                     .w_full()
-                                    .text_size(px(12.5))
+                                    .text_size(aera_ui::rem_px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .truncate()
@@ -270,7 +270,7 @@ impl AgentPanel {
                             .child(
                                 div()
                                     .w_full()
-                                    .text_size(px(11.))
+                                    .text_size(aera_ui::rem_px(11.))
                                     .text_color(theme.muted)
                                     .truncate()
                                     .child(meta_line),
@@ -281,7 +281,7 @@ impl AgentPanel {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .text_size(px(10.5))
+                                    .text_size(aera_ui::rem_px(10.5))
                                     .text_color(theme.dim)
                                     .child(div().font(aera_ui::monospace_font()).child(short_id))
                                     .child("·")
@@ -343,7 +343,7 @@ impl AgentPanel {
                                     .child(
                                         svg()
                                             .data(CLOSE_SVG)
-                                            .size(px(12.))
+                                            .size(aera_ui::icon_px(12.))
                                             .flex_shrink_0()
                                             .text_color(if is_kill_armed {
                                                 theme.danger
@@ -523,7 +523,7 @@ impl AgentPanel {
                             .child(
                                 div()
                                     .w_full()
-                                    .text_size(px(12.5))
+                                    .text_size(aera_ui::rem_px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .truncate()
@@ -535,7 +535,7 @@ impl AgentPanel {
                                 d.child(
                                     div()
                                         .w_full()
-                                        .text_size(px(11.))
+                                        .text_size(aera_ui::rem_px(11.))
                                         .text_color(theme.accent)
                                         .truncate()
                                         .child(snip),
@@ -548,7 +548,7 @@ impl AgentPanel {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
-                                    .text_size(px(11.))
+                                    .text_size(aera_ui::rem_px(11.))
                                     .text_color(theme.muted)
                                     .child(div().flex_shrink_0().child(agent_line))
                                     .when_some(item.role_name.clone(), |d, rname| {
@@ -565,7 +565,7 @@ impl AgentPanel {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
-                                    .text_size(px(10.5))
+                                    .text_size(aera_ui::rem_px(10.5))
                                     .text_color(theme.dim)
                                     .when_some(where_prefix, |d, loc| {
                                         d.child(
@@ -581,7 +581,7 @@ impl AgentPanel {
                                         d.child(
                                             svg()
                                                 .data(GIT_BRANCH_SVG)
-                                                .size(px(10.5))
+                                                .size(aera_ui::icon_px(10.5))
                                                 .flex_shrink_0()
                                                 .text_color(theme.muted),
                                         )
@@ -658,7 +658,7 @@ impl AgentPanel {
                                         .child(
                                             svg()
                                                 .data(CLOSE_SVG)
-                                                .size(px(12.))
+                                                .size(aera_ui::icon_px(12.))
                                                 .flex_shrink_0()
                                                 .text_color(if is_close_armed {
                                                     theme.danger
@@ -713,7 +713,7 @@ impl AgentPanel {
                                         .child(
                                             svg()
                                                 .data(CLOSE_SVG)
-                                                .size(px(12.))
+                                                .size(aera_ui::icon_px(12.))
                                                 .flex_shrink_0()
                                                 .text_color(if is_kill_armed {
                                                     theme.danger
@@ -763,7 +763,7 @@ impl AgentPanel {
                                     .child(
                                         svg()
                                             .data(TRASH_SVG)
-                                            .size(px(12.))
+                                            .size(aera_ui::icon_px(12.))
                                             .flex_shrink_0()
                                             .text_color(if is_delete_armed {
                                                 theme.danger
@@ -787,7 +787,7 @@ impl AgentPanel {
                 div()
                     .px(px(10.))
                     .py(px(12.))
-                    .text_size(px(12.))
+                    .text_size(aera_ui::rem_px(12.))
                     .text_color(theme.dim)
                     .child(msg),
             );
@@ -818,7 +818,7 @@ impl AgentPanel {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(aera_ui::rem_px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .child("Sessions"),
@@ -830,7 +830,7 @@ impl AgentPanel {
                                         .py(px(1.))
                                         .rounded_full()
                                         .bg(theme.control)
-                                        .text_size(px(11.))
+                                        .text_size(aera_ui::rem_px(11.))
                                         .text_color(theme.muted)
                                         .child(total_badge_count.to_string()),
                                 )
@@ -853,7 +853,7 @@ impl AgentPanel {
                                     .cursor(CursorStyle::PointingHand)
                                     .when(show_all, |d| d.bg(theme.control))
                                     .hover(move |s| s.bg(hover_bg))
-                                    .text_size(px(11.))
+                                    .text_size(aera_ui::rem_px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if show_all { theme.accent } else { theme.dim })
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -886,7 +886,7 @@ impl AgentPanel {
                                     .child(
                                         svg()
                                             .data(SEARCH_ICON_SVG)
-                                            .size(px(12.))
+                                            .size(aera_ui::icon_px(12.))
                                             .flex_shrink_0()
                                             .text_color(if self.sessions_search_open {
                                                 theme.accent
@@ -916,7 +916,7 @@ impl AgentPanel {
                                     .child(
                                         svg()
                                             .data(REFRESH_ICON_SVG)
-                                            .size(px(12.))
+                                            .size(aera_ui::icon_px(12.))
                                             .flex_shrink_0()
                                             .text_color(theme.muted),
                                     ),

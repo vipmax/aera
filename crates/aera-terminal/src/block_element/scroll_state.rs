@@ -1,9 +1,9 @@
 use super::{
-    BlockRangesCache, HEADER_HEIGHT, HeaderButtonKind, Instant, LINE_HEIGHT, Rc, RefCell,
+    BlockFontMetrics, BlockRangesCache, FONT_SIZE, HeaderButtonKind, Instant, Rc, RefCell,
     TerminalBlock, TerminalInlineQuoteSlot, TerminalQuoteSelection, TerminalScrollAxis,
     TerminalSelection, TerminalSelectionMode, TerminalShapeCache, clamp_char_boundary,
-    clamp_finite_f64, compute_block_ranges_with_slots, line_y_offset_in_block,
-    slot_y_offset_in_block,
+    clamp_finite_f64, compute_block_ranges_with_metrics, line_y_offset_in_block_with_metrics,
+    slot_y_offset_in_block_with_metrics,
 };
 
 /// A single case-insensitive search match inside a [`TerminalBlock`] line.
@@ -44,6 +44,8 @@ pub struct TerminalScrollState {
     pub active_search_match: usize,
     pub shape_cache: Rc<RefCell<TerminalShapeCache>>,
     pub cached_ranges: BlockRangesCache,
+    pub font_size: f32,
+    pub font_weight: gpui::FontWeight,
 }
 
 impl Default for TerminalScrollState {
@@ -75,11 +77,17 @@ impl Default for TerminalScrollState {
             active_search_match: 0,
             shape_cache: Rc::new(RefCell::new(TerminalShapeCache::new())),
             cached_ranges: BlockRangesCache::default(),
+            font_size: FONT_SIZE,
+            font_weight: gpui::FontWeight::NORMAL,
         }
     }
 }
 
 impl TerminalScrollState {
+    #[must_use]
+    pub fn metrics(&self) -> BlockFontMetrics {
+        BlockFontMetrics::from_font(self.font_size, self.font_weight)
+    }
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_to_bottom_pending = true;
         self.stick_to_bottom = true;
@@ -157,14 +165,16 @@ impl TerminalScrollState {
         blocks: &[TerminalBlock],
         slots: &[TerminalInlineQuoteSlot],
     ) {
-        let (ranges, total_h) = compute_block_ranges_with_slots(blocks, slots);
+        let metrics = self.metrics();
+        let (ranges, total_h) = compute_block_ranges_with_metrics(blocks, slots, metrics);
         let Some(range) = ranges.get(block_idx) else {
             return;
         };
         let Some(block) = blocks.get(block_idx) else {
             return;
         };
-        let line_y = range.y_start + line_y_offset_in_block(block, line_idx, slots);
+        let line_y =
+            range.y_start + line_y_offset_in_block_with_metrics(block, line_idx, slots, metrics);
         let max_scroll = if total_h.is_finite() && self.last_viewport_height.is_finite() {
             (total_h - self.last_viewport_height).max(0.0)
         } else {
@@ -185,6 +195,7 @@ impl TerminalScrollState {
         if self.last_viewport_height <= 0.0 {
             return;
         }
+        let metrics = self.metrics();
         let Some(slot_index) = slots.iter().position(|s| s.block.id == slot_id) else {
             return;
         };
@@ -193,23 +204,24 @@ impl TerminalScrollState {
             return;
         };
         let block = &blocks[block_idx];
-        let Some(y_rel) = slot_y_offset_in_block(block, slot_index, slots) else {
+        let Some(y_rel) = slot_y_offset_in_block_with_metrics(block, slot_index, slots, metrics)
+        else {
             return;
         };
-        let (ranges, total_h) = compute_block_ranges_with_slots(blocks, slots);
+        let (ranges, total_h) = compute_block_ranges_with_metrics(blocks, slots, metrics);
         let Some(range) = ranges.get(block_idx) else {
             return;
         };
         let slot_top = range.y_start + y_rel;
         let slot_bottom =
-            slot_top + slot.block.height_in_lines.max(1) as f64 * f64::from(LINE_HEIGHT);
+            slot_top + slot.block.height_in_lines.max(1) as f64 * f64::from(metrics.line_height);
         let vp_h = self.last_viewport_height;
         let max_scroll = if total_h.is_finite() && vp_h.is_finite() {
             (total_h - vp_h).max(0.0)
         } else {
             0.0
         };
-        let top_clearance = f64::from(HEADER_HEIGHT);
+        let top_clearance = f64::from(metrics.header_height);
         let mut next_scroll = clamp_finite_f64(self.current_scroll_y, 0.0, max_scroll);
         if slot_top < next_scroll + top_clearance {
             next_scroll = (slot_top - top_clearance).max(0.0);

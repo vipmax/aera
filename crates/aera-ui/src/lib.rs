@@ -17,6 +17,60 @@ pub fn init(cx: &mut App) {
     text_input::bind_keys(cx);
 }
 
+/// Default GPUI root `rem` size in logical pixels at 100% zoom (`1.0`).
+pub const DEFAULT_REM_SIZE: f32 = 16.0;
+
+static ICON_SCALE_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+/// Sets the global UI icon scale multiplier (combining user icon size and UI zoom).
+pub fn set_icon_scale(scale: f32) {
+    let sanitized = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.4, 4.0)
+    } else {
+        1.0
+    };
+    ICON_SCALE_BITS.store(sanitized.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the active UI icon scale multiplier (`1.0` at default icon size and 100% zoom).
+#[inline]
+pub fn icon_scale() -> f32 {
+    let scale = f32::from_bits(ICON_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed));
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Scales an icon dimension (defined at default icon size / 100% zoom) into logical pixels.
+#[inline]
+pub fn icon_px(px_at_default: f32) -> gpui::Pixels {
+    gpui::px(px_at_default * icon_scale())
+}
+
+/// Converts a logical pixel size at 100% zoom into [`gpui::Rems`] so it scales
+/// automatically with [`gpui::Window::set_rem_size`].
+///
+/// Because `16.0` is an exact power of two (`2^4`), `(px / 16.0) * 16.0 == px`
+/// bit-for-bit at 100% zoom.
+#[inline]
+pub const fn rem_px(px_at_default_zoom: f32) -> gpui::Rems {
+    gpui::rems(px_at_default_zoom / DEFAULT_REM_SIZE)
+}
+
+/// Returns the active UI zoom multiplier derived from `window.rem_size()`.
+#[inline]
+pub fn rem_scale(window: &Window) -> f32 {
+    let scale = f32::from(window.rem_size()) / DEFAULT_REM_SIZE;
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -1011,15 +1065,16 @@ impl Element for OverlayScrollbar {
 
 /// Paints a small collapsible chevron (`>` when collapsed, `v` when expanded) centered at `center`.
 pub fn paint_chevron(center: Point<Pixels>, is_collapsed: bool, color: Hsla, window: &mut Window) {
-    let mut builder = PathBuilder::stroke(px(1.4));
+    let s = icon_scale();
+    let mut builder = PathBuilder::stroke(px(1.4 * s));
     if is_collapsed {
-        builder.move_to(point(center.x - px(1.5), center.y - px(3.5)));
-        builder.line_to(point(center.x + px(2.0), center.y));
-        builder.line_to(point(center.x - px(1.5), center.y + px(3.5)));
+        builder.move_to(point(center.x - px(1.5 * s), center.y - px(3.5 * s)));
+        builder.line_to(point(center.x + px(2.0 * s), center.y));
+        builder.line_to(point(center.x - px(1.5 * s), center.y + px(3.5 * s)));
     } else {
-        builder.move_to(point(center.x - px(3.5), center.y - px(1.5)));
-        builder.line_to(point(center.x, center.y + px(2.0)));
-        builder.line_to(point(center.x + px(3.5), center.y - px(1.5)));
+        builder.move_to(point(center.x - px(3.5 * s), center.y - px(1.5 * s)));
+        builder.line_to(point(center.x, center.y + px(2.0 * s)));
+        builder.line_to(point(center.x + px(3.5 * s), center.y - px(1.5 * s)));
     }
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);

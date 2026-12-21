@@ -83,7 +83,7 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .text_size(px(12.5))
+                            .text_size(aera_ui::rem_px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.accent_fg)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -93,7 +93,7 @@ impl ChatView {
                             .child(
                                 svg()
                                     .data(EXTERNAL_LINK_SVG)
-                                    .size(px(13.))
+                                    .size(aera_ui::icon_px(13.))
                                     .flex_shrink_0()
                                     .text_color(t.accent_fg),
                             )
@@ -109,7 +109,7 @@ impl ChatView {
                             .bg(t.control)
                             .hover(move |s| s.bg(hover_bg).text_color(fg))
                             .cursor_pointer()
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(t.muted)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -134,7 +134,7 @@ impl ChatView {
                 .child(
                     div().flex().items_center().gap(px(8.)).child(dot).child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(aera_ui::rem_px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.fg)
                             .child("Waiting for authentication…"),
@@ -142,7 +142,7 @@ impl ChatView {
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(aera_ui::rem_px(12.))
                         .text_color(t.muted)
                         .text_center()
                         .child("Please complete sign-in in your browser window."),
@@ -158,7 +158,7 @@ impl ChatView {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg).text_color(fg))
-                        .text_size(px(12.))
+                        .text_size(aera_ui::rem_px(12.))
                         .text_color(t.muted)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -229,7 +229,7 @@ impl ChatView {
                                 .child(
                                     svg()
                                         .data(auth_method_svg(&method.id))
-                                        .size(px(14.))
+                                        .size(aera_ui::icon_px(14.))
                                         .flex_shrink_0()
                                         .text_color(icon_fg),
                                 ),
@@ -243,7 +243,7 @@ impl ChatView {
                                 .gap(px(2.))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_size(aera_ui::rem_px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.fg)
                                         .truncate()
@@ -252,7 +252,7 @@ impl ChatView {
                                 .when_some(method_desc, |d, desc| {
                                     d.child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(aera_ui::rem_px(11.5))
                                             .text_color(t.muted)
                                             .truncate()
                                             .child(desc),
@@ -262,7 +262,7 @@ impl ChatView {
                         .child(
                             svg()
                                 .data(ARROW_RIGHT_SVG)
-                                .size(px(12.))
+                                .size(aera_ui::icon_px(12.))
                                 .flex_shrink_0()
                                 .text_color(t.dim),
                         )
@@ -278,7 +278,7 @@ impl ChatView {
                             .rounded(px(6.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg).text_color(fg))
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(t.muted)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -339,7 +339,7 @@ impl ChatView {
                                     .child(
                                         svg()
                                             .data(LOCK_SVG)
-                                            .size(px(10.))
+                                            .size(aera_ui::icon_px(10.))
                                             .flex_shrink_0()
                                             .text_color(t.accent_fg),
                                     ),
@@ -354,7 +354,7 @@ impl ChatView {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(17.))
+                                    .text_size(aera_ui::rem_px(17.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.fg)
                                     .text_center()
@@ -363,8 +363,8 @@ impl ChatView {
                             .child(
                                 div()
                                     .max_w(px(340.))
-                                    .text_size(px(12.5))
-                                    .line_height(px(17.5))
+                                    .text_size(aera_ui::rem_px(12.5))
+                                    .line_height(aera_ui::rem_px(17.5))
                                     .text_color(t.muted)
                                     .text_center()
                                     .child("Choose an account or sign-in method to start using this agent profile."),
@@ -385,14 +385,14 @@ impl ChatView {
                                 .flex()
                                 .items_start()
                                 .gap(px(8.))
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
+                                .text_size(aera_ui::rem_px(11.5))
+                                .line_height(aera_ui::rem_px(16.))
                                 .text_color(t.danger)
                                 .child(
                                     svg()
                                         .data(ALERT_SVG)
                                         .mt(px(2.))
-                                        .size(px(13.))
+                                        .size(aera_ui::icon_px(13.))
                                         .flex_shrink_0()
                                         .text_color(t.danger),
                                 )
@@ -416,13 +416,13 @@ impl ChatView {
 
         let subtitle = if let Some(err) = &auth.error {
             div()
-                .text_size(px(11.))
+                .text_size(aera_ui::rem_px(11.))
                 .text_color(t.danger)
                 .truncate()
                 .child(err.clone())
         } else {
             div()
-                .text_size(px(11.))
+                .text_size(aera_ui::rem_px(11.))
                 .text_color(t.muted)
                 .truncate()
                 .child("Sign in to continue using this agent.")
@@ -446,7 +446,7 @@ impl ChatView {
                             .bg(t.accent)
                             .hover(move |s| s.bg(accent_hover))
                             .cursor_pointer()
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.accent_fg)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -466,7 +466,7 @@ impl ChatView {
                         .bg(t.control)
                         .hover(move |s| s.bg(hover_bg).text_color(fg))
                         .cursor_pointer()
-                        .text_size(px(11.5))
+                        .text_size(aera_ui::rem_px(11.5))
                         .text_color(t.muted)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -502,7 +502,7 @@ impl ChatView {
                             }
                         })
                         .cursor_pointer()
-                        .text_size(px(11.5))
+                        .text_size(aera_ui::rem_px(11.5))
                         .font_weight(if is_primary {
                             FontWeight::SEMIBOLD
                         } else {
@@ -541,7 +541,7 @@ impl ChatView {
                     .child(
                         svg()
                             .data(LOCK_SVG)
-                            .size(px(14.))
+                            .size(aera_ui::icon_px(14.))
                             .flex_shrink_0()
                             .text_color(t.accent),
                     )
@@ -554,7 +554,7 @@ impl ChatView {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(aera_ui::rem_px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.fg)
                                     .child(if auth.is_authenticating {
@@ -601,7 +601,7 @@ impl ChatView {
                     .child(
                         svg()
                             .data(ALERT_SVG)
-                            .size(px(14.))
+                            .size(aera_ui::icon_px(14.))
                             .flex_shrink_0()
                             .text_color(t.danger),
                     )
@@ -614,14 +614,14 @@ impl ChatView {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(aera_ui::rem_px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.fg)
                                     .child("Agent disconnected"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(aera_ui::rem_px(11.))
                                     .text_color(t.muted)
                                     .truncate()
                                     .child(subtitle),
@@ -639,7 +639,7 @@ impl ChatView {
                     .bg(t.accent)
                     .hover(move |s| s.bg(accent_hover))
                     .cursor_pointer()
-                    .text_size(px(11.5))
+                    .text_size(aera_ui::rem_px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.accent_fg)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -1,4 +1,4 @@
-use gpui::{Rgba, rgb, rgba};
+use gpui::{FontWeight, Rgba, rgb, rgba};
 
 /// Color palette used to render [`crate::MultiBufferView`].
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +41,8 @@ pub struct MultiBufferTheme {
     pub font_size: f32,
     pub gutter_font_size: f32,
     pub line_height: f32,
+    pub ui_zoom: f32,
+    pub font_weight: FontWeight,
 }
 
 impl Default for MultiBufferTheme {
@@ -50,6 +52,22 @@ impl Default for MultiBufferTheme {
 }
 
 impl MultiBufferTheme {
+    /// Returns the sanitized UI zoom factor for headers and chrome (`1.0` at default zoom).
+    #[inline]
+    pub fn zoom(&self) -> f32 {
+        if self.ui_zoom.is_finite() && self.ui_zoom > 0.0 {
+            self.ui_zoom
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns the file header row height scaled by [`Self::zoom`].
+    #[inline]
+    pub fn header_height(&self) -> f32 {
+        (crate::element::HEADER_HEIGHT * self.zoom()).round()
+    }
+
     /// Deep pitch-black Vesper dark theme.
     pub fn vesper() -> Self {
         Self {
@@ -91,6 +109,8 @@ impl MultiBufferTheme {
             font_size: 12.0,
             gutter_font_size: 11.0,
             line_height: 19.0,
+            ui_zoom: 1.0,
+            font_weight: FontWeight::NORMAL,
         }
     }
 
@@ -135,6 +155,8 @@ impl MultiBufferTheme {
             font_size: 12.0,
             gutter_font_size: 11.0,
             line_height: 19.0,
+            ui_zoom: 1.0,
+            font_weight: FontWeight::NORMAL,
         }
     }
 }

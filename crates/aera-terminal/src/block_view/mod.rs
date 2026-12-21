@@ -18,7 +18,7 @@ const ICON_FOLDER: &[u8] = include_bytes!("../../assets/icons/folder.svg");
 fn icon_svg(bytes: &'static [u8], size: f32, color: gpui::Rgba) -> Svg {
     svg()
         .data(bytes)
-        .size(px(size))
+        .size(aera_ui::icon_px(size))
         .flex_shrink_0()
         .text_color(color)
 }
@@ -1102,7 +1102,7 @@ pub fn render_block_terminal<V: 'static>(
                         .flex()
                         .justify_end()
                         .font_family("Menlo")
-                        .text_size(px(10.5))
+                        .text_size(aera_ui::rem_px(10.5))
                         .text_color(theme.gutter_foreground)
                         .truncate()
                         .child(count_text),
@@ -1115,7 +1115,7 @@ pub fn render_block_terminal<V: 'static>(
                         .rounded(px(4.0))
                         .hover(|s| s.bg(theme.foreground.alpha(0.08)))
                         .cursor(CursorStyle::PointingHand)
-                        .text_size(px(11.0))
+                        .text_size(aera_ui::rem_px(11.0))
                         .text_color(theme.gutter_foreground)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1134,7 +1134,7 @@ pub fn render_block_terminal<V: 'static>(
                         .rounded(px(4.0))
                         .hover(|s| s.bg(theme.foreground.alpha(0.08)))
                         .cursor(CursorStyle::PointingHand)
-                        .text_size(px(11.0))
+                        .text_size(aera_ui::rem_px(11.0))
                         .text_color(theme.gutter_foreground)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1153,7 +1153,7 @@ pub fn render_block_terminal<V: 'static>(
                         .rounded(px(4.0))
                         .hover(|s| s.bg(theme.foreground.alpha(0.08)))
                         .cursor(CursorStyle::PointingHand)
-                        .text_size(px(11.0))
+                        .text_size(aera_ui::rem_px(11.0))
                         .text_color(theme.gutter_foreground)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1225,14 +1225,14 @@ pub fn render_block_terminal<V: 'static>(
                                     .py(px(1.0))
                                     .rounded(px(3.0))
                                     .bg(theme.gutter_foreground.alpha(0.2))
-                                    .text_size(px(9.5))
+                                    .text_size(aera_ui::rem_px(9.5))
                                     .text_color(theme.gutter_foreground)
                                     .child(item.kind.badge()),
                             )
                             .child(
                                 div()
                                     .font_family("Menlo")
-                                    .text_size(px(11.5))
+                                    .text_size(aera_ui::rem_px(11.5))
                                     .text_color(theme.foreground)
                                     .truncate()
                                     .child(item.label.clone()),
@@ -1241,7 +1241,7 @@ pub fn render_block_terminal<V: 'static>(
                     .when_some(item.detail.clone(), |el, detail| {
                         el.child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(aera_ui::rem_px(10.0))
                                 .text_color(theme.gutter_foreground)
                                 .truncate()
                                 .child(detail),
@@ -1368,7 +1368,7 @@ pub fn render_block_terminal<V: 'static>(
             .bg(theme.failure.alpha(0.18))
             .hover(|s| s.bg(theme.failure.alpha(0.28)))
             .cursor(CursorStyle::PointingHand)
-            .text_size(px(10.5))
+            .text_size(aera_ui::rem_px(10.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.failure)
             .on_mouse_down(
@@ -1402,7 +1402,7 @@ pub fn render_block_terminal<V: 'static>(
             .child(icon_svg(ICON_FOLDER, 12.0, theme.foreground.alpha(0.75)))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(aera_ui::rem_px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground.alpha(0.85))
                     .child(folder),
@@ -1412,11 +1412,13 @@ pub fn render_block_terminal<V: 'static>(
     let _ = (on_submit, on_switch_interactive);
 
     let focus_for_click = input_focus.clone();
+    let prompt_scale =
+        (state.scroll_state.font_size / crate::block_element::FONT_SIZE).clamp(0.6, 2.5);
     let input_bar = div().w_full().px(px(10.0)).pb(px(8.0)).pt(px(4.0)).child(
         div()
             .id(("term-input-bar", tab_id))
             .w_full()
-            .min_h(px(30.0))
+            .min_h(aera_ui::rem_px(30.0))
             .px(px(10.0))
             .py(px(5.0))
             .rounded(px(7.0))
@@ -1440,22 +1442,33 @@ pub fn render_block_terminal<V: 'static>(
                 cx.listener(move |this, ev, window, cx| on_input_key(this, ev, window, cx)),
             )
             .child(
-                div().w(px(8.0)).h(px(18.0)).flex_shrink_0().child(
-                    gpui::canvas(
-                        |_, _, _| {},
-                        move |bounds, (), window, _| {
-                            let center = bounds.center();
-                            let mut builder = gpui::PathBuilder::stroke(px(1.75));
-                            builder.move_to(point(center.x - px(2.0), center.y - px(4.0)));
-                            builder.line_to(point(center.x + px(2.0), center.y));
-                            builder.line_to(point(center.x - px(2.0), center.y + px(4.0)));
-                            if let Ok(path) = builder.build() {
-                                window.paint_path(path, gpui::Hsla::from(theme.accent));
-                            }
-                        },
-                    )
-                    .size_full(),
-                ),
+                div()
+                    .w(px(8.0 * prompt_scale))
+                    .h(px(18.0 * prompt_scale))
+                    .flex_shrink_0()
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| {},
+                            move |bounds, (), window, _| {
+                                let center = bounds.center();
+                                let mut builder =
+                                    gpui::PathBuilder::stroke(px(1.75 * prompt_scale.min(1.5)));
+                                builder.move_to(point(
+                                    center.x - px(2.0 * prompt_scale),
+                                    center.y - px(4.0 * prompt_scale),
+                                ));
+                                builder.line_to(point(center.x + px(2.0 * prompt_scale), center.y));
+                                builder.line_to(point(
+                                    center.x - px(2.0 * prompt_scale),
+                                    center.y + px(4.0 * prompt_scale),
+                                ));
+                                if let Ok(path) = builder.build() {
+                                    window.paint_path(path, gpui::Hsla::from(theme.accent));
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
             )
             .child(input_content)
             .child(action_button),

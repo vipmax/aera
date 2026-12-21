@@ -475,7 +475,7 @@ impl ChatView {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
-                    .text_size(px(12.))
+                    .text_size(aera_ui::rem_px(12.))
                     .text_color(if enabled { t.fg } else { t.dim })
                     .when(enabled, |d| {
                         d.hover(move |s| s.bg(hover_bg))
@@ -485,7 +485,7 @@ impl ChatView {
                     .when(!shortcut.is_empty(), |d| {
                         d.child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(aera_ui::rem_px(11.))
                                 .text_color(if enabled { t.muted } else { t.dim })
                                 .child(shortcut),
                         )
@@ -777,9 +777,10 @@ impl ChatView {
         ) {
             return None;
         }
-        let av = self.avatars.size;
+        let av = self.effective_avatar_size();
+        let zoom = self.theme.zoom();
         let text_pl = av + 14.0;
-        let text_top = (av * 0.5 - 10.0).max(0.0);
+        let text_top = (av * 0.5 - 10.0 * zoom).max(0.0);
         let body_top_pad = if item.is_first_in_turn {
             px((text_top - 2.0).max(0.0))
         } else {
@@ -799,10 +800,11 @@ impl ChatView {
             return None;
         }
         let top = row_bounds.origin.y + row_top_pad + body_top_pad;
+        let scale = self.theme.text_scale();
         let row_height = if kind == BlockKind::ToolGroup {
-            px(22.)
+            px(22. * scale)
         } else {
-            px(21.)
+            px(21. * scale)
         };
         let inner_bounds = Bounds::new(point(left, top), size(right - left, row_height));
         let has_review = item.as_tool_call().is_some_and(|tc| {
@@ -831,6 +833,7 @@ impl ChatView {
                 && crate::blocks_ui::compute_review_chip_bounds(
                     inner_bounds,
                     row_height,
+                    self.theme.text_scale(),
                     item_id,
                     &self.render_cache.tool_headers,
                 )

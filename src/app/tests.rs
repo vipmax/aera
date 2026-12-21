@@ -4386,3 +4386,53 @@ fn toggle_center_panel_shortcut_restores_focus_so_it_reopens(cx: &mut gpui::Test
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn branch_popover_rows_preserve_height_and_scroll_at_200_percent_zoom(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-branch-popover-zoom-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.settings.ui_zoom = 2.0;
+        window.set_rem_size(gpui::px(aera_ui::DEFAULT_REM_SIZE * 2.0));
+        app.branch_popover.metadata = crate::git::GitBranchMetadata {
+            current_branch: "main".to_string(),
+            local_branches: (0..15).map(|i| format!("feature/branch-{i}")).collect(),
+            worktrees: vec![crate::git::GitWorktree {
+                path: dir.clone(),
+                canonical_path: Some(dir.clone()),
+                branch: "main".to_string(),
+                is_main: true,
+            }],
+        };
+        app.branch_popover.open = true;
+        app
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        let max_scroll_y = f32::from(app.branch_popover.scroll_handle.max_offset().y);
+        assert!(
+            max_scroll_y > 300.0,
+            "15 branch rows at 200% zoom must retain full height and scroll instead of squashing (max_scroll_y={max_scroll_y})"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -696,7 +696,7 @@ impl ChatView {
                             .child(
                                 svg()
                                     .data(COPY_SVG)
-                                    .size(px(13.))
+                                    .size(aera_ui::icon_px(13.))
                                     .text_color(t.muted)
                                     .group_hover("copy-mermaid-btn", move |s| s.text_color(accent)),
                             )
@@ -905,8 +905,8 @@ impl ChatView {
         div()
             .w_full()
             .font(aera_ui::monospace_font())
-            .text_size(px(12.5))
-            .line_height(px(18.))
+            .text_size(aera_ui::rem_px(12.5))
+            .line_height(aera_ui::rem_px(18.))
             .text_color(self.theme.text)
             .child(selectable)
             .into_any_element()

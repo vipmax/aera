@@ -244,12 +244,15 @@ fn sticky_header_state_pushes_up_across_multi_hunk_file() {
 
     // Scrolled into the second hunk of a.rs well before b.rs header: sticky header stays at y=0
     let scroll_mid = file_b_header_y - f64::from(HEADER_HEIGHT) - 10.0;
-    assert_eq!(sticky_header_state(&dm, scroll_mid, line_h), Some((0, 0.0)));
+    assert_eq!(
+        sticky_header_state(&dm, scroll_mid, line_h, HEADER_HEIGHT),
+        Some((0, 0.0))
+    );
 
     // Scrolled close enough that b.rs header enters the sticky header zone: a.rs header pushes up
     let scroll_push = file_b_header_y - f64::from(HEADER_HEIGHT) + 12.0;
     let (excerpt_idx, offset_y) =
-        sticky_header_state(&dm, scroll_push, line_h).expect("sticky header active");
+        sticky_header_state(&dm, scroll_push, line_h, HEADER_HEIGHT).expect("sticky header active");
     assert_eq!(excerpt_idx, 0);
     assert!((offset_y - (-12.0)).abs() < 0.01);
 }

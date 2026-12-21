@@ -13,10 +13,9 @@ use super::helpers::{
 };
 use super::{
     CODE_LEFT_PADDING, CachedCode, CachedHeader, CachedLine, DiffLineKind, FileDiffStatus,
-    GUTTER_WIDTH, HEADER_HEIGHT, MIN_THUMB_HEIGHT, MultiBufferElement, MultiBufferPrepaintState,
-    PaintFileIconFn, QuoteHighlightRange, ResolvedDisplayLine, SCROLLBAR_PADDING_RIGHT,
-    SCROLLBAR_WIDTH, Selection, ShapeCache, StickyHeaderCache, can_preview_excerpt,
-    clamp_finite_f32, clamp_finite_f64,
+    GUTTER_WIDTH, MIN_THUMB_HEIGHT, MultiBufferElement, MultiBufferPrepaintState, PaintFileIconFn,
+    QuoteHighlightRange, ResolvedDisplayLine, SCROLLBAR_PADDING_RIGHT, SCROLLBAR_WIDTH, Selection,
+    ShapeCache, StickyHeaderCache, can_preview_excerpt, clamp_finite_f32, clamp_finite_f64,
 };
 
 #[derive(Clone, Copy)]
@@ -693,10 +692,14 @@ impl MultiBufferElement {
         if prepaint_state.slots.is_empty() {
             return;
         }
-        let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
-            sticky_header_state(&self.display_map, current_scroll, self.theme.line_height)
-        {
-            let clip_top = (sticky_offset_y + HEADER_HEIGHT).max(0.0);
+        let header_height = self.theme.header_height();
+        let slot_clip_bounds = if let Some((_, sticky_offset_y)) = sticky_header_state(
+            &self.display_map,
+            current_scroll,
+            self.theme.line_height,
+            header_height,
+        ) {
+            let clip_top = (sticky_offset_y + header_height).max(0.0);
             let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
             Bounds::new(
                 point(bounds.origin.x, bounds.origin.y + px(clip_top)),
@@ -729,13 +732,17 @@ impl MultiBufferElement {
         cx: &mut App,
     ) {
         let theme = &self.theme;
-        let Some((file_idx, sticky_offset_y)) =
-            sticky_header_state(&self.display_map, current_scroll, theme.line_height)
-        else {
+        let header_height = theme.header_height();
+        let Some((file_idx, sticky_offset_y)) = sticky_header_state(
+            &self.display_map,
+            current_scroll,
+            theme.line_height,
+            header_height,
+        ) else {
             return;
         };
         let excerpt = &self.display_map.multi_buffer.excerpts[file_idx];
-        let header_h = px(HEADER_HEIGHT);
+        let header_h = px(header_height);
         let header_origin_y = bounds.origin.y + px(sticky_offset_y);
         let header_bounds = Bounds::new(
             point(bounds.origin.x, header_origin_y),
@@ -783,7 +790,7 @@ impl MultiBufferElement {
 
         if let Some(ref sticky) = cache_ref.sticky_cache {
             let text_alpha =
-                clamp_finite_f32(1.0 + sticky_offset_y / (HEADER_HEIGHT * 0.45), 0.0, 1.0);
+                clamp_finite_f32(1.0 + sticky_offset_y / (header_height * 0.45), 0.0, 1.0);
             let is_close_hovered =
                 sticky.can_close && ctx.hovered_close_file == Some(sticky.file_path.as_ref());
             let is_preview_hovered =
@@ -830,7 +837,7 @@ impl MultiBufferElement {
         }
         let total_content_h = self
             .display_map
-            .total_height(self.theme.line_height, HEADER_HEIGHT);
+            .total_height(self.theme.line_height, self.theme.header_height());
         let viewport_h = f64::from(f32::from(bounds.size.height));
 
         if scrollbar_opacity > 0.001

@@ -21,7 +21,7 @@ const ICON_CLOSE: &[u8] = include_bytes!("../../assets/icons/close.svg");
 fn icon_svg(bytes: &'static [u8], size: f32, color: gpui::Rgba) -> Svg {
     svg()
         .data(bytes)
-        .size(px(size))
+        .size(aera_ui::icon_px(size))
         .flex_shrink_0()
         .text_color(color)
 }
@@ -87,6 +87,7 @@ pub struct RemotePtyAdoptSpec {
 pub struct TerminalOptions {
     pub default_display_mode: TerminalDisplayMode,
     pub font_size: f32,
+    pub font_weight: FontWeight,
     pub shell: Option<String>,
     pub command_override: Option<TerminalCommandSpec>,
     pub remote_pty_connector: Option<Arc<dyn RemotePtyConnector>>,
@@ -106,6 +107,7 @@ impl PartialEq for TerminalOptions {
         };
         self.default_display_mode == other.default_display_mode
             && self.font_size == other.font_size
+            && self.font_weight == other.font_weight
             && self.shell == other.shell
             && self.command_override == other.command_override
             && same_connector
@@ -128,6 +130,7 @@ impl Default for TerminalOptions {
         Self {
             default_display_mode: TerminalDisplayMode::MultiBuffer,
             font_size: 12.0,
+            font_weight: FontWeight::NORMAL,
             shell: None,
             command_override: None,
             remote_pty_connector: None,
@@ -432,10 +435,42 @@ impl TerminalPanel {
         if !font_size.is_finite() {
             return;
         }
-        let clamped = font_size.clamp(9.0, 24.0);
+        let clamped = font_size.clamp(6.0, 48.0);
         self.options.font_size = clamped;
         for tab in &mut self.tabs {
             tab.interactive_state.font_size = clamped;
+            if (tab.block_view_state.scroll_state.font_size - clamped).abs() > 0.01 {
+                tab.block_view_state.scroll_state.font_size = clamped;
+                tab.block_view_state.scroll_state.max_line_width = 0.0;
+                tab.block_view_state
+                    .scroll_state
+                    .shape_cache
+                    .borrow_mut()
+                    .clear();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_font_weight(&mut self, font_weight: FontWeight, cx: &mut Context<Self>) {
+        if self.options.font_weight == font_weight {
+            return;
+        }
+        self.options.font_weight = font_weight;
+        for tab in &mut self.tabs {
+            if tab.interactive_state.font_weight != font_weight {
+                tab.interactive_state.font_weight = font_weight;
+                tab.interactive_state.row_shape_cache.borrow_mut().clear();
+            }
+            if tab.block_view_state.scroll_state.font_weight != font_weight {
+                tab.block_view_state.scroll_state.font_weight = font_weight;
+                tab.block_view_state.scroll_state.max_line_width = 0.0;
+                tab.block_view_state
+                    .scroll_state
+                    .shape_cache
+                    .borrow_mut()
+                    .clear();
+            }
         }
         cx.notify();
     }
@@ -825,8 +860,8 @@ impl TerminalPanel {
                     .id(("term-rename", tab_id))
                     .w(px(110.0))
                     .max_w(px(140.0))
-                    .text_size(px(11.0))
-                    .line_height(px(14.0))
+                    .text_size(aera_ui::rem_px(11.0))
+                    .line_height(aera_ui::rem_px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -851,8 +886,8 @@ impl TerminalPanel {
             } else {
                 div()
                     .min_w_0()
-                    .text_size(px(11.0))
-                    .line_height(px(14.0))
+                    .text_size(aera_ui::rem_px(11.0))
+                    .line_height(aera_ui::rem_px(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_active {
                         theme.foreground
@@ -867,7 +902,7 @@ impl TerminalPanel {
             let mut pill = div()
                 .id(("term-tab", tab_id))
                 .group("term-tab")
-                .h(px(22.0))
+                .min_h(aera_ui::rem_px(22.0))
                 .max_w(px(150.0))
                 .pl(px(8.0))
                 .pr(px(4.0))
@@ -1115,7 +1150,7 @@ impl Render for TerminalPanel {
                 .child(icon_svg(ICON_TERMINAL, 28.0, theme.gutter_foreground))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(aera_ui::rem_px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground.alpha(0.7))
                         .child("No Terminals Open"),
@@ -1129,7 +1164,7 @@ impl Render for TerminalPanel {
                         .bg(theme.accent.alpha(0.2))
                         .hover(|s| s.bg(theme.accent.alpha(0.3)))
                         .cursor(CursorStyle::PointingHand)
-                        .text_size(px(12.0))
+                        .text_size(aera_ui::rem_px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.accent)
                         .on_mouse_down(

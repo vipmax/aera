@@ -1182,7 +1182,7 @@ impl MarkdownPreviewView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.5))
+                    .text_size(aera_ui::rem_px(10.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.accent)
                     .when(checked, |el| el.child("✓"))
@@ -1390,7 +1390,7 @@ impl MarkdownPreviewView {
             .child(
                 svg()
                     .data(icon_bytes)
-                    .size(px(13.0))
+                    .size(aera_ui::icon_px(13.0))
                     .flex_shrink_0()
                     .text_color(text_color)
                     .group_hover("md-copy-code-btn", move |s| s.text_color(hover_fg)),

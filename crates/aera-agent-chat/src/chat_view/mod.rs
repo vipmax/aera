@@ -1157,9 +1157,24 @@ impl ChatView {
         self.overlays.zoom_pill.is_visible(item_id)
     }
 
+    /// Returns the rendered avatar diameter in logical pixels, scaled by the active UI zoom.
+    #[inline]
+    pub(crate) fn effective_avatar_size(&self) -> f32 {
+        let base = if self.avatars.size.is_finite() {
+            self.avatars.size.clamp(
+                crate::avatar_settings::MIN_AVATAR_SIZE,
+                crate::avatar_settings::MAX_AVATAR_SIZE,
+            )
+        } else {
+            crate::avatar_settings::DEFAULT_AVATAR_SIZE
+        };
+        (base * self.theme.zoom()).round()
+    }
+
     pub(crate) fn inline_image_avail_width(&self) -> Option<f32> {
         let vp_w: f32 = self.list_state.viewport_bounds().size.width.into();
-        let row_avail = (vp_w > 1.0).then(|| (vp_w - (self.avatars.size + 62.0)).max(120.0));
+        let row_avail =
+            (vp_w > 1.0).then(|| (vp_w - (self.effective_avatar_size() + 62.0)).max(120.0));
         match (row_avail, self.layout_widths.text_max_width) {
             (Some(r), Some(max_w)) => Some(r.min(max_w)),
             (Some(r), None) => Some(r),
@@ -1395,20 +1410,29 @@ impl ChatView {
         if self.theme == theme {
             return;
         }
+        let colors_changed = !self.theme.colors_eq(&theme);
+        let metrics_changed = !self.theme.metrics_eq(&theme);
         self.theme = theme.clone();
         if let Some(viewer) = &self.overlays.image_viewer {
             viewer.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
         }
-        let mermaid_theme = crate::blocks_ui::mermaid_theme_from_chat(&theme);
-        self.render_cache.mermaid_theme_fingerprint = mermaid_theme.fingerprint();
-        self.render_cache.mermaid_theme = Arc::new(mermaid_theme);
-        self.render_cache.pending_mermaid_retain.set(true);
-        self.render_cache.text.borrow_mut().clear();
-        self.render_cache.code.borrow_mut().clear();
-        self.render_cache.table.borrow_mut().clear();
+        if colors_changed {
+            let mermaid_theme = crate::blocks_ui::mermaid_theme_from_chat(&theme);
+            self.render_cache.mermaid_theme_fingerprint = mermaid_theme.fingerprint();
+            self.render_cache.mermaid_theme = Arc::new(mermaid_theme);
+            self.render_cache.pending_mermaid_retain.set(true);
+            self.render_cache.text.borrow_mut().clear();
+            self.render_cache.code.borrow_mut().clear();
+            self.render_cache.table.borrow_mut().clear();
+        }
         self.render_cache.tool_headers.borrow_mut().clear();
         self.render_cache.badge_labels.borrow_mut().clear();
         self.render_cache.shaped_texts.borrow_mut().clear();
+        if metrics_changed {
+            self.render_cache.row_cache.clear();
+            self.list_state
+                .remeasure_items(0..self.list_state.item_count());
+        }
         self.render_cache.row_cache.bump_style_epoch();
         self.input_state.update(cx, |_, cx| cx.notify());
         self.search.input.update(cx, |_, cx| cx.notify());
@@ -1432,6 +1456,8 @@ impl ChatView {
         theme: Arc<aera_multibuffer::MultiBufferTheme>,
         cx: &mut Context<Self>,
     ) {
+        let metrics_changed =
+            !crate::theme::multibuffer_metrics_eq(&self.render_cache.tool_mb_theme, &theme);
         self.render_cache.tool_mb_theme = theme.clone();
         let views: Vec<Entity<aera_multibuffer::MultiBufferView>> = self
             .render_cache
@@ -1440,10 +1466,15 @@ impl ChatView {
             .values()
             .map(|(_, view)| view.clone())
             .collect();
+        let has_tool_mbs = !views.is_empty();
         for view in views {
             view.update(cx, |v, cx| v.set_theme(theme.clone(), cx));
         }
         self.render_cache.row_cache.bump_style_epoch();
+        if metrics_changed && has_tool_mbs {
+            self.list_state
+                .remeasure_items(0..self.list_state.item_count());
+        }
         cx.notify();
     }
 
@@ -1969,7 +2000,7 @@ impl Render for ChatView {
                                 let hover_bg = self.theme.hover;
                                 move |s| s.bg(hover_bg)
                             })
-                            .text_size(px(15.))
+                            .text_size(aera_ui::rem_px(15.))
                             .text_color(self.theme.fg)
                             .child("↓")
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

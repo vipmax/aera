@@ -511,7 +511,7 @@ impl AeraApp {
                             .bg(theme.row_alt_bg())
                             .border_1()
                             .border_color(border_color)
-                            .text_size(px(10.5))
+                            .text_size(aera_ui::rem_px(10.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .cursor(CursorStyle::PointingHand)
@@ -537,7 +537,7 @@ impl AeraApp {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
-                            .text_size(px(10.5))
+                            .text_size(aera_ui::rem_px(10.5))
                             .text_color(if can_go_up {
                                 theme.foreground
                             } else {
@@ -579,7 +579,7 @@ impl AeraApp {
                             .flex_1()
                             .min_w_0()
                             .px(px(4.0))
-                            .text_size(px(11.0))
+                            .text_size(aera_ui::rem_px(11.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .overflow_hidden()
@@ -653,8 +653,8 @@ impl AeraApp {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .line_height(px(14.0))
+                            .text_size(aera_ui::rem_px(10.5))
+                            .line_height(aera_ui::rem_px(14.0))
                             .text_color(theme.diff_deleted_gutter)
                             .child(err.clone()),
                     )
@@ -668,7 +668,7 @@ impl AeraApp {
                                 .bg(theme.panel_header_bg())
                                 .border_1()
                                 .border_color(border_color)
-                                .text_size(px(10.0))
+                                .text_size(aera_ui::rem_px(10.0))
                                 .text_color(theme.foreground)
                                 .cursor(CursorStyle::PointingHand)
                                 .hover(|s| s.bg(theme.button_hover_bg()))
@@ -800,7 +800,7 @@ impl AeraApp {
                                             .bg(theme.row_alt_bg())
                                             .border_1()
                                             .border_color(border_color)
-                                            .text_size(px(10.0))
+                                            .text_size(aera_ui::rem_px(10.0))
                                             .text_color(theme.foreground)
                                             .cursor(CursorStyle::PointingHand)
                                             .hover(|s| s.bg(theme.accent.alpha(0.24)))
@@ -855,7 +855,7 @@ impl AeraApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(aera_ui::rem_px(10.0))
                                     .text_color(theme.gutter_foreground)
                                     .child(if folder_count == 1 {
                                         SharedString::new_static("1 subfolder")
@@ -872,7 +872,7 @@ impl AeraApp {
                                     .bg(theme.accent.alpha(0.20))
                                     .border_1()
                                     .border_color(theme.accent.alpha(0.45))
-                                    .text_size(px(10.5))
+                                    .text_size(aera_ui::rem_px(10.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .cursor(CursorStyle::PointingHand)

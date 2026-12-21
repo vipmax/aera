@@ -53,7 +53,7 @@ pub(super) fn render_folder_menu<
             .gap_2()
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(aera_ui::rem_px(11.5))
                     .text_color(if enabled {
                         theme.foreground
                     } else {
@@ -200,7 +200,7 @@ pub(super) fn render_folder_menu<
                     .child(icon_svg(ICON_FOLDER, 12.0, theme.foreground.alpha(0.75)))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(theme.foreground)
                             .truncate()
                             .child(name),

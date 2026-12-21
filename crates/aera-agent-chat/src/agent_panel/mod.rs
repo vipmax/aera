@@ -483,8 +483,8 @@ impl AgentPanel {
             Some(
                 div()
                     .id(("header-model-loading", id))
-                    .w(px(80.))
-                    .h(px(22.))
+                    .w(aera_ui::rem_px(80.))
+                    .h(aera_ui::rem_px(22.))
                     .px(px(6.))
                     .flex()
                     .items_center()
@@ -500,7 +500,7 @@ impl AgentPanel {
                 div()
                     .id(("header-model-selector", id))
                     .relative()
-                    .h(px(22.))
+                    .h(aera_ui::rem_px(22.))
                     .px(px(6.))
                     .rounded(px(5.))
                     .hover(move |s| s.bg(hover_bg))
@@ -525,7 +525,7 @@ impl AgentPanel {
                     .child(
                         svg()
                             .data(CHEVRON_DOWN_SVG)
-                            .size(px(11.))
+                            .size(aera_ui::icon_px(11.))
                             .flex_shrink_0()
                             .text_color(icon_color),
                     )
@@ -543,11 +543,15 @@ impl AgentPanel {
             })
         };
 
+        let icon_scale = aera_ui::icon_scale();
+        let header_btn_w = px((24.0 * icon_scale).max(20.0));
+        let header_btn_h = px((22.0 * icon_scale).max(18.0));
+
         let context_ring = div()
             .id(("header-context-ring", id))
-            .w(px(24.))
-            .h(px(22.))
-            .rounded(px(5.))
+            .w(header_btn_w)
+            .h(header_btn_h)
+            .rounded(aera_ui::rem_px(5.))
             .flex()
             .items_center()
             .justify_center()
@@ -557,13 +561,15 @@ impl AgentPanel {
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, _| {
+                        let scale = aera_ui::icon_scale();
                         let center = Point::new(
                             bounds.origin.x + bounds.size.width * 0.5,
                             bounds.origin.y + bounds.size.height * 0.5,
                         );
-                        let radius = 5.2_f32;
+                        let radius = 5.2_f32 * scale;
+                        let stroke = px(1.4 * scale);
 
-                        let mut track = PathBuilder::stroke(px(1.4));
+                        let mut track = PathBuilder::stroke(stroke);
                         for i in 0..=32 {
                             let angle = (i as f32 / 32.0) * std::f32::consts::TAU;
                             let pt = Point::new(
@@ -586,7 +592,7 @@ impl AgentPanel {
                             let total_angle = fraction * std::f32::consts::TAU;
                             let start_angle = -std::f32::consts::FRAC_PI_2;
 
-                            let mut arc = PathBuilder::stroke(px(1.4));
+                            let mut arc = PathBuilder::stroke(stroke);
                             for i in 0..=steps {
                                 let angle = start_angle + (i as f32 / steps as f32) * total_angle;
                                 let pt = Point::new(
@@ -605,8 +611,7 @@ impl AgentPanel {
                         }
                     },
                 )
-                .w(px(13.))
-                .h(px(13.)),
+                .size(aera_ui::icon_px(13.)),
             );
 
         let bell_tooltip = if notifications_enabled {
@@ -616,9 +621,9 @@ impl AgentPanel {
         };
         let bell_btn = div()
             .id(("header-bell-btn", id))
-            .w(px(24.))
-            .h(px(22.))
-            .rounded(px(5.))
+            .w(header_btn_w)
+            .h(header_btn_h)
+            .rounded(aera_ui::rem_px(5.))
             .flex()
             .items_center()
             .justify_center()
@@ -633,7 +638,7 @@ impl AgentPanel {
                     } else {
                         BELL_OFF_SVG
                     })
-                    .size(px(14.))
+                    .size(aera_ui::icon_px(14.))
                     .flex_shrink_0()
                     .text_color(if notifications_enabled {
                         accent
@@ -649,9 +654,9 @@ impl AgentPanel {
         let send_or_stop = if is_streaming {
             div()
                 .id(("header-stop-btn", id))
-                .w(px(24.))
-                .h(px(22.))
-                .rounded(px(5.))
+                .w(header_btn_w)
+                .h(header_btn_h)
+                .rounded(aera_ui::rem_px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -661,9 +666,8 @@ impl AgentPanel {
                 .tooltip(|_, cx| HeaderTooltip::new("Stop Generation", cx))
                 .child(
                     div()
-                        .w(px(10.))
-                        .h(px(10.))
-                        .rounded(px(2.5))
+                        .size(aera_ui::icon_px(10.))
+                        .rounded(aera_ui::icon_px(2.5))
                         .bg(theme.danger.opacity(0.9)),
                 )
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -680,9 +684,9 @@ impl AgentPanel {
             let arrow_opacity = if can_send { 1.0 } else { 0.45 };
             div()
                 .id(("header-send-btn", id))
-                .w(px(24.))
-                .h(px(22.))
-                .rounded(px(5.))
+                .w(header_btn_w)
+                .h(header_btn_h)
+                .rounded(aera_ui::rem_px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -694,8 +698,7 @@ impl AgentPanel {
                 .tooltip(|_, cx| HeaderTooltip::new("Send Message (Enter)", cx))
                 .child(
                     div()
-                        .w(px(15.))
-                        .h(px(15.))
+                        .size(aera_ui::icon_px(15.))
                         .rounded_full()
                         .bg(circle_bg)
                         .flex()
@@ -704,7 +707,7 @@ impl AgentPanel {
                         .child(
                             svg()
                                 .data(ARROW_UP_SVG)
-                                .size(px(10.))
+                                .size(aera_ui::icon_px(10.))
                                 .flex_shrink_0()
                                 .text_color(arrow_color)
                                 .opacity(arrow_opacity),
@@ -720,9 +723,9 @@ impl AgentPanel {
 
         let new_session_btn = div()
             .id(("header-new-session-btn", id))
-            .w(px(24.))
-            .h(px(22.))
-            .rounded(px(5.))
+            .w(header_btn_w)
+            .h(header_btn_h)
+            .rounded(aera_ui::rem_px(5.))
             .flex()
             .items_center()
             .justify_center()
@@ -733,7 +736,7 @@ impl AgentPanel {
             .child(
                 svg()
                     .data(PLUS_SVG)
-                    .size(px(12.))
+                    .size(aera_ui::icon_px(12.))
                     .flex_shrink_0()
                     .text_color(icon_color),
             )
@@ -1278,30 +1281,32 @@ impl AgentPanel {
         active: bool,
         theme: &ChatTheme,
     ) -> impl IntoElement {
+        let zoom = theme.zoom();
+        let scaled_avatar_size = (avatar_size * zoom).round();
         let dot_color = if active { theme.accent } else { theme.success };
-        let dot_size = if avatar_size >= 44.0 { 12.0 } else { 9.5 };
+        let dot_size = (if avatar_size >= 44.0 { 12.0 } else { 9.5 }) * zoom;
         div()
             .relative()
-            .w(px(avatar_size))
-            .h(px(avatar_size))
+            .w(px(scaled_avatar_size))
+            .h(px(scaled_avatar_size))
             .flex_shrink_0()
             .when(active, |d| {
                 d.child(render_agent_aura(
                     format!("{aura_prefix}-{session_id}"),
-                    avatar_size,
+                    scaled_avatar_size,
                     theme,
                 ))
             })
             .child(
                 div()
-                    .w(px(avatar_size))
-                    .h(px(avatar_size))
+                    .w(px(scaled_avatar_size))
+                    .h(px(scaled_avatar_size))
                     .rounded_full()
                     .overflow_hidden()
                     .bg(theme.surface)
                     .child(crate::avatar_settings::render_agent_avatar(
                         avatar,
-                        avatar_size,
+                        scaled_avatar_size,
                         theme,
                     )),
             )
@@ -1332,7 +1337,7 @@ impl AgentPanel {
             .child(
                 div()
                     .min_w_0()
-                    .text_size(px(11.))
+                    .text_size(aera_ui::rem_px(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.accent)
                     .truncate()
@@ -1345,7 +1350,7 @@ impl AgentPanel {
         kind: SessionListKind,
         highlight_id: Option<usize>,
         scroll_handle: &ScrollHandle,
-        border_color: Hsla,
+        border_color: Option<Hsla>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let store = self.store.read(cx);
@@ -1443,7 +1448,7 @@ impl AgentPanel {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(aera_ui::rem_px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .truncate()
@@ -1456,7 +1461,7 @@ impl AgentPanel {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .text_size(px(11.))
+                                    .text_size(aera_ui::rem_px(11.))
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -1481,7 +1486,7 @@ impl AgentPanel {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .text_size(px(10.5))
+                                    .text_size(aera_ui::rem_px(10.5))
                                     .text_color(theme.dim)
                                     .when_some(remote_badge, |d, host| {
                                         d.child(
@@ -1491,7 +1496,7 @@ impl AgentPanel {
                                                 .py(px(0.5))
                                                 .rounded(px(4.))
                                                 .bg(theme.control)
-                                                .text_size(px(9.5))
+                                                .text_size(aera_ui::rem_px(9.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.fg)
                                                 .child(host),
@@ -1509,7 +1514,7 @@ impl AgentPanel {
                                                     .child(
                                                         svg()
                                                             .data(GIT_BRANCH_SVG)
-                                                            .size(px(10.5))
+                                                            .size(aera_ui::icon_px(10.5))
                                                             .flex_shrink_0()
                                                             .text_color(theme.muted),
                                                     )
@@ -1658,7 +1663,7 @@ impl AgentPanel {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(aera_ui::rem_px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .truncate()
@@ -1671,7 +1676,7 @@ impl AgentPanel {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .text_size(px(11.))
+                                    .text_size(aera_ui::rem_px(11.))
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -1699,7 +1704,7 @@ impl AgentPanel {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .text_size(px(10.5))
+                                    .text_size(aera_ui::rem_px(10.5))
                                     .text_color(theme.dim)
                                     .child(
                                         div()
@@ -1708,7 +1713,7 @@ impl AgentPanel {
                                             .py(px(0.5))
                                             .rounded(px(4.))
                                             .bg(theme.control)
-                                            .text_size(px(9.5))
+                                            .text_size(aera_ui::rem_px(9.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.fg)
                                             .child(host_label),
@@ -1769,13 +1774,12 @@ impl AgentPanel {
             .p(px(4.))
             .rounded(px(12.))
             .bg(theme.surface)
-            .border_1()
-            .border_color(border_color)
+            .when_some(border_color, |d, color| d.border_1().border_color(color))
             .child(
                 div()
                     .id(kind.scroll_id())
                     .w_full()
-                    .max_h(px(kind.max_height()))
+                    .max_h(aera_ui::rem_px(kind.max_height()))
                     .overflow_y_scroll()
                     .track_scroll(scroll_handle)
                     .flex()
@@ -1803,7 +1807,7 @@ impl AgentPanel {
             .child(
                 div()
                     .px(px(2.))
-                    .text_size(px(10.5))
+                    .text_size(aera_ui::rem_px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.dim)
                     .child(format!("RUNNING ({count})")),
@@ -1812,7 +1816,7 @@ impl AgentPanel {
                 SessionListKind::Empty,
                 self.last_selected,
                 &self.empty_scroll,
-                theme.border,
+                None,
                 cx,
             ))
     }
@@ -1841,18 +1845,19 @@ impl AgentPanel {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.launch_mock_agent(window, cx);
             }))
-            .child(
+            .child({
+                let card_av = (46. * theme.zoom()).round();
                 div()
-                    .w(px(46.))
-                    .h(px(46.))
+                    .w(px(card_av))
+                    .h(px(card_av))
                     .rounded_full()
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(theme.control)
                     .child(crate::avatar_settings::render_agent_avatar(
-                        avatar, 46., &theme,
-                    )),
-            )
+                        avatar, card_av, &theme,
+                    ))
+            })
             .child(
                 div()
                     .flex_1()
@@ -1864,7 +1869,7 @@ impl AgentPanel {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(14.))
+                            .text_size(aera_ui::rem_px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.fg)
                             .text_center()
@@ -1874,7 +1879,7 @@ impl AgentPanel {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(theme.muted)
                             .text_center()
                             .truncate()
@@ -1883,7 +1888,7 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .w(px(46.))
+                    .w(aera_ui::rem_px(46.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1892,7 +1897,7 @@ impl AgentPanel {
                     .child(
                         svg()
                             .data(CHEVRON_RIGHT_SVG)
-                            .size(px(13.))
+                            .size(aera_ui::icon_px(13.))
                             .flex_shrink_0()
                             .text_color(theme.dim),
                     ),
@@ -1909,7 +1914,7 @@ pub(super) fn render_tab_label(
         .relative()
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(aera_ui::rem_px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .opacity(0.0)
                 .child(label),
@@ -1921,7 +1926,7 @@ pub(super) fn render_tab_label(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.5))
+                .text_size(aera_ui::rem_px(12.5))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {

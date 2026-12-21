@@ -18,10 +18,11 @@ impl MultiBufferView {
         if line_idx >= self.display_map.total_display_lines() {
             return false;
         }
-        let original_screen_y =
-            self.display_map
-                .y_for_line(line_idx, self.theme.line_height, HEADER_HEIGHT)
-                - self.current_scroll_y;
+        let original_screen_y = self.display_map.y_for_line(
+            line_idx,
+            self.theme.line_height,
+            self.theme.header_height(),
+        ) - self.current_scroll_y;
         let line_h = f64::from(self.theme.line_height);
         let is_line_visible = original_screen_y > -line_h
             && (self.last_viewport_height <= 0.0 || original_screen_y < self.last_viewport_height);
@@ -218,12 +219,13 @@ impl MultiBufferView {
         if let Some(code_anchor) = scroll_anchor
             && let Some((row, _, _)) = self.display_map.resolve_code_line_anchor(&code_anchor)
         {
+            let header_h = self.theme.header_height();
             let abs_y = self
                 .display_map
-                .y_for_line(row, self.theme.line_height, HEADER_HEIGHT);
+                .y_for_line(row, self.theme.line_height, header_h);
             let total_h = self
                 .display_map
-                .total_height(self.theme.line_height, HEADER_HEIGHT);
+                .total_height(self.theme.line_height, header_h);
             let max_scroll = if self.last_viewport_height > 0.0 {
                 (total_h - self.last_viewport_height).max(0.0)
             } else {
@@ -330,7 +332,7 @@ impl MultiBufferView {
             let target = self.display_map.y_for_line(
                 loc.display_range.start,
                 self.theme.line_height,
-                HEADER_HEIGHT,
+                self.theme.header_height(),
             );
             self.target_scroll_y = target;
             self.current_scroll_y = target;
@@ -348,20 +350,21 @@ impl MultiBufferView {
             return;
         }
         let line_h = f64::from(self.theme.line_height);
+        let header_h = self.theme.header_height();
         let total_h = self
             .display_map
-            .total_height(self.theme.line_height, HEADER_HEIGHT)
+            .total_height(self.theme.line_height, header_h)
             .max(1.0);
         let max_scroll = (total_h - self.last_viewport_height).max(0.0);
 
         let cursor_top =
             self.display_map
-                .y_for_line(sel.head.row, self.theme.line_height, HEADER_HEIGHT);
+                .y_for_line(sel.head.row, self.theme.line_height, header_h);
         let cursor_bottom = cursor_top + line_h;
 
         // Leave clearance for the sticky header when scrolling up
         let top_clearance = if sel.head.row > 0 {
-            f64::from(HEADER_HEIGHT)
+            f64::from(header_h)
         } else {
             0.0
         };

@@ -18,8 +18,6 @@ use crate::theme::Theme;
 use crate::watcher::SingleFileWatcher;
 use crate::widgets::IconButton;
 
-const MULTIBUFFER_HEADER_HEIGHT: f32 = 34.0;
-
 pub(crate) struct ActiveMarkdownPreview {
     pub(crate) rel_path: String,
     pub(crate) full_path: PathBuf,
@@ -99,7 +97,7 @@ pub(crate) fn render_file_context_menu(
                                 .flex()
                                 .items_center()
                                 .gap(px(7.0))
-                                .text_size(px(12.0))
+                                .text_size(aera_ui::rem_px(12.0))
                                 .text_color(theme.foreground)
                                 .cursor(CursorStyle::PointingHand)
                                 .hover(|s| s.bg(theme.button_hover_bg()))
@@ -123,7 +121,7 @@ pub(crate) fn render_file_context_menu(
                                 .flex()
                                 .items_center()
                                 .gap(px(7.0))
-                                .text_size(px(12.0))
+                                .text_size(aera_ui::rem_px(12.0))
                                 .text_color(theme.foreground)
                                 .cursor(CursorStyle::PointingHand)
                                 .hover(|s| s.bg(theme.button_hover_bg()))
@@ -205,7 +203,7 @@ pub(crate) fn render_markdown_preview_header_extra(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.0))
+                            .text_size(aera_ui::rem_px(11.0))
                             .text_color(theme.gutter_foreground.alpha(0.8))
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -353,7 +351,7 @@ pub(crate) fn markdown_candidate_in_multibuffer(
         let top_line = view.display_map.line_at_y(
             view.current_scroll_y.max(0.0),
             view.theme.line_height,
-            MULTIBUFFER_HEADER_HEIGHT,
+            view.theme.header_height(),
         );
         if let Some(ex_idx) = view.display_map.excerpt_index_for_display_line(top_line)
             && let Some(ex) = excerpts.get(ex_idx)

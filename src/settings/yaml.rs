@@ -1,7 +1,7 @@
 use aera_agent_chat::{AgentRole, AgentSystemPromptMode, clamp_optional_chat_width};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{AppSettings, DockBounceMode, TerminalModeSetting};
+use super::{AppSettings, DockBounceMode, FontWeightSetting, TerminalModeSetting};
 use crate::theme::Theme;
 
 /// Settings imported from or exported to a YAML configuration file.
@@ -178,12 +178,20 @@ struct YamlAgentRoleImport {
 #[derive(Serialize)]
 struct YamlExport<'a> {
     theme_id: &'a str,
+    ui_zoom: f32,
+    ui_font_size: f32,
+    ui_font_weight: FontWeightSetting,
+    ui_icon_size: f32,
     editor_font_size: f32,
     editor_line_height: f32,
+    editor_font_weight: FontWeightSetting,
     terminal_font_size: f32,
+    terminal_font_weight: FontWeightSetting,
     terminal_default_mode: YamlTerminalMode,
     terminal_shell: &'a str,
     history_show_graph: bool,
+    agent_chat_font_size: f32,
+    agent_chat_font_weight: FontWeightSetting,
     agent_chat_text_width: YamlChatWidth,
     agent_chat_tool_width: YamlChatWidth,
     agent_chat_smooth_scroll: bool,
@@ -203,17 +211,33 @@ struct YamlImport {
     #[serde(deserialize_with = "some")]
     theme_id: Option<String>,
     #[serde(deserialize_with = "some")]
+    ui_zoom: Option<f32>,
+    #[serde(deserialize_with = "some")]
+    ui_font_size: Option<f32>,
+    #[serde(deserialize_with = "some")]
+    ui_font_weight: Option<FontWeightSetting>,
+    #[serde(deserialize_with = "some")]
+    ui_icon_size: Option<f32>,
+    #[serde(deserialize_with = "some")]
     editor_font_size: Option<f32>,
     #[serde(deserialize_with = "some")]
     editor_line_height: Option<f32>,
     #[serde(deserialize_with = "some")]
+    editor_font_weight: Option<FontWeightSetting>,
+    #[serde(deserialize_with = "some")]
     terminal_font_size: Option<f32>,
+    #[serde(deserialize_with = "some")]
+    terminal_font_weight: Option<FontWeightSetting>,
     #[serde(deserialize_with = "some")]
     terminal_default_mode: Option<YamlTerminalMode>,
     #[serde(deserialize_with = "some")]
     terminal_shell: Option<Nullable<String>>,
     #[serde(deserialize_with = "some")]
     history_show_graph: Option<bool>,
+    #[serde(deserialize_with = "some")]
+    agent_chat_font_size: Option<f32>,
+    #[serde(deserialize_with = "some")]
+    agent_chat_font_weight: Option<FontWeightSetting>,
     #[serde(deserialize_with = "some")]
     agent_chat_text_width: Option<YamlChatWidth>,
     #[serde(deserialize_with = "some")]
@@ -257,12 +281,20 @@ pub(super) fn format_yaml_bundle(settings: &AppSettings, agent_avatar_size: Opti
 
     let export = YamlExport {
         theme_id: &normalized.theme_id,
+        ui_zoom: normalized.ui_zoom,
+        ui_font_size: normalized.ui_font_size,
+        ui_font_weight: normalized.ui_font_weight,
+        ui_icon_size: normalized.ui_icon_size,
         editor_font_size: normalized.editor_font_size,
         editor_line_height: normalized.editor_line_height,
+        editor_font_weight: normalized.editor_font_weight,
         terminal_font_size: normalized.terminal_font_size,
+        terminal_font_weight: normalized.terminal_font_weight,
         terminal_default_mode: normalized.terminal_default_mode.into(),
         terminal_shell: &normalized.terminal_shell,
         history_show_graph: normalized.history_show_graph,
+        agent_chat_font_size: normalized.agent_chat_font_size,
+        agent_chat_font_weight: normalized.agent_chat_font_weight,
         agent_chat_text_width: YamlChatWidth::from_option(normalized.agent_chat_text_width),
         agent_chat_tool_width: YamlChatWidth::from_option(normalized.agent_chat_tool_width),
         agent_chat_smooth_scroll: normalized.agent_chat_smooth_scroll,
@@ -307,6 +339,22 @@ pub(super) fn parse_yaml_bundle(yaml: &str) -> Result<YamlSettingsBundle, String
         settings.theme_id = id;
         matched = true;
     }
+    if let Some(zoom) = doc.ui_zoom {
+        settings.ui_zoom = require_finite(zoom, "ui_zoom")?;
+        matched = true;
+    }
+    if let Some(size) = doc.ui_font_size {
+        settings.ui_font_size = require_finite(size, "ui_font_size")?;
+        matched = true;
+    }
+    if let Some(weight) = doc.ui_font_weight {
+        settings.ui_font_weight = weight;
+        matched = true;
+    }
+    if let Some(size) = doc.ui_icon_size {
+        settings.ui_icon_size = require_finite(size, "ui_icon_size")?;
+        matched = true;
+    }
     if let Some(size) = doc.editor_font_size {
         settings.editor_font_size = require_finite(size, "editor_font_size")?;
         matched = true;
@@ -315,8 +363,16 @@ pub(super) fn parse_yaml_bundle(yaml: &str) -> Result<YamlSettingsBundle, String
         settings.editor_line_height = require_finite(lh, "editor_line_height")?;
         matched = true;
     }
+    if let Some(weight) = doc.editor_font_weight {
+        settings.editor_font_weight = weight;
+        matched = true;
+    }
     if let Some(size) = doc.terminal_font_size {
         settings.terminal_font_size = require_finite(size, "terminal_font_size")?;
+        matched = true;
+    }
+    if let Some(weight) = doc.terminal_font_weight {
+        settings.terminal_font_weight = weight;
         matched = true;
     }
     if let Some(mode) = doc.terminal_default_mode {
@@ -332,6 +388,14 @@ pub(super) fn parse_yaml_bundle(yaml: &str) -> Result<YamlSettingsBundle, String
     }
     if let Some(show) = doc.history_show_graph {
         settings.history_show_graph = show;
+        matched = true;
+    }
+    if let Some(size) = doc.agent_chat_font_size {
+        settings.agent_chat_font_size = require_finite(size, "agent_chat_font_size")?;
+        matched = true;
+    }
+    if let Some(weight) = doc.agent_chat_font_weight {
+        settings.agent_chat_font_weight = weight;
         matched = true;
     }
     if let Some(width) = doc.agent_chat_text_width {

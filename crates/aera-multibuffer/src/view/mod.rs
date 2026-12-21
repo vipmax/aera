@@ -2,7 +2,9 @@ use crate::display::{
     CodeLineAnchor, DisplayMap, ExpandDirection, ExpandInfo, InlineQuoteBlock, ResolvedDisplayLine,
     ScrollAnchor,
 };
-use crate::element::{HEADER_HEIGHT, MultiBufferElement, ShapeCache, clamp_finite_f64};
+#[cfg(test)]
+use crate::element::HEADER_HEIGHT;
+use crate::element::{MultiBufferElement, ShapeCache, clamp_finite_f64};
 use crate::multibuffer::{BufferPoint, EditTransaction, MultiBuffer};
 use crate::search::{
     SearchCommand, SearchMatch, SearchMoveUnit, SearchResults, SearchState,
@@ -644,7 +646,7 @@ impl MultiBufferView {
         self.display_map.capture_scroll_anchor(
             self.current_scroll_y.max(0.0),
             self.theme.line_height,
-            HEADER_HEIGHT,
+            self.theme.header_height(),
         )
     }
 
@@ -659,9 +661,10 @@ impl MultiBufferView {
             return;
         }
 
+        let header_h = self.theme.header_height();
         let total_h = self
             .display_map
-            .total_height(self.theme.line_height, HEADER_HEIGHT);
+            .total_height(self.theme.line_height, header_h);
         let max_scroll = if self.last_viewport_height > 0.0 {
             (total_h - self.last_viewport_height).max(0.0)
         } else {
@@ -677,9 +680,9 @@ impl MultiBufferView {
         let next_scroll = if let Some(anchor) = anchor {
             if let Some((row, apply_pixel_offset)) = self.display_map.resolve_scroll_anchor(anchor)
             {
-                let line_y =
-                    self.display_map
-                        .y_for_line(row, self.theme.line_height, HEADER_HEIGHT);
+                let line_y = self
+                    .display_map
+                    .y_for_line(row, self.theme.line_height, header_h);
                 let raw_y = if apply_pixel_offset && anchor.pixel_offset_in_line.is_finite() {
                     line_y + anchor.pixel_offset_in_line
                 } else {
@@ -902,17 +905,18 @@ impl MultiBufferView {
             return;
         }
         let line_h = f64::from(self.theme.line_height);
+        let header_h = self.theme.header_height();
         let total_h = self
             .display_map
-            .total_height(self.theme.line_height, HEADER_HEIGHT)
+            .total_height(self.theme.line_height, header_h)
             .max(1.0);
         let max_scroll = (total_h - self.last_viewport_height).max(0.0);
         let row_top = self
             .display_map
-            .y_for_line(row, self.theme.line_height, HEADER_HEIGHT);
+            .y_for_line(row, self.theme.line_height, header_h);
         let row_bottom = row_top + line_h;
         let top_clearance = if row > 0 && self.display_map.show_headers {
-            f64::from(HEADER_HEIGHT)
+            f64::from(header_h)
         } else {
             0.0
         };

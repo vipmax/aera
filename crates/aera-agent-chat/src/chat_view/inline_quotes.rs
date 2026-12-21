@@ -515,7 +515,7 @@ impl ChatView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_size(px(11.))
+                    .text_size(aera_ui::rem_px(11.))
                     .text_color(theme.dim)
                     .hover(move |s| s.text_color(danger_fg))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {

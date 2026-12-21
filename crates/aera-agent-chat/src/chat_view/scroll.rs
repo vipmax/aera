@@ -809,14 +809,7 @@ impl ChatView {
         let item_count = self.model.items.len();
         let list_count = item_count + 1;
         let sticky_top = px(8.);
-        let av = if self.avatars.size.is_finite() {
-            self.avatars.size.clamp(
-                crate::avatar_settings::MIN_AVATAR_SIZE,
-                crate::avatar_settings::MAX_AVATAR_SIZE,
-            )
-        } else {
-            crate::avatar_settings::DEFAULT_AVATAR_SIZE
-        };
+        let av = self.effective_avatar_size();
         let avatar_size = px(av);
         let push_gap = px(16.);
         let min_sticky_span = avatar_size + push_gap + px(24.);
@@ -998,7 +991,7 @@ impl ChatView {
                     .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(aera_ui::rem_px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.fg)
                             .child("📁 aera"),
@@ -1006,7 +999,7 @@ impl ChatView {
                     .child(div().w(px(1.)).h(px(14.)).bg(t.border))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(aera_ui::rem_px(12.5))
                             .text_color(t.muted)
                             .child("⑂ main"),
                     )
@@ -1021,7 +1014,7 @@ impl ChatView {
                             .border_color(t.accent_tint_border)
                             .flex()
                             .items_center()
-                            .text_size(px(11.))
+                            .text_size(aera_ui::rem_px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.accent)
                             .child("ACP Mock v1"),
@@ -1043,7 +1036,7 @@ impl ChatView {
                             .border_color(t.border)
                             .flex()
                             .items_center()
-                            .text_size(px(12.))
+                            .text_size(aera_ui::rem_px(12.))
                             .text_color(if is_streaming { t.dim } else { t.muted })
                             .when(!is_streaming, |d| {
                                 d.cursor_pointer().hover(move |s| s.bg(hover_bg))
@@ -1064,7 +1057,7 @@ impl ChatView {
                             .border_color(t.border)
                             .flex()
                             .items_center()
-                            .text_size(px(12.))
+                            .text_size(aera_ui::rem_px(12.))
                             .text_color(if is_streaming { t.dim } else { t.muted })
                             .when(!is_streaming, |d| {
                                 d.cursor_pointer().hover(move |s| s.bg(hover_bg))
@@ -1086,7 +1079,7 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(13.))
+                            .text_size(aera_ui::rem_px(13.))
                             .text_color(if is_streaming { t.dim } else { t.muted })
                             .when(!is_streaming, |d| {
                                 d.cursor_pointer().hover(move |s| s.bg(hover_bg))
@@ -1130,7 +1123,7 @@ impl ChatView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(16.))
+                            .text_size(aera_ui::rem_px(16.))
                             .text_color(t.dim)
                             .child("‹"),
                     )
@@ -1138,7 +1131,7 @@ impl ChatView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
+                            .text_size(aera_ui::rem_px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.fg)
                             .child("Agent Client Protocol"),
@@ -1147,7 +1140,7 @@ impl ChatView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
+                            .text_size(aera_ui::rem_px(13.))
                             .text_color(t.muted)
                             .child("Rust SDK v5 · GPUI"),
                     ),
@@ -1174,7 +1167,7 @@ impl ChatView {
                     .child(
                         div()
                             .id("status-label")
-                            .text_size(px(12.))
+                            .text_size(aera_ui::rem_px(12.))
                             .text_color(t.muted)
                             .child(status_text),
                     ),

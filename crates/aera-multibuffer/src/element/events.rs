@@ -11,11 +11,10 @@ use super::helpers::{
 };
 use super::{
     CODE_LEFT_PADDING, DECAY_RATE, DisplayPoint, FileDiffStatus, GESTURE_ACTIVE_TIMEOUT,
-    GUTTER_WIDTH, HEADER_HEIGHT, HeaderAction, MIN_THUMB_HEIGHT, MultiBufferElement,
-    MultiBufferPrepaintState, ResolvedDisplayLine, SCROLLBAR_FADE_DURATION, SCROLLBAR_IDLE_TIMEOUT,
-    SCROLLBAR_PADDING_RIGHT, SCROLLBAR_WIDTH, ScrollAxis, Selection, SelectionMode,
-    can_preview_excerpt, clamp_finite_f32, clamp_finite_f64, hit_test_header_action_x,
-    word_range_at,
+    GUTTER_WIDTH, HeaderAction, MIN_THUMB_HEIGHT, MultiBufferElement, MultiBufferPrepaintState,
+    ResolvedDisplayLine, SCROLLBAR_FADE_DURATION, SCROLLBAR_IDLE_TIMEOUT, SCROLLBAR_PADDING_RIGHT,
+    SCROLLBAR_WIDTH, ScrollAxis, Selection, SelectionMode, can_preview_excerpt, clamp_finite_f32,
+    clamp_finite_f64, hit_test_header_action_x, word_range_at,
 };
 
 impl MultiBufferElement {
@@ -29,6 +28,7 @@ impl MultiBufferElement {
         window: &mut Window,
     ) {
         let line_height = self.theme.line_height;
+        let header_height = self.theme.header_height();
         let view_click = self.view.clone();
         let click_dm = self.display_map.clone();
         let click_theme = self.theme.clone();
@@ -66,9 +66,9 @@ impl MultiBufferElement {
 
             // Check sticky header first (it overlays the top of the viewport)
             if let Some((target_excerpt, sticky_offset_y)) =
-                sticky_header_state(&click_dm, current_scroll, line_height)
+                sticky_header_state(&click_dm, current_scroll, line_height, header_height)
                 && rel_y >= sticky_offset_y
-                && rel_y < sticky_offset_y + HEADER_HEIGHT
+                && rel_y < sticky_offset_y + header_height
             {
                 let excerpt = &click_dm.multi_buffer.excerpts[target_excerpt];
                 let can_close = excerpt.file_status == FileDiffStatus::Unmodified;
@@ -94,7 +94,7 @@ impl MultiBufferElement {
             // Otherwise check regular visible line under cursor
             if rel_y >= 0.0 {
                 let abs_y = current_scroll + f64::from(rel_y);
-                let line_idx = click_dm.line_at_y(abs_y, line_height, HEADER_HEIGHT);
+                let line_idx = click_dm.line_at_y(abs_y, line_height, header_height);
                 if let Some(loc_idx) = click_dm.excerpt_index_for_display_line(line_idx)
                     && let Some(loc) = click_dm.excerpt_locations.get(loc_idx)
                     && loc.has_header
@@ -134,7 +134,7 @@ impl MultiBufferElement {
                     }) = click_dm.resolve_display_line(line_idx)
                         && (0.0..=24.0).contains(&rel_x)
                     {
-                        let line_top = click_dm.y_for_line(line_idx, line_height, HEADER_HEIGHT);
+                        let line_top = click_dm.y_for_line(line_idx, line_height, header_height);
                         let is_up_half = (abs_y - line_top) < f64::from(line_height) * 0.5;
                         view_click.update(cx, |this, cx| {
                             this.expand_from_gutter(
@@ -216,6 +216,7 @@ impl MultiBufferElement {
         window: &mut Window,
     ) {
         let line_height = self.theme.line_height;
+        let header_height = self.theme.header_height();
         let view_sel_move = self.view.clone();
         let move_dm = self.display_map.clone();
         let move_theme = self.theme.clone();
@@ -250,7 +251,7 @@ impl MultiBufferElement {
             let raw_line = move_dm.line_at_y(
                 current_scroll + f64::from(rel_y),
                 line_height,
-                HEADER_HEIGHT,
+                header_height,
             );
             let prefer_down = raw_line >= anchor_row;
 
@@ -375,6 +376,7 @@ impl MultiBufferElement {
         window: &mut Window,
     ) {
         let line_height = self.theme.line_height;
+        let header_height = self.theme.header_height();
         let view_header_hover = self.view.clone();
         let hover_dm = self.display_map.clone();
         let hover_cache = self.cache.clone();
@@ -410,6 +412,7 @@ impl MultiBufferElement {
                         bounds,
                         current_scroll,
                         line_height,
+                        header_height,
                         &hover_dm,
                         &cache_ref,
                     ) {
@@ -423,13 +426,14 @@ impl MultiBufferElement {
                 } else {
                     let rel_y = f32::from(event.position.y - bounds.origin.y);
                     let rel_x = f32::from(event.position.x - bounds.origin.x);
-                    let in_sticky = sticky_header_state(&hover_dm, current_scroll, line_height)
-                        .is_some_and(|(_, sticky_offset_y)| {
-                            rel_y >= sticky_offset_y && rel_y < sticky_offset_y + HEADER_HEIGHT
-                        });
+                    let in_sticky =
+                        sticky_header_state(&hover_dm, current_scroll, line_height, header_height)
+                            .is_some_and(|(_, sticky_offset_y)| {
+                                rel_y >= sticky_offset_y && rel_y < sticky_offset_y + header_height
+                            });
                     let abs_y = current_scroll + f64::from(rel_y);
                     if !in_sticky && rel_y >= 0.0 && abs_y < exact_content_h {
-                        let line_idx = hover_dm.line_at_y(abs_y, line_height, HEADER_HEIGHT);
+                        let line_idx = hover_dm.line_at_y(abs_y, line_height, header_height);
                         if matches!(
                             hover_dm.resolve_display_line(line_idx),
                             Some(ResolvedDisplayLine::Code {

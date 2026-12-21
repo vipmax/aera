@@ -44,10 +44,11 @@ impl RenderOnce for ActionChip {
 
         div()
             .id(self.id)
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .h(px(24.))
+            .h(aera_ui::rem_px(24.))
             .px_2()
             .rounded_md()
             .bg(theme.button_bg())
@@ -161,17 +162,23 @@ impl IconButton {
 }
 
 impl RenderOnce for IconButton {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let hover_bg = self.hover_bg;
+        let rem_scale = aera_ui::rem_scale(window);
+        let glyph_px = self.icon_size * aera_ui::icon_scale();
+        let min_frame = glyph_px + 6.0;
+        let frame_w = px((self.width * rem_scale).max(min_frame));
+        let frame_h = px((self.height * rem_scale).max(min_frame));
 
         div()
             .id(self.id)
             .when_some(self.debug_selector, |el, selector| {
                 el.debug_selector(move || selector.to_string())
             })
-            .w(px(self.width))
-            .h(px(self.height))
-            .rounded(px(self.radius))
+            .w(frame_w)
+            .h(frame_h)
+            .rounded(aera_ui::rem_px(self.radius))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()

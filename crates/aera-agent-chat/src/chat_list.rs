@@ -109,8 +109,10 @@ struct StateInner {
     unmeasured_count: usize,
     prefix_heights: Vec<Pixels>,
     dirty_from: Option<usize>,
+    base_default_height: Pixels,
     default_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
+    last_rem_size: Option<Pixels>,
     last_hitbox: Option<Hitbox>,
     last_prepaint_anchor: Option<ListOffset>,
     last_prepaint_vp: Option<Bounds<Pixels>>,
@@ -182,8 +184,10 @@ impl ChatListState {
                 unmeasured_count: 0,
                 prefix_heights: Vec::with_capacity(item_count + 1),
                 dirty_from: Some(0),
+                base_default_height: px(0.),
                 default_height: px(0.),
                 last_bounds: None,
+                last_rem_size: None,
                 last_hitbox: None,
                 last_prepaint_anchor: None,
                 last_prepaint_vp: None,
@@ -219,6 +223,7 @@ impl ChatListState {
     pub fn with_uniform_item_height(self, height: Pixels) -> Self {
         {
             let mut s = self.0.borrow_mut();
+            s.base_default_height = height;
             s.default_height = height;
             let mut first_dirty: Option<usize> = None;
             for (ix, item) in s.items.iter_mut().enumerate() {
@@ -635,6 +640,11 @@ impl ChatListState {
 
     pub fn has_hitbox(&self) -> bool {
         self.0.borrow().last_hitbox.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unmeasured_count_for_test(&self) -> usize {
+        self.0.borrow().unmeasured_count
     }
 
     #[cfg(test)]
@@ -1145,9 +1155,73 @@ impl StateInner {
         height
     }
 
+    fn sync_layout_env(&mut self, bounds: Bounds<Pixels>, rem_size: Pixels) -> f32 {
+        let raw_rem = f32::from(rem_size);
+        let rem_px = if raw_rem.is_finite() && raw_rem > 0.0 {
+            raw_rem
+        } else {
+            aera_ui::DEFAULT_REM_SIZE
+        };
+        let rem_scale = (rem_px / aera_ui::DEFAULT_REM_SIZE).clamp(0.25, 4.0);
+        let width_changed = self
+            .last_bounds
+            .is_none_or(|prev| prev.size.width != bounds.size.width);
+        let prev_rem = self.last_rem_size.map(f32::from);
+        let rem_changed = prev_rem.is_some_and(|prev| (prev - rem_px).abs() > 0.01);
+
+        if rem_changed && let Some(prev_rem_px) = prev_rem {
+            let ratio = (rem_px / prev_rem_px).clamp(0.25, 4.0);
+            for item in &mut self.items {
+                item.height *= ratio;
+                item.measured = false;
+            }
+            if self.base_default_height > px(0.) {
+                self.default_height = self.base_default_height * rem_scale;
+            }
+            if let Some(anchor) = self.scroll_anchor.as_mut() {
+                anchor.offset_in_item *= ratio;
+                self.pending_anchor_clamp = true;
+            }
+            self.mark_heights_dirty_from(0);
+            self.unmeasured_count = self.items.len();
+        } else {
+            if prev_rem.is_none() && self.base_default_height > px(0.) {
+                let scaled_default = self.base_default_height * rem_scale;
+                if (f32::from(scaled_default) - f32::from(self.default_height)).abs() > 0.01 {
+                    let old_default = self.default_height;
+                    self.default_height = scaled_default;
+                    let mut first_dirty: Option<usize> = None;
+                    for (ix, item) in self.items.iter_mut().enumerate() {
+                        if !item.measured && item.height == old_default {
+                            item.height = scaled_default;
+                            first_dirty.get_or_insert(ix);
+                        }
+                    }
+                    if let Some(ix) = first_dirty {
+                        self.mark_heights_dirty_from(ix);
+                    }
+                }
+            }
+            if width_changed {
+                if self.last_bounds.is_some() && self.scroll_anchor.is_some() {
+                    self.pending_anchor_clamp = true;
+                }
+                for item in &mut self.items {
+                    item.measured = false;
+                }
+                self.unmeasured_count = self.items.len();
+            }
+        }
+
+        self.last_bounds = Some(bounds);
+        self.last_rem_size = Some(px(rem_px));
+        rem_scale
+    }
+
     fn layout_items(
         &mut self,
         bounds: Bounds<Pixels>,
+        effective_overdraw: Pixels,
         is_scrolling: bool,
         render_item: &mut RenderItemFn,
         window: &mut Window,
@@ -1164,7 +1238,7 @@ impl StateInner {
 
         for ix in start_ix..self.items.len() {
             let visible_h = rendered_h - scroll_top.offset_in_item;
-            if visible_h >= bounds.size.height + self.overdraw {
+            if visible_h >= bounds.size.height + effective_overdraw {
                 break;
             }
             let height = if visible_h >= bounds.size.height && self.items[ix].measured {
@@ -1243,7 +1317,7 @@ impl StateInner {
 
         let mut leading = scroll_top.offset_in_item;
         let mut overdraw_ix = cursor_ix;
-        while leading < self.overdraw && overdraw_ix > 0 {
+        while leading < effective_overdraw && overdraw_ix > 0 {
             overdraw_ix -= 1;
             leading += self.measure_height(
                 overdraw_ix,
@@ -1302,6 +1376,10 @@ impl Element for ChatList {
         let mut s = self.state.0.borrow_mut();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
+        let rem_scale = s.sync_layout_env(bounds, window.rem_size());
+        let effective_overdraw = s.overdraw * rem_scale.clamp(1.0, 2.5);
+        self.state.1.set(bounds);
+
         let now = Instant::now();
         let smooth_continues = s.step_smooth_scroll(now);
         let keep_alive = smooth_continues
@@ -1320,17 +1398,6 @@ impl Element for ChatList {
                 false
             }
         });
-
-        if s.last_bounds
-            .is_none_or(|prev| prev.size.width != bounds.size.width)
-        {
-            for item in &mut s.items {
-                item.measured = false;
-            }
-            s.unmeasured_count = s.items.len();
-        }
-        s.last_bounds = Some(bounds);
-        self.state.1.set(bounds);
 
         if let Some(anchor) = s.pending_item_anchor.take()
             && anchor.item_ix < s.items.len()
@@ -1434,7 +1501,14 @@ impl Element for ChatList {
                     || s.last_prepaint_item_count != Some(item_count)
                     || s.last_prepaint_total_height != Some(cur_total_h)));
 
-        let mut layout = s.layout_items(bounds, is_scrolling, &mut self.render_item, window, cx);
+        let mut layout = s.layout_items(
+            bounds,
+            effective_overdraw,
+            is_scrolling,
+            &mut self.render_item,
+            window,
+            cx,
+        );
 
         if let Some(ix) = reveal_ix
             && ix < s.items.len()
@@ -1470,7 +1544,14 @@ impl Element for ChatList {
                     }
                 }
                 s.reveal_item(ix, false);
-                layout = s.layout_items(bounds, is_scrolling, &mut self.render_item, window, cx);
+                layout = s.layout_items(
+                    bounds,
+                    effective_overdraw,
+                    is_scrolling,
+                    &mut self.render_item,
+                    window,
+                    cx,
+                );
             }
         }
         s.last_prepaint_anchor = s.scroll_anchor;

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use aera_multibuffer::MultiBufferTheme;
-use gpui::{App, Global, Hsla, Rgba, hsla, rgb, rgba};
+use gpui::{App, FontWeight, Global, Hsla, Pixels, Rgba, hsla, px, rgb, rgba};
 
 use crate::theme_vesper as v;
 
@@ -56,6 +56,10 @@ pub struct ChatTheme {
     pub scrollbar: Hsla,
     pub overlay_scrim: Hsla,
     pub syntax: Arc<MultiBufferTheme>,
+    pub ui_zoom: f32,
+    pub font_size: f32,
+    pub font_weight: FontWeight,
+    pub icon_scale: f32,
 }
 
 impl Global for ChatTheme {}
@@ -67,6 +71,151 @@ impl Default for ChatTheme {
 }
 
 impl ChatTheme {
+    /// Returns the sanitized UI zoom multiplier (`1.0` at default zoom).
+    #[inline]
+    pub fn zoom(&self) -> f32 {
+        if self.ui_zoom.is_finite() && self.ui_zoom > 0.0 {
+            self.ui_zoom
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns the sanitized base chat body font size at 100% zoom (`13.5` by default).
+    #[inline]
+    pub fn base_font_size(&self) -> f32 {
+        if self.font_size.is_finite() && self.font_size > 0.0 {
+            self.font_size.clamp(9.0, 32.0)
+        } else {
+            13.5
+        }
+    }
+
+    /// Returns the combined text scale factor (`(font_size / 13.5) * zoom`).
+    #[inline]
+    pub fn text_scale(&self) -> f32 {
+        (self.base_font_size() / 13.5) * self.zoom()
+    }
+
+    /// Scales a chat-relative pixel dimension (at default 13.5px body / 100% zoom).
+    #[inline]
+    pub fn scaled_px(&self, base_px: f32) -> Pixels {
+        px(base_px * self.text_scale())
+    }
+
+    /// Returns an emphasized font weight heavier than [`Self::font_weight`].
+    #[inline]
+    pub fn bold_weight(&self) -> FontWeight {
+        if self.font_weight.0 >= FontWeight::BOLD.0 {
+            FontWeight::EXTRA_BOLD
+        } else if self.font_weight.0 >= FontWeight::SEMIBOLD.0 {
+            FontWeight::BOLD
+        } else {
+            FontWeight::SEMIBOLD
+        }
+    }
+
+    /// Returns `true` when all color tokens (including syntax palette colors) match `other`,
+    /// ignoring zoom and font/line-height metric fields.
+    pub(crate) fn colors_eq(&self, other: &Self) -> bool {
+        let Self {
+            is_dark,
+            bg,
+            surface,
+            surface_elevated,
+            control,
+            hover,
+            hover_strong,
+            border,
+            border_strong,
+            border_subtle,
+            fg,
+            text,
+            muted,
+            dim,
+            accent,
+            accent_fg,
+            accent_hover,
+            accent_tint_bg,
+            accent_tint_hover_bg,
+            accent_tint_border,
+            selection_bg,
+            success,
+            success_bg,
+            success_border,
+            danger,
+            danger_bg,
+            danger_hover_bg,
+            danger_border,
+            info,
+            info_bg,
+            purple,
+            purple_bg,
+            search_match_bg,
+            search_match_active_bg,
+            user_bubble_bg,
+            user_bubble_hover_bg,
+            active_row_bg,
+            scrollbar,
+            overlay_scrim,
+            syntax: _,
+            ui_zoom: _,
+            font_size: _,
+            font_weight: _,
+            icon_scale: _,
+        } = self;
+
+        *is_dark == other.is_dark
+            && *bg == other.bg
+            && *surface == other.surface
+            && *surface_elevated == other.surface_elevated
+            && *control == other.control
+            && *hover == other.hover
+            && *hover_strong == other.hover_strong
+            && *border == other.border
+            && *border_strong == other.border_strong
+            && *border_subtle == other.border_subtle
+            && *fg == other.fg
+            && *text == other.text
+            && *muted == other.muted
+            && *dim == other.dim
+            && *accent == other.accent
+            && *accent_fg == other.accent_fg
+            && *accent_hover == other.accent_hover
+            && *accent_tint_bg == other.accent_tint_bg
+            && *accent_tint_hover_bg == other.accent_tint_hover_bg
+            && *accent_tint_border == other.accent_tint_border
+            && *selection_bg == other.selection_bg
+            && *success == other.success
+            && *success_bg == other.success_bg
+            && *success_border == other.success_border
+            && *danger == other.danger
+            && *danger_bg == other.danger_bg
+            && *danger_hover_bg == other.danger_hover_bg
+            && *danger_border == other.danger_border
+            && *info == other.info
+            && *info_bg == other.info_bg
+            && *purple == other.purple
+            && *purple_bg == other.purple_bg
+            && *search_match_bg == other.search_match_bg
+            && *search_match_active_bg == other.search_match_active_bg
+            && *user_bubble_bg == other.user_bubble_bg
+            && *user_bubble_hover_bg == other.user_bubble_hover_bg
+            && *active_row_bg == other.active_row_bg
+            && *scrollbar == other.scrollbar
+            && *overlay_scrim == other.overlay_scrim
+            && multibuffer_colors_eq(&self.syntax, &other.syntax)
+    }
+
+    /// Returns `true` when zoom and typography metric fields match `other`.
+    pub(crate) fn metrics_eq(&self, other: &Self) -> bool {
+        (self.zoom() - other.zoom()).abs() <= 0.001
+            && (self.base_font_size() - other.base_font_size()).abs() <= 0.001
+            && self.font_weight == other.font_weight
+            && (self.icon_scale - other.icon_scale).abs() <= 0.001
+            && multibuffer_metrics_eq(&self.syntax, &other.syntax)
+    }
+
     /// Returns the built-in Vesper dark theme.
     pub fn vesper() -> Self {
         Self {
@@ -110,6 +259,10 @@ impl ChatTheme {
             scrollbar: hsla(0.0, 0.0, 0.75, 0.30),
             overlay_scrim: rgba(0x141414CC).into(),
             syntax: Arc::new(MultiBufferTheme::vesper()),
+            ui_zoom: 1.0,
+            font_size: 13.5,
+            font_weight: FontWeight::NORMAL,
+            icon_scale: 1.0,
         }
     }
 
@@ -156,4 +309,85 @@ impl ChatTheme {
 fn hsla_to_rgb_array(color: Hsla) -> [f32; 3] {
     let rgba: Rgba = color.into();
     [rgba.r, rgba.g, rgba.b]
+}
+
+pub(crate) fn multibuffer_colors_eq(a: &MultiBufferTheme, b: &MultiBufferTheme) -> bool {
+    let MultiBufferTheme {
+        bg_editor,
+        bg_file_header,
+        bg_hunk_header,
+        bg_line_added,
+        bg_line_deleted,
+        bg_word_added,
+        bg_word_deleted,
+        border,
+        cursor,
+        selection_bg,
+        fg_primary,
+        fg_secondary,
+        fg_muted,
+        fg_added,
+        fg_deleted,
+        fg_hunk,
+        badge_modified_bg,
+        badge_modified_fg,
+        badge_added_bg,
+        badge_added_fg,
+        badge_deleted_bg,
+        badge_deleted_fg,
+        syn_keyword,
+        syn_type,
+        syn_function,
+        syn_string,
+        syn_number,
+        syn_comment,
+        syn_property,
+        syn_operator,
+        syn_punctuation,
+        font_size: _,
+        gutter_font_size: _,
+        line_height: _,
+        ui_zoom: _,
+        font_weight: _,
+    } = a;
+
+    *bg_editor == b.bg_editor
+        && *bg_file_header == b.bg_file_header
+        && *bg_hunk_header == b.bg_hunk_header
+        && *bg_line_added == b.bg_line_added
+        && *bg_line_deleted == b.bg_line_deleted
+        && *bg_word_added == b.bg_word_added
+        && *bg_word_deleted == b.bg_word_deleted
+        && *border == b.border
+        && *cursor == b.cursor
+        && *selection_bg == b.selection_bg
+        && *fg_primary == b.fg_primary
+        && *fg_secondary == b.fg_secondary
+        && *fg_muted == b.fg_muted
+        && *fg_added == b.fg_added
+        && *fg_deleted == b.fg_deleted
+        && *fg_hunk == b.fg_hunk
+        && *badge_modified_bg == b.badge_modified_bg
+        && *badge_modified_fg == b.badge_modified_fg
+        && *badge_added_bg == b.badge_added_bg
+        && *badge_added_fg == b.badge_added_fg
+        && *badge_deleted_bg == b.badge_deleted_bg
+        && *badge_deleted_fg == b.badge_deleted_fg
+        && *syn_keyword == b.syn_keyword
+        && *syn_type == b.syn_type
+        && *syn_function == b.syn_function
+        && *syn_string == b.syn_string
+        && *syn_number == b.syn_number
+        && *syn_comment == b.syn_comment
+        && *syn_property == b.syn_property
+        && *syn_operator == b.syn_operator
+        && *syn_punctuation == b.syn_punctuation
+}
+
+pub(crate) fn multibuffer_metrics_eq(a: &MultiBufferTheme, b: &MultiBufferTheme) -> bool {
+    (a.font_size - b.font_size).abs() <= 0.001
+        && (a.gutter_font_size - b.gutter_font_size).abs() <= 0.001
+        && (a.line_height - b.line_height).abs() <= 0.001
+        && (a.ui_zoom - b.ui_zoom).abs() <= 0.001
+        && a.font_weight == b.font_weight
 }

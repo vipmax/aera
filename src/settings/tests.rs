@@ -4,12 +4,20 @@ use super::*;
 fn defaults_and_clamping_handle_invalid_inputs() {
     let bad = AppSettings {
         theme_id: "nonexistent".to_string(),
+        ui_zoom: f32::NAN,
+        ui_font_size: f32::NAN,
+        ui_font_weight: FontWeightSetting::Medium,
+        ui_icon_size: f32::NAN,
         editor_font_size: f32::NAN,
         editor_line_height: 2.0,
+        editor_font_weight: FontWeightSetting::Light,
         terminal_font_size: 999.0,
+        terminal_font_weight: FontWeightSetting::Semibold,
         terminal_default_mode: TerminalModeSetting::Interactive,
         terminal_shell: "  /bin/zsh  ".to_string(),
         history_show_graph: false,
+        agent_chat_font_size: f32::INFINITY,
+        agent_chat_font_weight: FontWeightSetting::Medium,
         agent_chat_text_width: Some(120.0),
         agent_chat_tool_width: Some(f32::NAN),
         agent_chat_smooth_scroll: false,
@@ -23,6 +31,7 @@ fn defaults_and_clamping_handle_invalid_inputs() {
     .clamped();
 
     assert_eq!(bad.theme_id, DEFAULT_THEME_ID);
+    assert_eq!(bad.ui_zoom, DEFAULT_UI_ZOOM);
     assert_eq!(bad.editor_font_size, DEFAULT_FONT_SIZE);
     assert_eq!(bad.editor_line_height, MIN_LINE_HEIGHT);
     assert_eq!(bad.terminal_font_size, MAX_FONT_SIZE);
@@ -69,12 +78,20 @@ fn saves_and_loads_from_sqlite() {
 
     let settings = AppSettings {
         theme_id: "catppuccin-latte".to_string(),
+        ui_zoom: 1.2,
+        ui_font_size: 13.0,
+        ui_font_weight: FontWeightSetting::Medium,
+        ui_icon_size: 16.0,
         editor_font_size: 14.0,
         editor_line_height: 22.0,
+        editor_font_weight: FontWeightSetting::Light,
         terminal_font_size: 13.0,
+        terminal_font_weight: FontWeightSetting::Semibold,
         terminal_default_mode: TerminalModeSetting::Interactive,
         terminal_shell: "/bin/bash".to_string(),
         history_show_graph: false,
+        agent_chat_font_size: 15.0,
+        agent_chat_font_weight: FontWeightSetting::Medium,
         agent_chat_text_width: Some(680.0),
         agent_chat_tool_width: Some(960.0),
         agent_chat_smooth_scroll: false,
@@ -143,12 +160,20 @@ fn theme_filter_narrows_when_specific_and_falls_back_when_general() {
 fn yaml_round_trip_preserves_all_settings() {
     let original = AppSettings {
         theme_id: "tokyo-night".to_string(),
+        ui_zoom: 1.3,
+        ui_font_size: 14.0,
+        ui_font_weight: FontWeightSetting::Medium,
+        ui_icon_size: 18.0,
         editor_font_size: 15.0,
         editor_line_height: 23.0,
+        editor_font_weight: FontWeightSetting::Semibold,
         terminal_font_size: 14.0,
+        terminal_font_weight: FontWeightSetting::Light,
         terminal_default_mode: TerminalModeSetting::Interactive,
         terminal_shell: "/opt/homebrew/bin/fish".to_string(),
         history_show_graph: false,
+        agent_chat_font_size: 15.5,
+        agent_chat_font_weight: FontWeightSetting::Medium,
         agent_chat_text_width: Some(740.0),
         agent_chat_tool_width: None,
         agent_chat_smooth_scroll: false,
@@ -358,8 +383,17 @@ fn chat_theme_from_builds_valid_themes_for_all_palettes() {
             theme,
             DEFAULT_FONT_SIZE,
             DEFAULT_LINE_HEIGHT,
+            DEFAULT_UI_ZOOM,
+            FontWeightSetting::Normal,
         ));
-        let chat = chat_theme_from(theme, mb.clone());
+        let chat = chat_theme_from(
+            theme,
+            mb.clone(),
+            DEFAULT_UI_ZOOM,
+            DEFAULT_CHAT_FONT_SIZE,
+            FontWeightSetting::Normal,
+            1.0,
+        );
         assert_eq!(chat.is_dark, theme.is_dark, "{}", theme.id);
         assert_ne!(chat.bg, chat.fg, "{}", theme.id);
         assert_ne!(chat.accent, chat.accent_fg, "{}", theme.id);
@@ -392,7 +426,7 @@ fn search_finds_app_updates_setting() {
 #[test]
 fn markdown_preview_theme_from_builds_valid_themes_for_all_palettes() {
     for theme in Theme::ALL {
-        let md = markdown_preview_theme_from(theme, DEFAULT_FONT_SIZE);
+        let md = markdown_preview_theme_from(theme, DEFAULT_FONT_SIZE, DEFAULT_UI_ZOOM);
         assert_eq!(md.is_dark, theme.is_dark, "{}", theme.id);
         assert_ne!(md.bg, md.fg, "{}", theme.id);
         assert!(md.font_size >= md.code_font_size, "{}", theme.id);
@@ -432,4 +466,157 @@ fn agent_roles_roundtrip_yaml_json_and_search() {
     let yaml = custom.to_yaml(None);
     let parsed = AppSettings::from_yaml(&yaml).expect("parse exported roles yaml");
     assert_eq!(parsed.settings.agent_roles, custom.agent_roles);
+}
+
+#[test]
+fn ui_zoom_clamps_rounds_scales_themes_and_roundtrips_yaml() {
+    let low = AppSettings {
+        ui_zoom: 0.1,
+        ..AppSettings::default()
+    }
+    .clamped();
+    assert!((low.ui_zoom - MIN_UI_ZOOM).abs() < 1e-6);
+
+    let high = AppSettings {
+        ui_zoom: 5.0,
+        ..AppSettings::default()
+    }
+    .clamped();
+    assert!((high.ui_zoom - MAX_UI_ZOOM).abs() < 1e-6);
+
+    let rounded = AppSettings {
+        ui_zoom: 1.200_000_5,
+        ..AppSettings::default()
+    }
+    .clamped();
+    assert!((rounded.ui_zoom - 1.2).abs() < 1e-6);
+
+    let theme = Theme::default_theme();
+    let editor_100 = multibuffer_theme_from(theme, 12.0, 19.0, 1.0, FontWeightSetting::Normal);
+    let editor_150 = multibuffer_theme_from(theme, 12.0, 19.0, 1.5, FontWeightSetting::Medium);
+    assert!((editor_150.font_size - editor_100.font_size * 1.5).abs() < 1e-4);
+    assert!(editor_150.line_height > editor_100.line_height);
+    assert!(editor_150.gutter_font_size > editor_100.gutter_font_size);
+    assert_eq!(editor_150.font_weight, gpui::FontWeight::MEDIUM);
+
+    let preview_100 = markdown_preview_theme_from(theme, 12.0, 1.0);
+    let preview_150 = markdown_preview_theme_from(theme, 12.0, 1.5);
+    assert!((preview_150.font_size - preview_100.font_size * 1.5).abs() < 1e-4);
+    assert!((preview_150.code_font_size - preview_100.code_font_size * 1.5).abs() < 1e-4);
+
+    let chat_150 = chat_theme_from(
+        theme,
+        Arc::new(editor_150),
+        1.5,
+        15.0,
+        FontWeightSetting::Semibold,
+        1.5,
+    );
+    assert!((chat_150.ui_zoom - 1.5).abs() < 1e-6);
+    assert!((chat_150.font_size - 15.0).abs() < 1e-6);
+    assert_eq!(chat_150.font_weight, gpui::FontWeight::SEMIBOLD);
+
+    assert!(
+        filter_settings("zoom")
+            .iter()
+            .any(|s| s.id == SettingId::UiZoom)
+    );
+    assert!(AppSettings::from_yaml("ui_zoom: .nan\n").is_err());
+    let parsed = AppSettings::from_yaml("ui_zoom: 1.4\n").expect("parse ui_zoom yaml");
+    assert!((parsed.settings.ui_zoom - 1.4).abs() < 1e-6);
+}
+
+#[test]
+fn font_size_and_weight_settings_clamp_roundtrip_and_scale() {
+    let clamped = AppSettings {
+        ui_font_size: f32::NAN,
+        ui_icon_size: 999.0,
+        agent_chat_font_size: 14.7,
+        ui_font_weight: FontWeightSetting::Medium,
+        editor_font_weight: FontWeightSetting::Light,
+        terminal_font_weight: FontWeightSetting::Semibold,
+        agent_chat_font_weight: FontWeightSetting::Medium,
+        ..AppSettings::default()
+    }
+    .clamped();
+    assert!((clamped.ui_font_size - DEFAULT_UI_FONT_SIZE).abs() < 1e-6);
+    assert!((clamped.ui_icon_size - MAX_ICON_SIZE).abs() < 1e-6);
+    assert!((clamped.agent_chat_font_size - 14.5).abs() < 1e-6);
+    assert!((clamped.effective_rem_size() - aera_ui::DEFAULT_REM_SIZE).abs() < 1e-6);
+
+    let scaled = AppSettings {
+        ui_font_size: 15.0,
+        ui_icon_size: 21.0,
+        ui_zoom: 1.2,
+        ..AppSettings::default()
+    }
+    .clamped();
+    assert!((scaled.effective_rem_size() - (16.0 * (15.0 / 12.0) * 1.2)).abs() < 1e-4);
+    assert!((scaled.effective_icon_scale() - ((21.0 / DEFAULT_ICON_SIZE) * 1.2)).abs() < 1e-4);
+
+    let yaml = clamped.to_yaml(None);
+    let parsed = AppSettings::from_yaml(&yaml).expect("roundtrip font settings yaml");
+    assert_eq!(parsed.settings.ui_font_size, clamped.ui_font_size);
+    assert_eq!(parsed.settings.ui_icon_size, clamped.ui_icon_size);
+    assert_eq!(parsed.settings.ui_font_weight, FontWeightSetting::Medium);
+    assert_eq!(parsed.settings.editor_font_weight, FontWeightSetting::Light);
+    assert_eq!(
+        parsed.settings.terminal_font_weight,
+        FontWeightSetting::Semibold
+    );
+    assert_eq!(
+        parsed.settings.agent_chat_font_size,
+        clamped.agent_chat_font_size
+    );
+    assert_eq!(
+        parsed.settings.agent_chat_font_weight,
+        FontWeightSetting::Medium
+    );
+
+    let aliased = AppSettings::from_yaml(
+        "ui_font_weight: regular\neditor_font_weight: semi_bold\nterminal_font_weight: bold\nagent_chat_font_weight: medium\nui_font_size: 14\nagent_chat_font_size: 15.5\n",
+    )
+    .expect("parse aliased weights");
+    assert_eq!(aliased.settings.ui_font_weight, FontWeightSetting::Normal);
+    assert_eq!(
+        aliased.settings.editor_font_weight,
+        FontWeightSetting::Semibold
+    );
+    assert_eq!(
+        aliased.settings.terminal_font_weight,
+        FontWeightSetting::Bold
+    );
+    assert_eq!(
+        aliased.settings.agent_chat_font_weight,
+        FontWeightSetting::Medium
+    );
+    assert!((aliased.settings.ui_font_size - 14.0).abs() < 1e-6);
+    assert!((aliased.settings.agent_chat_font_size - 15.5).abs() < 1e-6);
+    assert!(AppSettings::from_yaml("ui_font_size: .nan\n").is_err());
+    assert!(AppSettings::from_yaml("ui_icon_size: .nan\n").is_err());
+    assert!(AppSettings::from_yaml("agent_chat_font_size: .inf\n").is_err());
+
+    let icon_matches: Vec<SettingId> = filter_settings("icon size")
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(icon_matches.contains(&SettingId::UiIconSize));
+
+    let weight_matches: Vec<SettingId> = filter_settings("weight")
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(weight_matches.contains(&SettingId::UiFontWeight));
+    assert!(weight_matches.contains(&SettingId::EditorFontWeight));
+    assert!(weight_matches.contains(&SettingId::TerminalFontWeight));
+    assert!(weight_matches.contains(&SettingId::AgentChatFontWeight));
+
+    let size_matches: Vec<SettingId> = filter_settings("font size")
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(size_matches.contains(&SettingId::UiFontSize));
+    assert!(size_matches.contains(&SettingId::EditorFontSize));
+    assert!(size_matches.contains(&SettingId::TerminalFontSize));
+    assert!(size_matches.contains(&SettingId::AgentChatFontSize));
 }

@@ -16,16 +16,27 @@ pub(super) fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32
     aera_text::clamp_finite_f32_or(value, min, max, fallback)
 }
 
-/// Builds a [`MultiBufferTheme`] synchronized with the active workspace [`Theme`] and typography.
-pub fn multibuffer_theme_from(theme: &Theme, font_size: f32, line_height: f32) -> MultiBufferTheme {
-    let font_size = clamp_finite(font_size, MIN_FONT_SIZE, MAX_FONT_SIZE, DEFAULT_FONT_SIZE);
-    let gutter_font_size = (font_size - 1.0).max(8.0);
-    let line_height = clamp_finite(
+/// Builds a [`MultiBufferTheme`] synchronized with the active workspace [`Theme`], typography, and zoom.
+pub fn multibuffer_theme_from(
+    theme: &Theme,
+    font_size: f32,
+    line_height: f32,
+    ui_zoom: f32,
+    font_weight: FontWeightSetting,
+) -> MultiBufferTheme {
+    let zoom = clamp_finite(ui_zoom, MIN_UI_ZOOM, MAX_UI_ZOOM, DEFAULT_UI_ZOOM);
+    let base_font_size = clamp_finite(font_size, MIN_FONT_SIZE, MAX_FONT_SIZE, DEFAULT_FONT_SIZE);
+    let base_line_height = clamp_finite(
         line_height,
-        (font_size + 2.0).max(MIN_LINE_HEIGHT),
+        (base_font_size + 2.0).max(MIN_LINE_HEIGHT),
         MAX_LINE_HEIGHT,
         DEFAULT_LINE_HEIGHT,
     );
+    let font_size = (base_font_size * zoom).clamp(6.0, 48.0);
+    let gutter_font_size = ((base_font_size - 1.0).max(8.0) * zoom).clamp(5.0, 46.0);
+    let line_height = (base_line_height * zoom)
+        .round()
+        .clamp((font_size + 2.0).max(10.0), 64.0);
 
     MultiBufferTheme {
         bg_editor: theme.panel_bg(),
@@ -66,18 +77,27 @@ pub fn multibuffer_theme_from(theme: &Theme, font_size: f32, line_height: f32) -
         font_size,
         gutter_font_size,
         line_height,
+        ui_zoom: zoom,
+        font_weight: font_weight.to_gpui(),
     }
 }
 
-/// Builds a [`MarkdownPreviewTheme`] synchronized with the active workspace [`Theme`] and editor font size.
-pub fn markdown_preview_theme_from(theme: &Theme, editor_font_size: f32) -> MarkdownPreviewTheme {
-    let code_font_size = clamp_finite(
+/// Builds a [`MarkdownPreviewTheme`] synchronized with the active workspace [`Theme`], editor font size, and zoom.
+pub fn markdown_preview_theme_from(
+    theme: &Theme,
+    editor_font_size: f32,
+    ui_zoom: f32,
+) -> MarkdownPreviewTheme {
+    let zoom = clamp_finite(ui_zoom, MIN_UI_ZOOM, MAX_UI_ZOOM, DEFAULT_UI_ZOOM);
+    let base_code_font_size = clamp_finite(
         editor_font_size,
         MIN_FONT_SIZE,
         MAX_FONT_SIZE,
         DEFAULT_FONT_SIZE,
     );
-    let body_font_size = (code_font_size + 2.0).clamp(12.0, 22.0);
+    let base_body_font_size = (base_code_font_size + 2.0).clamp(12.0, 22.0);
+    let code_font_size = (base_code_font_size * zoom).clamp(6.0, 48.0);
+    let body_font_size = (base_body_font_size * zoom).clamp(8.0, 48.0);
     let bg = theme.panel_bg();
     let surface = theme.card_bg();
     let surface_elevated =
@@ -158,8 +178,15 @@ pub fn markdown_preview_theme_from(theme: &Theme, editor_font_size: f32) -> Mark
     }
 }
 
-/// Builds a [`ChatTheme`] synchronized with the active workspace [`Theme`] and [`MultiBufferTheme`].
-pub fn chat_theme_from(theme: &Theme, mb_theme: Arc<MultiBufferTheme>) -> ChatTheme {
+/// Builds a [`ChatTheme`] synchronized with the active workspace [`Theme`], [`MultiBufferTheme`], zoom, and chat typography.
+pub fn chat_theme_from(
+    theme: &Theme,
+    mb_theme: Arc<MultiBufferTheme>,
+    ui_zoom: f32,
+    font_size: f32,
+    font_weight: FontWeightSetting,
+    icon_scale: f32,
+) -> ChatTheme {
     let accent_lum = 0.2126 * theme.accent.r + 0.7152 * theme.accent.g + 0.0722 * theme.accent.b;
     let accent_fg = if accent_lum > 0.55 {
         gpui::rgb(0x0B0D12)
@@ -301,5 +328,14 @@ pub fn chat_theme_from(theme: &Theme, mb_theme: Arc<MultiBufferTheme>) -> ChatTh
             .alpha(if theme.is_dark { 0.80 } else { 0.72 })
             .into(),
         syntax: mb_theme,
+        ui_zoom: clamp_finite(ui_zoom, MIN_UI_ZOOM, MAX_UI_ZOOM, DEFAULT_UI_ZOOM),
+        font_size: clamp_finite(
+            font_size,
+            MIN_CHAT_FONT_SIZE,
+            MAX_CHAT_FONT_SIZE,
+            DEFAULT_CHAT_FONT_SIZE,
+        ),
+        font_weight: font_weight.to_gpui(),
+        icon_scale: clamp_finite(icon_scale, 0.4, 4.0, 1.0),
     }
 }

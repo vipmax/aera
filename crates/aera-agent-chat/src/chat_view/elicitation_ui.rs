@@ -524,7 +524,7 @@ impl ChatView {
                             .rounded(px(6.))
                             .bg(bg)
                             .text_color(fg)
-                            .text_size(px(11.))
+                            .text_size(aera_ui::rem_px(11.))
                             .font_weight(if is_active || is_done {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -548,7 +548,7 @@ impl ChatView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.))
+                    .text_size(aera_ui::rem_px(11.))
                     .text_color(t.dim)
                     .child(format!("{answered_count}/{total_steps} answered")),
             )
@@ -598,7 +598,7 @@ impl ChatView {
                                 .rounded(px(6.))
                                 .bg(control)
                                 .text_color(t.fg)
-                                .text_size(px(12.))
+                                .text_size(aera_ui::rem_px(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
@@ -621,7 +621,7 @@ impl ChatView {
                                 .rounded(px(6.))
                                 .bg(accent)
                                 .text_color(accent_fg)
-                                .text_size(px(12.))
+                                .text_size(aera_ui::rem_px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(accent_hover))
@@ -645,7 +645,7 @@ impl ChatView {
                                 .rounded(px(6.))
                                 .bg(if primary { accent } else { accent_tint })
                                 .text_color(if primary { accent_fg } else { accent })
-                                .text_size(px(12.))
+                                .text_size(aera_ui::rem_px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .hover(move |s| {
@@ -670,7 +670,7 @@ impl ChatView {
                     .rounded(px(6.))
                     .bg(control)
                     .text_color(t.muted)
-                    .text_size(px(12.))
+                    .text_size(aera_ui::rem_px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
@@ -791,7 +791,7 @@ impl ChatView {
                             .flex_1()
                             .min_w_0()
                             .font(aera_ui::monospace_font())
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(muted)
                             .truncate()
                             .child(url_display),
@@ -803,7 +803,7 @@ impl ChatView {
                             .py(px(4.))
                             .rounded(px(6.))
                             .bg(control)
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.fg)
                             .flex_shrink_0()
@@ -857,7 +857,7 @@ impl ChatView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(11.5))
+                                    .text_size(aera_ui::rem_px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(muted)
                                     .child(header_label),
@@ -870,7 +870,7 @@ impl ChatView {
                                         .py(px(1.))
                                         .rounded(px(4.))
                                         .bg(control)
-                                        .text_size(px(10.5))
+                                        .text_size(aera_ui::rem_px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.dim)
                                         .truncate()
@@ -885,7 +885,7 @@ impl ChatView {
                             .px(px(8.))
                             .py(px(2.))
                             .rounded(px(5.))
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(t.dim)
                             .cursor_pointer()
                             .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
@@ -905,8 +905,8 @@ impl ChatView {
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(13.))
-                        .line_height(px(18.5))
+                        .text_size(aera_ui::rem_px(13.))
+                        .line_height(aera_ui::rem_px(18.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.fg)
                         .child(message),
@@ -917,8 +917,8 @@ impl ChatView {
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.5))
-                        .line_height(px(16.))
+                        .text_size(aera_ui::rem_px(11.5))
+                        .line_height(aera_ui::rem_px(16.))
                         .text_color(muted)
                         .child(desc),
                 )
@@ -933,7 +933,7 @@ impl ChatView {
                         .py(px(6.))
                         .rounded(px(6.))
                         .bg(danger_bg)
-                        .text_size(px(11.5))
+                        .text_size(aera_ui::rem_px(11.5))
                         .text_color(danger_fg)
                         .child(err.clone()),
                 )
@@ -968,7 +968,7 @@ impl ChatView {
                 .when(is_selected, |d| {
                     d.child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(aera_ui::rem_px(10.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.accent_fg)
                             .child("✓"),
@@ -1064,8 +1064,8 @@ impl ChatView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(12.5))
-                                    .line_height(px(18.))
+                                    .text_size(aera_ui::rem_px(12.5))
+                                    .line_height(aera_ui::rem_px(18.))
                                     .font_weight(if is_selected {
                                         FontWeight::MEDIUM
                                     } else {
@@ -1082,7 +1082,7 @@ impl ChatView {
                                         .py(px(1.5))
                                         .rounded(px(4.))
                                         .bg(accent_tint)
-                                        .text_size(px(10.))
+                                        .text_size(aera_ui::rem_px(10.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(accent)
                                         .child("Recommended"),
@@ -1094,8 +1094,8 @@ impl ChatView {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.))
-                                .line_height(px(15.5))
+                                .text_size(aera_ui::rem_px(11.))
+                                .line_height(aera_ui::rem_px(15.5))
                                 .text_color(t.muted)
                                 .child(desc.clone()),
                         )
@@ -1174,7 +1174,7 @@ impl ChatView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.5))
+                            .text_size(aera_ui::rem_px(12.5))
                             .font_weight(if is_selected {
                                 FontWeight::MEDIUM
                             } else {
@@ -1238,8 +1238,8 @@ impl ChatView {
                     .debug_selector(move || format!("elicit-group-title-{group_ix}"))
                     .min_w_0()
                     .flex_shrink(1.)
-                    .text_size(px(13.5))
-                    .line_height(px(19.))
+                    .text_size(aera_ui::rem_px(13.5))
+                    .line_height(aera_ui::rem_px(19.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.fg)
                     .child(group_labels.title.clone()),
@@ -1248,8 +1248,8 @@ impl ChatView {
                 d.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(13.))
-                        .line_height(px(19.))
+                        .text_size(aera_ui::rem_px(13.))
+                        .line_height(aera_ui::rem_px(19.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.danger)
                         .child("*"),
@@ -1361,7 +1361,7 @@ impl ChatView {
                             } else {
                                 gpui::transparent_black()
                             })
-                            .text_size(px(12.5))
+                            .text_size(aera_ui::rem_px(12.5))
                             .font_weight(if current {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -1392,7 +1392,7 @@ impl ChatView {
                             } else {
                                 accent.opacity(0.65)
                             })
-                            .text_size(px(12.5))
+                            .text_size(aera_ui::rem_px(12.5))
                             .font_weight(if current {
                                 FontWeight::MEDIUM
                             } else {
@@ -1454,8 +1454,8 @@ impl ChatView {
                         .w_full()
                         .min_w_0()
                         .debug_selector(move || format!("elicit-group-desc-{group_ix}"))
-                        .text_size(px(11.5))
-                        .line_height(px(16.))
+                        .text_size(aera_ui::rem_px(11.5))
+                        .line_height(aera_ui::rem_px(16.))
                         .text_color(t.muted)
                         .child(desc.clone()),
                 )

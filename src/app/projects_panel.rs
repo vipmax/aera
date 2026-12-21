@@ -2000,7 +2000,7 @@ impl AeraApp {
                                                 .px(px(4.0))
                                                 .rounded(px(3.0))
                                                 .bg(theme.accent.alpha(0.14))
-                                                .text_size(px(9.0))
+                                                .text_size(aera_ui::rem_px(9.0))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.accent)
                                                 .flex_shrink_0()
@@ -2014,7 +2014,7 @@ impl AeraApp {
                                                         .px(px(4.0))
                                                         .rounded(px(3.0))
                                                         .bg(theme.accent.alpha(0.14))
-                                                        .text_size(px(9.0))
+                                                        .text_size(aera_ui::rem_px(9.0))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme.accent)
                                                         .flex_shrink_0()
@@ -2026,7 +2026,7 @@ impl AeraApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(aera_ui::rem_px(10.0))
                                     .text_color(theme.gutter_foreground)
                                     .overflow_hidden()
                                     .text_ellipsis()
@@ -2073,7 +2073,7 @@ impl AeraApp {
                     .pl(px(28.0))
                     .pr(px(8.0))
                     .py(px(4.0))
-                    .text_size(px(11.0))
+                    .text_size(aera_ui::rem_px(11.0))
                     .text_color(theme.gutter_foreground.alpha(0.75))
                     .child("No agent sessions yet")
                     .into_any_element()
@@ -2114,7 +2114,7 @@ impl AeraApp {
                                 .items_center()
                                 .gap(px(5.0))
                                 .cursor(CursorStyle::PointingHand)
-                                .text_size(px(11.0))
+                                .text_size(aera_ui::rem_px(11.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.accent)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2323,21 +2323,21 @@ impl AeraApp {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(10.0))
+                                            .text_size(aera_ui::rem_px(10.0))
                                             .text_color(theme.gutter_foreground)
                                             .child(agent_part),
                                     )
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(10.0))
+                                            .text_size(aera_ui::rem_px(10.0))
                                             .text_color(theme.gutter_foreground)
                                             .child("·"),
                                     )
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .text_size(px(10.0))
+                                            .text_size(aera_ui::rem_px(10.0))
                                             .text_color(theme.gutter_foreground)
                                             .overflow_hidden()
                                             .text_ellipsis()
@@ -2348,7 +2348,7 @@ impl AeraApp {
                             .when_some(where_when, |col, line| {
                                 col.child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(aera_ui::rem_px(10.0))
                                         .text_color(theme.gutter_foreground)
                                         .overflow_hidden()
                                         .text_ellipsis()
@@ -2359,7 +2359,7 @@ impl AeraApp {
                             .into_any_element()
                     } else {
                         div()
-                            .text_size(px(10.0))
+                            .text_size(aera_ui::rem_px(10.0))
                             .text_color(theme.gutter_foreground)
                             .overflow_hidden()
                             .text_ellipsis()
@@ -2378,8 +2378,8 @@ impl AeraApp {
                         .bg(dot_color.alpha(0.14))
                         .border_1()
                         .border_color(dot_color.alpha(0.32))
-                        .text_size(px(10.0))
-                        .line_height(px(12.0))
+                        .text_size(aera_ui::rem_px(10.0))
+                        .line_height(aera_ui::rem_px(12.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(dot_color)
                         .child(label),
@@ -2395,7 +2395,7 @@ impl AeraApp {
                             .py(px(1.0))
                             .rounded(px(4.0))
                             .bg(theme.gutter_foreground.alpha(0.12))
-                            .text_size(px(9.0))
+                            .text_size(aera_ui::rem_px(9.0))
                             .text_color(theme.gutter_foreground)
                             .child(
                                 item.host_label
@@ -2431,7 +2431,7 @@ impl AeraApp {
                     .px(px(8.0))
                     .py(px(5.0))
                     .rounded(px(5.0))
-                    .text_size(px(12.0))
+                    .text_size(aera_ui::rem_px(12.0))
                     .text_color(color)
                     .cursor(CursorStyle::PointingHand)
                     .hover(move |s| s.bg(hover_bg))

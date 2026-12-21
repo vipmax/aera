@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use gpui::{
     AnyElement, App, Bounds, Corners, DevicePixels, Hsla, ImageCacheError, ImageSource,
     IntoElement, ObjectFit, Pixels, RenderImage, Rgba, SharedString, Size, Styled, StyledImage,
-    SvgSize, TransformationMatrix, Window, fill, img, px, rgb, svg,
+    SvgSize, TransformationMatrix, Window, fill, img, rgb, svg,
 };
 
 /// Embedded multi-color SVG icon assets.
@@ -505,6 +505,8 @@ fn target_device_px(logical_size: f32, scale_factor: f32) -> i32 {
     (logical_size * scale_factor).ceil().clamp(1.0, 512.0) as i32
 }
 
+const MAX_RENDER_CACHE_ENTRIES: usize = 256;
+
 fn cached_render_image(
     icon: BrandIcon,
     target_px: i32,
@@ -526,28 +528,66 @@ fn cached_render_image(
         .map_err(|err| ImageCacheError::Asset(SharedString::from(err.to_string())))?;
 
     if let Ok(mut guard) = RENDER_CACHE.lock() {
+        if guard.len() >= MAX_RENDER_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert((icon, target_px), Arc::clone(&image));
     }
     Ok(image)
 }
 
+static ICON_SCALE_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+/// Sets the global scale multiplier applied by [`render_file_icon`] (icon size × UI zoom).
+pub fn set_icon_scale(scale: f32) {
+    let sanitized = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.4, 4.0)
+    } else {
+        1.0
+    };
+    let next_bits = sanitized.to_bits();
+    let prev_bits = ICON_SCALE_BITS.swap(next_bits, std::sync::atomic::Ordering::Relaxed);
+    if prev_bits != next_bits
+        && let Ok(mut guard) = RENDER_CACHE.lock()
+    {
+        guard.clear();
+    }
+}
+
+/// Returns the active icon scale multiplier (`1.0` at default icon size and 100% zoom).
+#[must_use]
+#[inline]
+pub fn icon_scale() -> f32 {
+    let scale = f32::from_bits(ICON_SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed));
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
 /// Renders a crisp language/file-type icon element for the given path or filename.
+///
+/// Sizes scale automatically with [`icon_scale`].
 pub fn render_file_icon(file_path_or_name: &str, size: f32, default_color: Rgba) -> AnyElement {
     let spec = resolve_file_icon(file_path_or_name);
+    let scaled_size = size * icon_scale();
+    let icon_dim = gpui::px(scaled_size);
     match spec.kind {
         FileIconKind::Brand(brand) => {
             let source = ImageSource::Custom(Arc::new(move |window, cx| {
-                let target_px = target_device_px(size, window.scale_factor());
+                let target_px = target_device_px(scaled_size, window.scale_factor());
                 Some(cached_render_image(brand, target_px, cx))
             }));
             img(source)
-                .size(px(size))
+                .size(icon_dim)
                 .flex_shrink_0()
                 .object_fit(ObjectFit::Contain)
                 .with_fallback(move || {
                     svg()
                         .data(MonoIcon::File.bytes())
-                        .size(px(size))
+                        .size(icon_dim)
                         .flex_shrink_0()
                         .text_color(default_color)
                         .into_any_element()
@@ -556,7 +596,7 @@ pub fn render_file_icon(file_path_or_name: &str, size: f32, default_color: Rgba)
         }
         FileIconKind::Mono { icon, color } => svg()
             .data(icon.bytes())
-            .size(px(size))
+            .size(icon_dim)
             .flex_shrink_0()
             .text_color(color.unwrap_or(default_color))
             .into_any_element(),
@@ -814,7 +854,7 @@ mod tests {
         ) -> impl IntoElement {
             gpui::div()
                 .flex()
-                .gap(px(4.0))
+                .gap(gpui::px(4.0))
                 .child(render_file_icon("src/main.rs", 14.0, rgb(0xcccccc)))
                 .child(render_file_icon("App.tsx", 14.0, rgb(0xcccccc)))
                 .child(render_file_icon("Package.swift", 14.0, rgb(0xcccccc)))
@@ -823,7 +863,8 @@ mod tests {
                 .child(gpui::canvas(
                     |_, _, _| {},
                     |bounds, (), window, cx| {
-                        let icon_bounds = Bounds::new(bounds.origin, size(px(13.0), px(13.0)));
+                        let icon_bounds =
+                            Bounds::new(bounds.origin, size(gpui::px(13.0), gpui::px(13.0)));
                         paint_file_icon(
                             "Cargo.toml",
                             icon_bounds,

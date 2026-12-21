@@ -374,6 +374,7 @@ pub(crate) struct CachedRowContentKey {
     selection: Option<RowSelectionKey>,
     search_fp: u64,
     hovered_review: bool,
+    edited_files_width_bucket: u16,
 }
 
 impl CachedRowContentKey {
@@ -390,6 +391,7 @@ impl CachedRowContentKey {
             || self.has_user_checkpoint != other.has_user_checkpoint
             || self.is_reverting != other.is_reverting
             || self.allow_incomplete_links != other.allow_incomplete_links
+            || self.edited_files_width_bucket != other.edited_files_width_bucket
     }
 }
 
@@ -876,10 +878,20 @@ impl ChatView {
             .then_some(self.search.results.as_ref())
             .flatten();
         let search_fp = search_matches_fingerprint(search_results, idx);
+        let edited_files_width_bucket = if item.kind() == BlockKind::EditedFiles {
+            let vp_w: f32 = self.list_state.viewport_bounds().size.width.into();
+            if vp_w.is_finite() && vp_w > 0.0 {
+                (vp_w / 8.0).round().clamp(1.0, f32::from(u16::MAX)) as u16
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let new_key = CachedRowContentKey {
             idx,
             style_epoch: self.render_cache.row_cache.style_epoch.get(),
-            avatar_size_bits: self.avatars.size.to_bits(),
+            avatar_size_bits: self.effective_avatar_size().to_bits(),
             avatar_ptr,
             item_fp: item_render_fingerprint(item),
             prev_is_thematic_break,
@@ -896,6 +908,7 @@ impl ChatView {
             selection: row_selection_key(resolved_sel, idx),
             search_fp,
             hovered_review: self.render_cache.hovered_review_item.get() == Some(item.id),
+            edited_files_width_bucket,
         };
 
         let item_id = item.id;

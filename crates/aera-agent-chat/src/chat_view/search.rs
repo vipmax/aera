@@ -374,7 +374,7 @@ impl ChatView {
             .child(
                 div()
                     .w(px(52.))
-                    .text_size(px(11.))
+                    .text_size(aera_ui::rem_px(11.))
                     .text_color(t.muted)
                     .text_right()
                     .child(count_text),
@@ -387,7 +387,7 @@ impl ChatView {
                     .py(px(1.))
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(aera_ui::rem_px(12.))
                     .text_color(t.text)
                     .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
@@ -407,7 +407,7 @@ impl ChatView {
                     .py(px(1.))
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(aera_ui::rem_px(12.))
                     .text_color(t.text)
                     .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(
@@ -427,7 +427,7 @@ impl ChatView {
                     .py(px(1.))
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(aera_ui::rem_px(12.))
                     .text_color(t.muted)
                     .hover(move |s| s.bg(hover_bg).text_color(text_fg))
                     .on_mouse_down(

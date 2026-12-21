@@ -189,6 +189,7 @@ struct StickyHeaderShapeCache {
     block_id: u64,
     status_key: u8,
     is_dark: bool,
+    font_size_bits: u32,
     folder_shaped: ShapedLine,
     cmd_shaped: ShapedLine,
     status_shaped: ShapedLine,
@@ -222,6 +223,12 @@ impl TerminalShapeCache {
             values: Vec::new(),
             sticky: None,
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+        self.sticky = None;
     }
 
     #[inline]
@@ -292,12 +299,17 @@ use helpers::{
     hit_test_terminal_position, paint_header, prepare_header, shape_terminal_line,
 };
 use layout::{
-    BlockActionCallback, SlotResizeCallback, collapse_btn_bounds, copy_btn_bounds,
-    hit_test_header_button, slots_geometry_hash, sticky_header_range, visible_line_range_in_block,
+    BlockActionCallback, SlotResizeCallback, collapse_btn_bounds,
+    compute_block_ranges_with_metrics, copy_btn_bounds, hit_test_header_button,
+    line_idx_for_body_y_with_metrics, line_y_offset_in_block_with_metrics,
+    slot_y_offset_in_block_with_metrics, slots_geometry_hash, sticky_header_range,
+    visible_line_range_in_block,
 };
+pub use layout::{BlockFontMetrics, BlockRange, BlockRangesCache};
+#[cfg(test)]
 pub use layout::{
-    BlockRange, BlockRangesCache, compute_block_ranges_with_slots, line_idx_for_body_y,
-    line_y_offset_in_block, slot_y_offset_in_block,
+    compute_block_ranges_with_slots, line_idx_for_body_y, line_y_offset_in_block,
+    slot_y_offset_in_block,
 };
 pub use scroll_state::TerminalScrollState;
 #[cfg(test)]
@@ -323,6 +335,7 @@ pub struct TerminalBlocksPrepaintState {
     pub slots: Vec<PreparedTerminalSlot>,
     pub ranges: Rc<Vec<BlockRange>>,
     pub total_content_h: f64,
+    pub metrics: BlockFontMetrics,
     pub has_session: bool,
 }
 
@@ -410,9 +423,12 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             ranges_miss,
             current_scroll_y,
             slot_specs,
+            metrics,
             has_session,
         ) = {
             let v = self.view.read(cx);
+            let metrics = get_scroll_state(v)
+                .map_or_else(BlockFontMetrics::default, TerminalScrollState::metrics);
             let Some(session) = get_session(v) else {
                 return TerminalBlocksPrepaintState {
                     hitbox,
@@ -420,6 +436,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     slots: Vec::new(),
                     ranges: Rc::new(Vec::new()),
                     total_content_h: 0.0,
+                    metrics,
                     has_session: false,
                 };
             };
@@ -433,6 +450,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         .wrapping_add(u64::from(b.is_collapsed) << 32)
                 }),
                 slots_geometry_hash(inline_slots),
+                metrics.font_size.to_bits(),
             );
             let (ranges_rc, total_h, miss) = if let Some(state) = get_scroll_state(v)
                 && state.cached_ranges.key == key
@@ -445,7 +463,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 )
             } else {
                 let (ranges, total_h) =
-                    compute_block_ranges_with_slots(&session.blocks, inline_slots);
+                    compute_block_ranges_with_metrics(&session.blocks, inline_slots, metrics);
                 (Rc::new(ranges), total_h, true)
             };
 
@@ -478,7 +496,12 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         .position(|b| b.id == slot.block.block_id)?;
                     let block = &session.blocks[b_idx];
                     let range = ranges_rc.get(b_idx)?;
-                    let y_rel = slot_y_offset_in_block(block, slot_idx, inline_slots)?;
+                    let y_rel = slot_y_offset_in_block_with_metrics(
+                        block,
+                        slot_idx,
+                        inline_slots,
+                        metrics,
+                    )?;
                     Some((
                         slot.block.id,
                         range.y_start + y_rel,
@@ -488,7 +511,9 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 })
                 .collect();
 
-            (ranges_rc, total_h, key, miss, scroll_y, specs, true)
+            (
+                ranges_rc, total_h, key, miss, scroll_y, specs, metrics, true,
+            )
         };
 
         let viewport_h = f64::from(f32::from(bounds.size.height)).max(1.0);
@@ -526,17 +551,18 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             }
         });
 
-        let slot_clip_bounds =
-            if let Some((_, sticky_offset_y)) = sticky_header_range(&ranges_rc, current_scroll_y) {
-                let clip_top = (sticky_offset_y + HEADER_HEIGHT + BORDER_HEIGHT).max(0.0);
-                let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
-                Bounds::new(
-                    point(bounds.origin.x, bounds.origin.y + px(clip_top)),
-                    size(bounds.size.width, px(next_h)),
-                )
-            } else {
-                bounds
-            };
+        let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
+            sticky_header_range(&ranges_rc, current_scroll_y, metrics)
+        {
+            let clip_top = (sticky_offset_y + metrics.header_height + BORDER_HEIGHT).max(0.0);
+            let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
+            Bounds::new(
+                point(bounds.origin.x, bounds.origin.y + px(clip_top)),
+                size(bounds.size.width, px(next_h)),
+            )
+        } else {
+            bounds
+        };
 
         let mut prepared_slots = Vec::new();
         if !slot_specs.is_empty() {
@@ -547,7 +573,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
             for (slot_id, abs_y, height_in_lines, render_fn) in slot_specs {
                 let slot_y = abs_y - current_scroll_y;
-                let slot_h_f = height_in_lines as f32 * LINE_HEIGHT;
+                let slot_h_f = height_in_lines as f32 * metrics.line_height;
                 if slot_y + f64::from(slot_h_f) < 0.0 || slot_y >= viewport_h {
                     continue;
                 }
@@ -562,7 +588,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     cx,
                 );
                 let needed_lines =
-                    ((f32::from(measured.height) / LINE_HEIGHT).ceil() as usize).max(1);
+                    ((f32::from(measured.height) / metrics.line_height).ceil() as usize).max(1);
                 if needed_lines != height_in_lines {
                     resized.push((slot_id, needed_lines));
                 }
@@ -612,6 +638,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             slots: prepared_slots,
             ranges: ranges_rc,
             total_content_h,
+            metrics,
             has_session,
         }
     }
@@ -638,6 +665,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
         let get_inline_slots = self.get_inline_slots;
         let ranges_rc = prepaint_state.ranges.clone();
         let total_content_h = prepaint_state.total_content_h;
+        let metrics = prepaint_state.metrics;
 
         let raw_vp_h = f64::from(f32::from(bounds.size.height));
         let viewport_h = if raw_vp_h.is_finite() {
@@ -678,8 +706,8 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             let (mut delta_x, mut delta_y) = match event.delta {
                 ScrollDelta::Pixels(pt) => (f64::from(f32::from(pt.x)), f64::from(f32::from(pt.y))),
                 ScrollDelta::Lines(pt) => (
-                    f64::from(pt.x * LINE_HEIGHT * 3.0),
-                    f64::from(pt.y * LINE_HEIGHT * 3.0),
+                    f64::from(pt.x * metrics.line_height * 3.0),
+                    f64::from(pt.y * metrics.line_height * 3.0),
                 ),
             };
 
@@ -850,9 +878,13 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     s.map(|s| s.shape_cache.clone()),
                 )
             };
-            if let Some((block_id, kind)) =
-                hit_test_header_button(event.position, bounds, &down_ranges, current_scroll_y)
-            {
+            if let Some((block_id, kind)) = hit_test_header_button(
+                event.position,
+                bounds,
+                &down_ranges,
+                current_scroll_y,
+                metrics,
+            ) {
                 view_down.update(cx, |this, cx| {
                     cx.stop_propagation();
                     match kind {
@@ -883,6 +915,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             current_scroll_x,
                             &mut cache_ref,
                             &theme,
+                            metrics,
                             window,
                             true,
                         )
@@ -1015,6 +1048,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                 current_scroll_x,
                                 &mut cache_ref,
                                 &theme,
+                                metrics,
                                 window,
                                 prefer_down,
                             )
@@ -1161,7 +1195,13 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
             }
 
             let hovered_btn = if bounds.contains(&event.position) && !is_over_scrollbar {
-                hit_test_header_button(event.position, bounds, &move_ranges, current_scroll_y)
+                hit_test_header_button(
+                    event.position,
+                    bounds,
+                    &move_ranges,
+                    current_scroll_y,
+                    metrics,
+                )
             } else {
                 None
             };
@@ -1351,7 +1391,8 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
         let viewport_bottom = current_scroll_y + viewport_h;
         let first_block_pos = ranges_rc.partition_point(|r| r.y_end <= viewport_top);
 
-        let term_font = font(TERM_FONT);
+        let mut term_font = font(TERM_FONT);
+        term_font.weight = metrics.font_weight;
         let ui_font = font(".SystemUIFont");
         let mut prepared_headers: Vec<PreparedHeader> = Vec::new();
         let mut prepared_sticky: Option<PreparedHeader> = None;
@@ -1392,10 +1433,11 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 let mut cache_ref = shape_cache.borrow_mut();
 
                 if let Some((sticky_range, offset_y)) =
-                    sticky_header_range(&ranges_rc, current_scroll_y)
+                    sticky_header_range(&ranges_rc, current_scroll_y, metrics)
                     && let Some(block) = session.blocks.get(sticky_range.block_idx)
                 {
-                    let text_alpha = clamp_finite_f32(1.0 + offset_y / HEADER_HEIGHT, 0.0, 1.0);
+                    let text_alpha =
+                        clamp_finite_f32(1.0 + offset_y / metrics.header_height, 0.0, 1.0);
                     let status_key = match block.status {
                         BlockStatus::Running => 0,
                         BlockStatus::Success => 1,
@@ -1409,6 +1451,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                         && cached.block_id == block.id
                         && cached.status_key == status_key
                         && cached.is_dark == theme.is_dark
+                        && cached.font_size_bits == metrics.font_size.to_bits()
                     {
                         prepared_sticky = Some(PreparedHeader {
                             y_top: header_y,
@@ -1432,6 +1475,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             &term_font,
                             &ui_font,
                             &theme,
+                            metrics,
                             window,
                         );
                         if text_alpha >= 0.999 && block.status != BlockStatus::Running {
@@ -1439,6 +1483,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                                 block_id: block.id,
                                 status_key,
                                 is_dark: theme.is_dark,
+                                font_size_bits: metrics.font_size.to_bits(),
                                 folder_shaped: ph.folder_shaped.clone(),
                                 cmd_shaped: ph.cmd_shaped.clone(),
                                 status_shaped: ph.status_shaped.clone(),
@@ -1458,7 +1503,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
                     // Header (skip if covered by sticky header)
                     if range.y_start >= viewport_top
-                        && range.y_start + f64::from(HEADER_HEIGHT) > viewport_top
+                        && range.y_start + f64::from(metrics.header_height) > viewport_top
                     {
                         let header_y =
                             bounds.origin.y + px((range.y_start - current_scroll_y) as f32);
@@ -1470,18 +1515,21 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             &term_font,
                             &ui_font,
                             &theme,
+                            metrics,
                             window,
                         ));
                     }
 
                     // Body lines
                     if !block.is_collapsed && !block.lines.is_empty() {
-                        let lines_y_start = range.y_start + f64::from(HEADER_HEIGHT + BODY_PAD_TOP);
+                        let lines_y_start =
+                            range.y_start + f64::from(metrics.header_height + BODY_PAD_TOP);
                         let line_range = visible_line_range_in_block(
                             block,
                             viewport_top - lines_y_start,
                             viewport_bottom - lines_y_start,
                             inline_slots,
+                            metrics,
                         );
                         let mut match_cursor = search_state.map_or(0, |(matches, _)| {
                             matches.partition_point(|m| {
@@ -1496,7 +1544,13 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             {
                                 cached.clone()
                             } else {
-                                let s = shape_terminal_line(line, &term_font, &theme, window);
+                                let s = shape_terminal_line(
+                                    line,
+                                    &term_font,
+                                    &theme,
+                                    metrics.font_size,
+                                    window,
+                                );
                                 cache_ref.insert(
                                     block.id,
                                     line_idx,
@@ -1595,7 +1649,12 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                             }
                             let line_y = bounds.origin.y
                                 + px((range.y_start
-                                    + line_y_offset_in_block(block, line_idx, inline_slots)
+                                    + line_y_offset_in_block_with_metrics(
+                                        block,
+                                        line_idx,
+                                        inline_slots,
+                                        metrics,
+                                    )
                                     - current_scroll_y)
                                     as f32);
                             prepared_lines.push(PreparedLine {
@@ -1632,7 +1691,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
         // 6. Paint clipped content
         let scroll_x_px = px(current_scroll_x as f32);
-        let line_h = px(LINE_HEIGHT);
+        let line_h = px(metrics.line_height);
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             // Lines (+ search & selection highlight quads)
@@ -1699,7 +1758,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                 };
                 let icon_shaped = window.text_system().shape_line(
                     SharedString::from("❝"),
-                    px(11.0),
+                    px(metrics.status_font_size),
                     &[icon_run],
                     None,
                 );
@@ -1725,7 +1784,7 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
             // Normal headers (painted after lines)
             for ph in &prepared_headers {
-                paint_header(ph, bounds, &theme, window, cx);
+                paint_header(ph, bounds, &theme, metrics, window, cx);
             }
 
             // Borders
@@ -1741,10 +1800,10 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
 
             // Sticky header (overlays scrolled lines at top of viewport)
             if let Some(sh) = &prepared_sticky {
-                paint_header(sh, bounds, &theme, window, cx);
+                paint_header(sh, bounds, &theme, metrics, window, cx);
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(bounds.origin.x, sh.y_top + px(HEADER_HEIGHT)),
+                        point(bounds.origin.x, sh.y_top + px(metrics.header_height)),
                         size(bounds.size.width, px(BORDER_HEIGHT)),
                     ),
                     theme.header_border,

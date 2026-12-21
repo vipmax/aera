@@ -810,7 +810,7 @@ impl AeraApp {
                 .rounded(px(3.0))
                 .cursor_pointer()
                 .bg(bg)
-                .text_size(px(10.5))
+                .text_size(aera_ui::rem_px(10.5))
                 .text_color(fg)
                 .hover(|s| s.bg(theme.current_line_background))
                 .child(label)
@@ -826,7 +826,7 @@ impl AeraApp {
                 .items_center()
                 .justify_center()
                 .rounded(px(5.0))
-                .text_size(px(11.5))
+                .text_size(aera_ui::rem_px(11.5))
                 .text_color(theme.gutter_foreground)
                 .when(enabled, |d| {
                     d.cursor_pointer().hover(|s| {
@@ -958,7 +958,7 @@ impl AeraApp {
                     .w(px(64.0))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_size(px(11.0))
+                    .text_size(aera_ui::rem_px(11.0))
                     .text_color(theme.gutter_foreground)
                     .text_right()
                     .child(count_text),
@@ -1020,7 +1020,7 @@ impl AeraApp {
                     .justify_center()
                     .rounded(px(5.0))
                     .cursor_pointer()
-                    .text_size(px(11.5))
+                    .text_size(aera_ui::rem_px(11.5))
                     .text_color(theme.gutter_foreground)
                     .hover(|s| {
                         s.bg(theme.current_line_background)
@@ -1059,7 +1059,7 @@ impl AeraApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(13.0))
+                .text_size(aera_ui::rem_px(13.0))
                 .text_color(theme.gutter_foreground)
                 .child(format!("No matches found for \"{}\"", gs.query.query))
                 .into_any_element()
@@ -1129,7 +1129,7 @@ impl AeraApp {
                         .when_some(gs.regex_error.clone(), |bar, err| {
                             bar.child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(aera_ui::rem_px(11.0))
                                     .text_color(rgba(0xf38ba8ff))
                                     .child(format!("Invalid regex: {err}")),
                             )

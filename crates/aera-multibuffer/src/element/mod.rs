@@ -401,7 +401,8 @@ impl Element for MultiBufferElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let line_height = self.theme.line_height;
-        let exact_content_h = self.display_map.total_height(line_height, HEADER_HEIGHT);
+        let header_height = self.theme.header_height();
+        let exact_content_h = self.display_map.total_height(line_height, header_height);
         let total_content_h = exact_content_h.max(1.0);
         let raw_viewport_h = f64::from(f32::from(bounds.size.height));
         let viewport_h = if raw_viewport_h.is_finite() {
@@ -456,10 +457,13 @@ impl Element for MultiBufferElement {
 
         let mut slots = Vec::new();
         if !slot_specs.is_empty() {
-            let slot_clip_bounds = if let Some((_, sticky_offset_y)) =
-                sticky_header_state(&self.display_map, current_scroll, line_height)
-            {
-                let clip_top = (sticky_offset_y + HEADER_HEIGHT).max(0.0);
+            let slot_clip_bounds = if let Some((_, sticky_offset_y)) = sticky_header_state(
+                &self.display_map,
+                current_scroll,
+                line_height,
+                header_height,
+            ) {
+                let clip_top = (sticky_offset_y + header_height).max(0.0);
                 let next_h = (f32::from(bounds.size.height) - clip_top).max(0.0);
                 Bounds::new(
                     point(bounds.origin.x, bounds.origin.y + px(clip_top)),
@@ -480,7 +484,7 @@ impl Element for MultiBufferElement {
                 };
                 let slot_y = self
                     .display_map
-                    .y_for_line(range.start, line_height, HEADER_HEIGHT)
+                    .y_for_line(range.start, line_height, header_height)
                     - current_scroll;
                 let slot_h_f = height_in_lines.max(1) as f32 * line_height;
                 if slot_y + f64::from(slot_h_f) < 0.0 || slot_y >= viewport_h {
@@ -627,13 +631,15 @@ impl Element for MultiBufferElement {
         }
 
         let line_h = px(line_height);
+        let header_height = self.theme.header_height();
         let first_visible = self
             .display_map
-            .line_at_y(current_scroll, line_height, HEADER_HEIGHT);
+            .line_at_y(current_scroll, line_height, header_height);
 
         window.paint_quad(fill(bounds, self.theme.bg_editor));
 
-        let code_font = font(CODE_FONT);
+        let mut code_font = font(CODE_FONT);
+        code_font.weight = self.theme.font_weight;
         let version = self.display_map.multi_buffer.version;
         let (
             selection,
@@ -674,17 +680,19 @@ impl Element for MultiBufferElement {
             )
         };
 
-        let sticky_header_inset =
-            sticky_header_state(&self.display_map, current_scroll, line_height).map_or(
-                px(0.0),
-                |(_, sticky_offset_y)| {
-                    if sticky_offset_y.is_finite() {
-                        px((sticky_offset_y + HEADER_HEIGHT).max(0.0))
-                    } else {
-                        px(0.0)
-                    }
-                },
-            );
+        let sticky_header_inset = sticky_header_state(
+            &self.display_map,
+            current_scroll,
+            line_height,
+            header_height,
+        )
+        .map_or(px(0.0), |(_, sticky_offset_y)| {
+            if sticky_offset_y.is_finite() {
+                px((sticky_offset_y + header_height).max(0.0))
+            } else {
+                px(0.0)
+            }
+        });
         let content_clip_top = bounds.top() + sticky_header_inset;
 
         let frame_ctx = paint::PaintFrameContext {
@@ -717,14 +725,14 @@ impl Element for MultiBufferElement {
         for line_idx in first_visible..total_lines {
             let line_y = self
                 .display_map
-                .y_for_line(line_idx, line_height, HEADER_HEIGHT)
+                .y_for_line(line_idx, line_height, header_height)
                 - current_scroll;
             if line_y >= viewport_h_f64 {
                 break;
             }
             let row_h = px(self
                 .display_map
-                .height_for_line(line_idx, line_height, HEADER_HEIGHT));
+                .height_for_line(line_idx, line_height, header_height));
             let exact_top = bounds.origin.y + px(line_y as f32);
 
             let cache_valid = match cache_ref.get(line_idx, version) {

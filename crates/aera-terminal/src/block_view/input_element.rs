@@ -1,6 +1,34 @@
-const INPUT_MAX_H: f32 = 136.0;
-const INPUT_LINE_H: f32 = 18.0;
 use super::*;
+
+#[derive(Clone, Copy)]
+struct InputMetrics {
+    font_size: f32,
+    line_h: f32,
+    max_h: f32,
+    caret_h: f32,
+    caret_y_off: f32,
+}
+
+impl InputMetrics {
+    fn from_font_size(font_size: f32) -> Self {
+        let fs = if font_size.is_finite() {
+            font_size.clamp(6.0, 48.0)
+        } else {
+            crate::block_element::FONT_SIZE
+        };
+        let line_h = (fs * 1.5).round().max(14.0);
+        let max_h = (line_h * 7.5).min(300.0);
+        let caret_h = (fs * 1.18).round().max(10.0).min(line_h);
+        let caret_y_off = ((line_h - caret_h) * 0.5).max(0.0);
+        Self {
+            font_size: fs,
+            line_h,
+            max_h,
+            caret_h,
+            caret_y_off,
+        }
+    }
+}
 
 pub(super) struct TerminalInputElement<V: 'static> {
     pub(super) view: Entity<V>,
@@ -29,6 +57,7 @@ fn hit_test_input_pos(
     text: &str,
     scroll_y: f32,
     scroll_x: f32,
+    line_h: f32,
     shaped_lines: &[ShapedLine],
 ) -> usize {
     let offsets = input_line_offsets(text);
@@ -36,11 +65,8 @@ fn hit_test_input_pos(
         return 0;
     }
     let rel_y = f32::from(pos.y - bounds.origin.y) + scroll_y;
-    let line_idx = clamp_finite_f32(
-        (rel_y / INPUT_LINE_H).floor(),
-        0.0,
-        (offsets.len() - 1) as f32,
-    ) as usize;
+    let line_idx =
+        clamp_finite_f32((rel_y / line_h).floor(), 0.0, (offsets.len() - 1) as f32) as usize;
     let (start, end) = offsets[line_idx];
     let rel_x = (pos.x - bounds.origin.x + px(scroll_x)).max(px(0.0));
     let col = shaped_lines
@@ -68,11 +94,22 @@ impl<V: 'static> Element for TerminalInputElement<V> {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let line_count = {
+        let (line_count, metrics) = {
             let v = self.view.read(cx);
-            (self.get_view_state)(v).map_or(1, |s| s.input_text.split('\n').count().max(1))
+            (self.get_view_state)(v).map_or(
+                (
+                    1,
+                    InputMetrics::from_font_size(crate::block_element::FONT_SIZE),
+                ),
+                |s| {
+                    (
+                        s.input_text.split('\n').count().max(1),
+                        InputMetrics::from_font_size(s.scroll_state.font_size),
+                    )
+                },
+            )
         };
-        let height = (line_count as f32 * INPUT_LINE_H).min(INPUT_MAX_H);
+        let height = (line_count as f32 * metrics.line_h).min(metrics.max_h);
         let style = gpui::Style {
             size: gpui::Size {
                 width: gpui::relative(1.0).into(),
@@ -108,9 +145,18 @@ impl<V: 'static> Element for TerminalInputElement<V> {
         let get_view_state = self.get_view_state;
         let get_view_state_mut = self.get_view_state_mut;
         let theme = self.theme;
-        let term_font = aera_ui::monospace_font();
+        let mut term_font = aera_ui::monospace_font();
 
-        let (input_text, cursor_pos, sel_range, raw_scroll_y, raw_scroll_x, ensure_cursor) = {
+        let (
+            input_text,
+            cursor_pos,
+            sel_range,
+            raw_scroll_y,
+            raw_scroll_x,
+            ensure_cursor,
+            metrics,
+            font_weight,
+        ) = {
             let v = self.view.read(cx);
             let Some(state) = get_view_state(v) else {
                 return;
@@ -122,11 +168,14 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 state.input_scroll_y,
                 state.input_scroll_x,
                 state.ensure_input_cursor_visible,
+                InputMetrics::from_font_size(state.scroll_state.font_size),
+                state.scroll_state.font_weight,
             )
         };
+        term_font.weight = font_weight;
 
         let offsets = input_line_offsets(&input_text);
-        let total_h = offsets.len() as f32 * INPUT_LINE_H;
+        let total_h = offsets.len() as f32 * metrics.line_h;
         let vp_h = f32::from(bounds.size.height);
         let vp_w = f32::from(bounds.size.width).max(1.0);
         let max_scroll = (total_h - vp_h).max(0.0);
@@ -145,7 +194,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 };
                 window.text_system().shape_line(
                     SharedString::from(slice.to_owned()),
-                    px(12.0),
+                    px(metrics.font_size),
                     &[run],
                     None,
                 )
@@ -176,8 +225,8 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 .enumerate()
                 .find(|&(_, &(s, e))| cursor_pos >= s && cursor_pos <= e)
         {
-            let c_top = c_line_idx as f32 * INPUT_LINE_H;
-            let c_bot = c_top + INPUT_LINE_H;
+            let c_top = c_line_idx as f32 * metrics.line_h;
+            let c_bot = c_top + metrics.line_h;
             if c_top < scroll_y {
                 scroll_y = c_top;
             } else if c_bot > scroll_y + vp_h {
@@ -219,7 +268,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
             }
             let (mut dx, mut dy) = match event.delta {
                 ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
-                ScrollDelta::Lines(pt) => (pt.x * 24.0, pt.y * INPUT_LINE_H * 2.0),
+                ScrollDelta::Lines(pt) => (pt.x * 24.0, pt.y * metrics.line_h * 2.0),
             };
             if !dx.is_finite() {
                 dx = 0.0;
@@ -270,6 +319,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 &text_down,
                 scroll_y,
                 scroll_x,
+                metrics.line_h,
                 &shaped_down,
             );
             view_down.update(cx, |this, cx| {
@@ -354,6 +404,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 &text_move,
                 scroll_y,
                 scroll_x,
+                metrics.line_h,
                 &shaped_move,
             );
             view_move.update(cx, |this, cx| {
@@ -447,13 +498,13 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                     };
                     let ph_shaped = window.text_system().shape_line(
                         SharedString::from(self.placeholder.clone()),
-                        px(12.0),
+                        px(metrics.font_size),
                         &[run],
                         None,
                     );
                     let _ = ph_shaped.paint(
                         bounds.origin,
-                        px(INPUT_LINE_H),
+                        px(metrics.line_h),
                         TextAlign::Left,
                         None,
                         window,
@@ -463,8 +514,8 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 if self.is_focused {
                     window.paint_quad(fill(
                         Bounds::new(
-                            point(bounds.origin.x, bounds.origin.y + px(2.0)),
-                            size(px(1.5), px(14.0)),
+                            point(bounds.origin.x, bounds.origin.y + px(metrics.caret_y_off)),
+                            size(px(1.5), px(metrics.caret_h)),
                         ),
                         theme.accent,
                     ));
@@ -476,8 +527,8 @@ impl<V: 'static> Element for TerminalInputElement<V> {
             for (line_idx, (&(line_start, line_end), shaped)) in
                 offsets.iter().zip(shaped_lines.iter()).enumerate()
             {
-                let y = bounds.origin.y + px(line_idx as f32 * INPUT_LINE_H - scroll_y);
-                if y + px(INPUT_LINE_H) < bounds.origin.y
+                let y = bounds.origin.y + px(line_idx as f32 * metrics.line_h - scroll_y);
+                if y + px(metrics.line_h) < bounds.origin.y
                     || y > bounds.origin.y + bounds.size.height
                 {
                     continue;
@@ -497,7 +548,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                     }
                     if x2 > x1 {
                         window.paint_quad(fill(
-                            Bounds::new(point(text_x + x1, y), size(x2 - x1, px(INPUT_LINE_H))),
+                            Bounds::new(point(text_x + x1, y), size(x2 - x1, px(metrics.line_h))),
                             theme.selection_background,
                         ));
                     }
@@ -505,7 +556,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
 
                 let _ = shaped.paint(
                     point(text_x, y),
-                    px(INPUT_LINE_H),
+                    px(metrics.line_h),
                     TextAlign::Left,
                     None,
                     window,
@@ -515,7 +566,10 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                 if self.is_focused && cursor_pos >= line_start && cursor_pos <= line_end {
                     let cx_px = shaped.x_for_index(cursor_pos - line_start);
                     window.paint_quad(fill(
-                        Bounds::new(point(text_x + cx_px, y + px(2.0)), size(px(1.5), px(14.0))),
+                        Bounds::new(
+                            point(text_x + cx_px, y + px(metrics.caret_y_off)),
+                            size(px(1.5), px(metrics.caret_h)),
+                        ),
                         theme.accent,
                     ));
                 }

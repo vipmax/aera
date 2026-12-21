@@ -11,9 +11,12 @@ use crate::app::{AeraApp, OverlayScrollbar};
 use crate::icons::{Icon, render_icon};
 use crate::layout::PanelId;
 use crate::settings::{
-    AppSettings, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, DockBounceMode, MAX_FONT_SIZE,
-    MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT, SettingCategory, SettingDescriptor, SettingId,
-    TerminalModeSetting, filter_settings, filter_shortcuts, filter_themes,
+    AppSettings, CHAT_FONT_SIZE_STEP, DEFAULT_CHAT_FONT_SIZE, DEFAULT_FONT_SIZE, DEFAULT_ICON_SIZE,
+    DEFAULT_LINE_HEIGHT, DEFAULT_UI_FONT_SIZE, DEFAULT_UI_ZOOM, DockBounceMode, FontWeightSetting,
+    MAX_CHAT_FONT_SIZE, MAX_FONT_SIZE, MAX_ICON_SIZE, MAX_LINE_HEIGHT, MAX_UI_FONT_SIZE,
+    MAX_UI_ZOOM, MIN_CHAT_FONT_SIZE, MIN_FONT_SIZE, MIN_ICON_SIZE, MIN_LINE_HEIGHT,
+    MIN_UI_FONT_SIZE, MIN_UI_ZOOM, SettingCategory, SettingDescriptor, SettingId,
+    TerminalModeSetting, UI_ZOOM_STEP, filter_settings, filter_shortcuts, filter_themes,
 };
 use crate::theme::Theme;
 use crate::update::{CURRENT_VERSION, UpdateState};
@@ -165,7 +168,7 @@ impl AeraApp {
                     .child(render_icon(Icon::Settings, 13.0, theme.accent))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(aera_ui::rem_px(10.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.gutter_foreground)
                             .child("SETTINGS"),
@@ -489,7 +492,7 @@ impl AeraApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(11.0))
+                        .text_size(aera_ui::rem_px(11.0))
                         .text_color(fg)
                         .truncate()
                         .child(status.text.clone()),
@@ -530,7 +533,7 @@ impl AeraApp {
             let mut section = div().w_full().flex().flex_col().gap_1p5().child(
                 div()
                     .px_1()
-                    .text_size(px(10.5))
+                    .text_size(aera_ui::rem_px(10.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.gutter_foreground)
                     .child(category.label().to_ascii_uppercase()),
@@ -577,8 +580,8 @@ impl AeraApp {
             )
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
+                    .text_size(aera_ui::rem_px(11.0))
+                    .line_height(aera_ui::rem_px(15.0))
                     .text_color(theme.gutter_foreground)
                     .child(desc.description),
             );
@@ -587,6 +590,74 @@ impl AeraApp {
             SettingId::Theme => card
                 .child(header)
                 .child(self.render_theme_setting(scope_id, query, cx))
+                .into_any_element(),
+
+            SettingId::UiZoom => self
+                .render_stepper_card(
+                    card,
+                    header,
+                    ("ui-zoom", scope_id),
+                    format!("{:.0}%", self.settings.ui_zoom * 100.0),
+                    self.settings.ui_zoom > MIN_UI_ZOOM + 0.005,
+                    self.settings.ui_zoom < MAX_UI_ZOOM - 0.005,
+                    (self.settings.ui_zoom - DEFAULT_UI_ZOOM).abs() > 0.005,
+                    cx.listener(|this, _, window, cx| {
+                        this.step_ui_zoom(-UI_ZOOM_STEP, Some(window), cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.step_ui_zoom(UI_ZOOM_STEP, Some(window), cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.reset_ui_zoom(Some(window), cx);
+                    }),
+                )
+                .into_any_element(),
+
+            SettingId::UiFontSize => self
+                .render_stepper_card(
+                    card,
+                    header,
+                    ("ui-font-size", scope_id),
+                    format!("{:.0} px", self.settings.ui_font_size),
+                    self.settings.ui_font_size > MIN_UI_FONT_SIZE,
+                    self.settings.ui_font_size < MAX_UI_FONT_SIZE,
+                    (self.settings.ui_font_size - DEFAULT_UI_FONT_SIZE).abs() > 0.1,
+                    cx.listener(|this, _, window, cx| {
+                        this.step_ui_font_size(-1.0, Some(window), cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.step_ui_font_size(1.0, Some(window), cx);
+                    }),
+                    cx.listener(|this, _, window, cx| {
+                        this.reset_ui_font_size(Some(window), cx);
+                    }),
+                )
+                .into_any_element(),
+
+            SettingId::UiFontWeight => card
+                .child(header)
+                .child(self.render_font_weight_control(
+                    "settings-ui-weight",
+                    scope_id,
+                    self.settings.ui_font_weight,
+                    Self::set_ui_font_weight,
+                    cx,
+                ))
+                .into_any_element(),
+
+            SettingId::UiIconSize => self
+                .render_stepper_card(
+                    card,
+                    header,
+                    ("ui-icon-size", scope_id),
+                    format!("{:.0} px", self.settings.ui_icon_size),
+                    self.settings.ui_icon_size > MIN_ICON_SIZE,
+                    self.settings.ui_icon_size < MAX_ICON_SIZE,
+                    (self.settings.ui_icon_size - DEFAULT_ICON_SIZE).abs() > 0.1,
+                    cx.listener(|this, _, _, cx| this.step_ui_icon_size(-1.0, cx)),
+                    cx.listener(|this, _, _, cx| this.step_ui_icon_size(1.0, cx)),
+                    cx.listener(|this, _, _, cx| this.reset_ui_icon_size(cx)),
+                )
                 .into_any_element(),
 
             SettingId::EditorFontSize => self
@@ -625,6 +696,17 @@ impl AeraApp {
                 .into_any_element()
             }
 
+            SettingId::EditorFontWeight => card
+                .child(header)
+                .child(self.render_font_weight_control(
+                    "settings-editor-weight",
+                    scope_id,
+                    self.settings.editor_font_weight,
+                    Self::set_editor_font_weight,
+                    cx,
+                ))
+                .into_any_element(),
+
             SettingId::TerminalFontSize => self
                 .render_stepper_card(
                     card,
@@ -640,6 +722,17 @@ impl AeraApp {
                         this.update_settings(cx, |s| s.terminal_font_size = DEFAULT_FONT_SIZE);
                     }),
                 )
+                .into_any_element(),
+
+            SettingId::TerminalFontWeight => card
+                .child(header)
+                .child(self.render_font_weight_control(
+                    "settings-terminal-weight",
+                    scope_id,
+                    self.settings.terminal_font_weight,
+                    Self::set_terminal_font_weight,
+                    cx,
+                ))
                 .into_any_element(),
 
             SettingId::TerminalDefaultMode => card
@@ -667,6 +760,47 @@ impl AeraApp {
                             cx.listener(|this, _, _, cx| this.toggle_history_show_graph(cx)),
                         )),
                 )
+                .into_any_element(),
+
+            SettingId::AgentChatFontSize => {
+                let fs = self.settings.agent_chat_font_size;
+                let value_label = if (fs - fs.round()).abs() < 0.05 {
+                    format!("{fs:.0} px")
+                } else {
+                    format!("{fs:.1} px")
+                };
+                self.render_stepper_card(
+                    card,
+                    header,
+                    ("agent-chat-font-size", scope_id),
+                    value_label,
+                    fs > MIN_CHAT_FONT_SIZE + 0.05,
+                    fs < MAX_CHAT_FONT_SIZE - 0.05,
+                    (fs - DEFAULT_CHAT_FONT_SIZE).abs() > 0.05,
+                    cx.listener(|this, _, _, cx| {
+                        this.step_agent_chat_font_size(-CHAT_FONT_SIZE_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.step_agent_chat_font_size(CHAT_FONT_SIZE_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.update_settings(cx, |s| {
+                            s.agent_chat_font_size = DEFAULT_CHAT_FONT_SIZE;
+                        });
+                    }),
+                )
+                .into_any_element()
+            }
+
+            SettingId::AgentChatFontWeight => card
+                .child(header)
+                .child(self.render_font_weight_control(
+                    "settings-chat-weight",
+                    scope_id,
+                    self.settings.agent_chat_font_weight,
+                    Self::set_agent_chat_font_weight,
+                    cx,
+                ))
                 .into_any_element(),
 
             SettingId::AgentAvatarSize => {
@@ -1082,7 +1216,7 @@ impl AeraApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(aera_ui::rem_px(11.0))
                                     .text_color(theme.gutter_foreground)
                                     .child("Current Version"),
                             )
@@ -1092,7 +1226,7 @@ impl AeraApp {
                                     .py(px(1.0))
                                     .rounded(px(4.0))
                                     .bg(theme.button_bg())
-                                    .text_size(px(10.5))
+                                    .text_size(aera_ui::rem_px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .child(version_badge),
@@ -1109,8 +1243,8 @@ impl AeraApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
+                                    .text_size(aera_ui::rem_px(11.0))
+                                    .line_height(aera_ui::rem_px(15.0))
                                     .text_color(status_color)
                                     .child(status_text),
                             ),
@@ -1137,14 +1271,14 @@ impl AeraApp {
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(aera_ui::rem_px(10.5))
                                                     .text_color(theme.gutter_foreground)
                                                     .child(size_text),
                                             )
                                             .when_some(pct_text, |row, pct| {
                                                 row.child(
                                                     div()
-                                                        .text_size(px(10.5))
+                                                        .text_size(aera_ui::rem_px(10.5))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.accent)
                                                         .child(pct),
@@ -1174,7 +1308,7 @@ impl AeraApp {
                     .when(missing_installer, |col| {
                         col.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(aera_ui::rem_px(10.5))
                                 .text_color(theme.gutter_foreground)
                                 .child("No matching DMG or SHA256SUMS.txt asset in this release; open Release Notes to download manually."),
                         )
@@ -1287,7 +1421,7 @@ impl AeraApp {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(aera_ui::rem_px(10.5))
                             .text_color(theme.gutter_foreground)
                             .child(format!("{} themes", filtered_themes.len())),
                     )
@@ -1441,7 +1575,7 @@ impl AeraApp {
                         .on_click(on_reset)
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(aera_ui::rem_px(10.5))
                                 .text_color(theme.gutter_foreground)
                                 .child("Default"),
                         ),
@@ -1556,7 +1690,7 @@ impl AeraApp {
                     .on_click(on_toggle_full)
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(aera_ui::rem_px(10.5))
                             .font_weight(if is_full {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -1689,6 +1823,57 @@ impl AeraApp {
                                 theme.foreground.alpha(0.75)
                             })
                             .child(label),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_font_weight_control(
+        &self,
+        id_prefix: &'static str,
+        scope_id: usize,
+        current: FontWeightSetting,
+        on_select: fn(&mut Self, FontWeightSetting, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, weight) in FontWeightSetting::ALL.into_iter().enumerate() {
+            let active = current == weight;
+            row = row.child(
+                div()
+                    .id((id_prefix, scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        on_select(this, weight, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(weight.to_gpui())
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(weight.label()),
                     ),
             );
         }
@@ -1951,7 +2136,7 @@ impl AeraApp {
             .gap_1p5()
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(aera_ui::rem_px(10.5))
                     .text_color(theme.gutter_foreground)
                     .child("Shift+Enter for newline · Enter to apply · Applies to new sessions"),
             )
@@ -2423,7 +2608,7 @@ impl AeraApp {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(theme.foreground.alpha(0.85))
                             .truncate()
                             .child(entry.label),
@@ -2435,7 +2620,7 @@ impl AeraApp {
                             .py(px(1.5))
                             .rounded(px(4.0))
                             .bg(theme.button_bg())
-                            .text_size(px(10.5))
+                            .text_size(aera_ui::rem_px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.accent)
                             .child(entry.keys),
@@ -2468,7 +2653,7 @@ fn render_theme_kind_badge(candidate: &Theme, ui_theme: &Theme) -> impl IntoElem
         .py(px(1.0))
         .rounded(px(4.0))
         .bg(ui_theme.button_bg())
-        .text_size(px(9.5))
+        .text_size(aera_ui::rem_px(9.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ui_theme.gutter_foreground)
         .child(if candidate.is_dark { "Dark" } else { "Light" })

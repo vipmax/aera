@@ -288,14 +288,14 @@ impl ChatView {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .text_size(px(12.))
+                        .text_size(aera_ui::rem_px(12.))
                         .text_color(if is_selected { t.fg } else { t.text })
                         .hover(move |s| s.bg(hover_bg))
                         .cursor(CursorStyle::PointingHand)
                         .child(
                             div()
                                 .w(px(14.))
-                                .text_size(px(11.5))
+                                .text_size(aera_ui::rem_px(11.5))
                                 .text_color(t.success)
                                 .child(if is_selected { "✓" } else { "" }),
                         )
@@ -314,7 +314,7 @@ impl ChatView {
                     .w_full()
                     .py(px(12.))
                     .px(px(8.))
-                    .text_size(px(11.5))
+                    .text_size(aera_ui::rem_px(11.5))
                     .text_color(t.dim)
                     .text_center()
                     .child("No matching options")
@@ -371,7 +371,7 @@ impl ChatView {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .text_size(px(11.5))
+                                .text_size(aera_ui::rem_px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.muted)
                                 .hover(move |s| s.bg(hover_bg).text_color(fg))
@@ -379,7 +379,7 @@ impl ChatView {
                                 .child(
                                     svg()
                                         .data(CHEVRON_LEFT_SVG)
-                                        .size(px(12.))
+                                        .size(aera_ui::icon_px(12.))
                                         .flex_shrink_0()
                                         .text_color(t.muted),
                                 )
@@ -409,7 +409,7 @@ impl ChatView {
                                     .child(
                                         svg()
                                             .data(SEARCH_ICON_SVG)
-                                            .size(px(11.5))
+                                            .size(aera_ui::icon_px(11.5))
                                             .flex_shrink_0()
                                             .text_color(if search_open {
                                                 t.accent
@@ -451,7 +451,7 @@ impl ChatView {
                             .child(
                                 svg()
                                     .data(SEARCH_ICON_SVG)
-                                    .size(px(11.))
+                                    .size(aera_ui::icon_px(11.))
                                     .flex_shrink_0()
                                     .text_color(t.muted),
                             )
@@ -479,7 +479,7 @@ impl ChatView {
                         .items_center()
                         .justify_between()
                         .gap(px(12.))
-                        .text_size(px(12.5))
+                        .text_size(aera_ui::rem_px(12.5))
                         .text_color(t.fg)
                         .hover(move |s| s.bg(hover_bg))
                         .cursor(CursorStyle::PointingHand)
@@ -487,7 +487,7 @@ impl ChatView {
                         .child(
                             svg()
                                 .data(CHEVRON_RIGHT_SVG)
-                                .size(px(12.))
+                                .size(aera_ui::icon_px(12.))
                                 .flex_shrink_0()
                                 .text_color(t.muted),
                         )

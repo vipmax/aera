@@ -524,11 +524,22 @@ impl AeraApp {
     pub(super) fn render_branch_popover(
         &self,
         left_inset: f32,
+        top_offset: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
         let border_color = theme.gutter_foreground.alpha(0.24);
         let current_repo_canon = self.canonical_repo_root.as_ref();
+        let scale = aera_ui::rem_scale(window);
+        let icon_scale = scale.clamp(0.85, 1.5);
+        let vp_w = f32::from(window.viewport_size().width);
+        let vp_h = f32::from(window.viewport_size().height);
+        let card_w = (360.0 * scale).min(560.0).min((vp_w - 24.0).max(220.0));
+        let card_left = (left_inset + 170.0 * scale)
+            .min((vp_w - card_w - 12.0).max(12.0))
+            .max(12.0);
+        let list_max_h = (340.0 * scale).min((vp_h - top_offset - 180.0 * scale).max(120.0));
 
         let (worktrees, branches): (Vec<&crate::git::GitWorktree>, Vec<&str>) = {
             let query = self.branch_popover.filter_input.read(cx).value().trim();
@@ -562,10 +573,11 @@ impl AeraApp {
         div()
             .id("branch-popover-backdrop")
             .absolute()
-            .top(px(TOOLBAR_HEIGHT))
+            .top(px(top_offset))
             .left_0()
             .right_0()
             .bottom_0()
+            .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
@@ -576,14 +588,16 @@ impl AeraApp {
                     .id("branch-popover-card")
                     .absolute()
                     .top(px(2.0))
-                    .left(px(left_inset + 170.0))
-                    .w(px(360.0))
+                    .left(px(card_left))
+                    .w(px(card_w))
                     .p(px(10.0))
                     .rounded(px(10.0))
                     .bg(theme.panel_header_bg())
                     .border_1()
                     .border_color(border_color)
                     .shadow_lg()
+                    .overflow_hidden()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -591,20 +605,27 @@ impl AeraApp {
                     .child(
                         div()
                             .w_full()
-                            .h(px(30.0))
+                            .h(aera_ui::rem_px(30.0))
                             .px(px(8.0))
                             .rounded(px(7.0))
                             .bg(theme.row_alt_bg())
                             .border_1()
                             .border_color(border_color)
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(crate::icons::render_icon(
-                                Icon::Search,
-                                12.0,
-                                theme.gutter_foreground,
-                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(crate::icons::render_icon(
+                                        Icon::Search,
+                                        12.0 * icon_scale,
+                                        theme.gutter_foreground,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -615,15 +636,19 @@ impl AeraApp {
                     .child(
                         div()
                             .px(px(2.0))
-                            .text_size(px(10.0))
+                            .text_size(aera_ui::rem_px(10.0))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.gutter_foreground)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child("COMPARISON TARGET"),
                     )
                     .child(
                         div()
                             .id("branch-target-working-tree")
                             .w_full()
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
@@ -632,6 +657,7 @@ impl AeraApp {
                             } else {
                                 theme.panel_header_bg()
                             })
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -643,16 +669,26 @@ impl AeraApp {
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(crate::icons::render_icon(
-                                        Icon::History,
-                                        14.0,
-                                        theme.accent,
-                                    ))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(crate::icons::render_icon(
+                                                Icon::History,
+                                                14.0 * icon_scale,
+                                                theme.accent,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(
@@ -660,22 +696,34 @@ impl AeraApp {
                                                     .text_xs()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
                                                     .child("Working Tree (Uncommitted)"),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(aera_ui::rem_px(10.5))
                                                     .text_color(theme.gutter_foreground)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
                                                     .child("staged + unstaged vs HEAD"),
                                             ),
                                     ),
                             )
                             .when(is_working_tree_target, |row| {
-                                row.child(crate::icons::render_icon(
-                                    Icon::Check,
-                                    13.0,
-                                    theme.accent,
-                                ))
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(crate::icons::render_icon(
+                                            Icon::Check,
+                                            13.0 * icon_scale,
+                                            theme.accent,
+                                        )),
+                                )
                             }),
                     )
                     .child(div().w_full().h(px(1.0)).bg(border_color))
@@ -687,7 +735,7 @@ impl AeraApp {
                                 div()
                                     .id("branch-popover-scroll")
                                     .w_full()
-                                    .max_h(px(340.0))
+                                    .max_h(px(list_max_h))
                                     .overflow_y_scroll()
                                     .track_scroll(&self.branch_popover.scroll_handle)
                             .flex()
@@ -695,6 +743,7 @@ impl AeraApp {
                             .gap(px(2.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -702,7 +751,7 @@ impl AeraApp {
                                     .py(px(2.0))
                                     .child(
                                         div()
-                                            .text_size(px(10.0))
+                                            .text_size(aera_ui::rem_px(10.0))
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(theme.gutter_foreground)
                                             .child(format!("WORKTREES ({})", worktrees.len())),
@@ -732,12 +781,12 @@ impl AeraApp {
                                             }))
                                             .child(crate::icons::render_icon(
                                                 Icon::Plus,
-                                                10.0,
+                                                10.0 * icon_scale,
                                                 theme.accent,
                                             ))
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(aera_ui::rem_px(10.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme.accent)
                                                     .child("New"),
@@ -748,6 +797,7 @@ impl AeraApp {
                                 card.child(
                                     div()
                                         .w_full()
+                                        .flex_shrink_0()
                                         .p(px(8.0))
                                         .my(px(2.0))
                                         .rounded(px(7.0))
@@ -759,24 +809,26 @@ impl AeraApp {
                                         .gap(px(6.0))
                                         .child(
                                             div()
-                                                .h(px(28.0))
+                                                .h(aera_ui::rem_px(28.0))
                                                 .px(px(8.0))
                                                 .rounded(px(5.0))
                                                 .bg(theme.panel_bg())
                                                 .border_1()
                                                 .border_color(border_color)
+                                                .overflow_hidden()
                                                 .flex()
                                                 .items_center()
                                                 .child(self.branch_popover.new_worktree_branch_input.clone()),
                                         )
                                         .child(
                                             div()
-                                                .h(px(28.0))
+                                                .h(aera_ui::rem_px(28.0))
                                                 .px(px(8.0))
                                                 .rounded(px(5.0))
                                                 .bg(theme.panel_bg())
                                                 .border_1()
                                                 .border_color(border_color)
+                                                .overflow_hidden()
                                                 .flex()
                                                 .items_center()
                                                 .child(self.branch_popover.new_worktree_base_input.clone()),
@@ -784,7 +836,7 @@ impl AeraApp {
                                         .when_some(self.branch_popover.worktree_error.clone(), |form, err| {
                                             form.child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(aera_ui::rem_px(10.5))
                                                     .text_color(theme.diff_deleted_gutter)
                                                     .child(err),
                                             )
@@ -856,6 +908,7 @@ impl AeraApp {
                                     .id(("worktree-row", ix))
                                     .group("worktree-row")
                                     .w_full()
+                                    .flex_shrink_0()
                                     .px(px(8.0))
                                     .py(px(5.0))
                                     .rounded(px(6.0))
@@ -864,6 +917,7 @@ impl AeraApp {
                                     } else {
                                         theme.panel_header_bg()
                                     })
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -880,19 +934,25 @@ impl AeraApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .child(crate::icons::render_icon(
-                                                if wt.is_main {
-                                                    Icon::Files
-                                                } else {
-                                                    Icon::GitBranch
-                                                },
-                                                13.0,
-                                                if is_active_wt {
-                                                    theme.accent
-                                                } else {
-                                                    theme.gutter_foreground
-                                                },
-                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(crate::icons::render_icon(
+                                                        if wt.is_main {
+                                                            Icon::Files
+                                                        } else {
+                                                            Icon::GitBranch
+                                                        },
+                                                        13.0 * icon_scale,
+                                                        if is_active_wt {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.gutter_foreground
+                                                        },
+                                                    )),
+                                            )
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -911,7 +971,7 @@ impl AeraApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(10.5))
+                                                            .text_size(aera_ui::rem_px(10.5))
                                                             .text_color(theme.gutter_foreground)
                                                             .overflow_hidden()
                                                             .text_ellipsis()
@@ -929,7 +989,7 @@ impl AeraApp {
                                             .when(is_active_wt, |el| {
                                                 el.child(crate::icons::render_icon(
                                                     Icon::Check,
-                                                    13.0,
+                                                    13.0 * icon_scale,
                                                     theme.accent,
                                                 ))
                                             })
@@ -937,8 +997,8 @@ impl AeraApp {
                                                 el.child(
                                                     div()
                                                         .id(("remove-worktree", ix))
-                                                        .w(px(18.0))
-                                                        .h(px(18.0))
+                                                        .w(aera_ui::rem_px(18.0))
+                                                        .h(aera_ui::rem_px(18.0))
                                                         .rounded(px(4.0))
                                                         .flex()
                                                         .items_center()
@@ -965,7 +1025,7 @@ impl AeraApp {
                                                         ))
                                                         .child(crate::icons::render_icon(
                                                             Icon::Close,
-                                                            10.0,
+                                                            10.0 * icon_scale,
                                                             theme.gutter_foreground,
                                                         )),
                                                 )
@@ -973,12 +1033,20 @@ impl AeraApp {
                                     )
                             }))
                             .when(!branches.is_empty(), |col| {
-                                col.child(div().w_full().h(px(1.0)).my(px(4.0)).bg(border_color))
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .h(px(1.0))
+                                        .my(px(4.0))
+                                        .bg(border_color),
+                                )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px(px(2.0))
                                             .py(px(2.0))
-                                            .text_size(px(10.0))
+                                            .text_size(aera_ui::rem_px(10.0))
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(theme.gutter_foreground)
                                             .child(format!("BRANCHES ({})", branches.len())),
@@ -1003,6 +1071,7 @@ impl AeraApp {
                                             div()
                                                 .id(("branch-row", ix))
                                                 .w_full()
+                                                .flex_shrink_0()
                                                 .px(px(8.0))
                                                 .py(px(5.0))
                                                 .rounded(px(6.0))
@@ -1011,6 +1080,7 @@ impl AeraApp {
                                                 } else {
                                                     theme.panel_header_bg()
                                                 })
+                                                .overflow_hidden()
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
@@ -1039,15 +1109,23 @@ impl AeraApp {
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(8.0))
-                                                        .child(crate::icons::render_icon(
-                                                            Icon::GitBranch,
-                                                            13.0,
-                                                            if is_selected_target || is_current {
-                                                                theme.accent
-                                                            } else {
-                                                                theme.gutter_foreground
-                                                            },
-                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .child(crate::icons::render_icon(
+                                                                    Icon::GitBranch,
+                                                                    13.0 * icon_scale,
+                                                                    if is_selected_target
+                                                                        || is_current
+                                                                    {
+                                                                        theme.accent
+                                                                    } else {
+                                                                        theme.gutter_foreground
+                                                                    },
+                                                                )),
+                                                        )
                                                         .child(
                                                             div()
                                                                 .flex_1()
@@ -1068,7 +1146,7 @@ impl AeraApp {
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(10.5))
+                                                                        .text_size(aera_ui::rem_px(10.5))
                                                                         .text_color(
                                                                             theme.gutter_foreground,
                                                                         )
@@ -1080,11 +1158,17 @@ impl AeraApp {
                                                         ),
                                                 )
                                                 .when(is_selected_target, |row| {
-                                                    row.child(crate::icons::render_icon(
-                                                        Icon::Check,
-                                                        13.0,
-                                                        theme.accent,
-                                                    ))
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .child(crate::icons::render_icon(
+                                                                Icon::Check,
+                                                                13.0 * icon_scale,
+                                                                theme.accent,
+                                                            )),
+                                                    )
                                                 })
                                         },
                                     ))

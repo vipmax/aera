@@ -357,7 +357,7 @@ pub fn render_graph_track(layout: Arc<GraphLayout>, row_idx: usize, panel_bg: Rg
         },
     )
     .w(px(width))
-    .h(px(HISTORY_ROW_HEIGHT))
+    .h(aera_ui::rem_px(HISTORY_ROW_HEIGHT))
     .flex_shrink_0()
     .into_any_element()
 }
@@ -393,7 +393,7 @@ fn render_ref_badge(git_ref: &GitRef, theme: &Theme) -> AnyElement {
         .child(
             div()
                 .max_w(px(88.0))
-                .text_size(px(9.5))
+                .text_size(aera_ui::rem_px(9.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tint)
                 .overflow_hidden()
@@ -427,7 +427,10 @@ pub fn render_history_row(
     callbacks: &Rc<HistoryRowCallbacks>,
 ) -> AnyElement {
     let Some(&row) = layout.rows.get(row_idx) else {
-        return div().h(px(HISTORY_ROW_HEIGHT)).w_full().into_any_element();
+        return div()
+            .h(aera_ui::rem_px(HISTORY_ROW_HEIGHT))
+            .w_full()
+            .into_any_element();
     };
     let selection_bg = theme.accent.alpha(0.18);
     let hover_bg = if is_selected {
@@ -486,7 +489,7 @@ pub fn render_history_row(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.0))
+                            .text_size(aera_ui::rem_px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .overflow_hidden()
@@ -504,7 +507,7 @@ pub fn render_history_row(
                     .gap(px(5.0))
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(aera_ui::rem_px(10.0))
                             .text_color(theme.foreground.alpha(0.60))
                             .overflow_hidden()
                             .text_ellipsis()
@@ -513,7 +516,7 @@ pub fn render_history_row(
                     )
                     .child(
                         div()
-                            .text_size(px(9.0))
+                            .text_size(aera_ui::rem_px(9.0))
                             .text_color(dot_color)
                             .flex_shrink_0()
                             .child("•"),
@@ -521,7 +524,7 @@ pub fn render_history_row(
                     .child(
                         div()
                             .id(("history-wc-count", row_idx))
-                            .text_size(px(10.0))
+                            .text_size(aera_ui::rem_px(10.0))
                             .text_color(theme.foreground.alpha(0.60))
                             .flex_shrink_0()
                             .tooltip(move |_, cx| {
@@ -587,7 +590,7 @@ pub fn render_history_row(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.0))
+                            .text_size(aera_ui::rem_px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .overflow_hidden()
@@ -606,7 +609,7 @@ pub fn render_history_row(
                     .child(
                         div()
                             .font(aera_ui::monospace_font())
-                            .text_size(px(10.0))
+                            .text_size(aera_ui::rem_px(10.0))
                             .text_color(meta_color)
                             .flex_shrink_0()
                             .whitespace_nowrap()
@@ -615,7 +618,7 @@ pub fn render_history_row(
                     .child(
                         div()
                             .min_w_0()
-                            .text_size(px(10.0))
+                            .text_size(aera_ui::rem_px(10.0))
                             .text_color(meta_color)
                             .overflow_hidden()
                             .text_ellipsis()
@@ -624,7 +627,7 @@ pub fn render_history_row(
                     )
                     .child(
                         div()
-                            .text_size(px(9.0))
+                            .text_size(aera_ui::rem_px(9.0))
                             .text_color(dot_color)
                             .flex_shrink_0()
                             .child("•"),
@@ -632,7 +635,7 @@ pub fn render_history_row(
                     .child(
                         div()
                             .id(("history-time", row_idx))
-                            .text_size(px(10.0))
+                            .text_size(aera_ui::rem_px(10.0))
                             .text_color(meta_color)
                             .flex_shrink_0()
                             .whitespace_nowrap()
@@ -646,7 +649,7 @@ pub fn render_history_row(
                         bottom
                             .child(
                                 div()
-                                    .text_size(px(9.0))
+                                    .text_size(aera_ui::rem_px(9.0))
                                     .text_color(dot_color)
                                     .flex_shrink_0()
                                     .child("•"),
@@ -654,7 +657,7 @@ pub fn render_history_row(
                             .child(
                                 div()
                                     .id(("history-files-count", row_idx))
-                                    .text_size(px(10.0))
+                                    .text_size(aera_ui::rem_px(10.0))
                                     .text_color(meta_color)
                                     .flex_shrink_0()
                                     .tooltip(move |_, cx| {
@@ -667,7 +670,7 @@ pub fn render_history_row(
                         bottom.child(
                             div()
                                 .font(aera_ui::monospace_font())
-                                .text_size(px(10.0))
+                                .text_size(aera_ui::rem_px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(add_color)
                                 .flex_shrink_0()
@@ -678,7 +681,7 @@ pub fn render_history_row(
                         bottom.child(
                             div()
                                 .font(aera_ui::monospace_font())
-                                .text_size(px(10.0))
+                                .text_size(aera_ui::rem_px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(del_color)
                                 .flex_shrink_0()
@@ -724,7 +727,7 @@ pub fn render_history_row(
         .id(("history-row", row_idx))
         .group(group_name.clone())
         .relative()
-        .h(px(HISTORY_ROW_HEIGHT))
+        .h(aera_ui::rem_px(HISTORY_ROW_HEIGHT))
         .w_full()
         .cursor(CursorStyle::PointingHand)
         .child(
@@ -878,7 +881,7 @@ pub fn render_commit_detail_popover(
                                                 .flex_wrap()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.5))
+                                                        .text_size(aera_ui::rem_px(11.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme.foreground)
                                                         .child(author_name.to_string()),
@@ -886,7 +889,7 @@ pub fn render_commit_detail_popover(
                                                 .when(!commit.author_email.is_empty(), |row| {
                                                     row.child(
                                                         div()
-                                                            .text_size(px(11.0))
+                                                            .text_size(aera_ui::rem_px(11.0))
                                                             .text_color(
                                                                 theme.foreground.alpha(0.55),
                                                             )
@@ -899,7 +902,7 @@ pub fn render_commit_detail_popover(
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(aera_ui::rem_px(11.0))
                                                 .text_color(theme.foreground.alpha(0.55))
                                                 .child(date_text),
                                         )
@@ -919,7 +922,7 @@ pub fn render_commit_detail_popover(
                                                         .child(
                                                             div()
                                                                 .font(aera_ui::monospace_font())
-                                                                .text_size(px(11.0))
+                                                                .text_size(aera_ui::rem_px(11.0))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(theme.foreground)
                                                                 .child(commit.short_hash.clone()),
@@ -995,7 +998,7 @@ pub fn render_commit_detail_popover(
                                                         .child(render_icon(icon, 8.5, theme.accent))
                                                         .child(
                                                             div()
-                                                                .text_size(px(10.0))
+                                                                .text_size(aera_ui::rem_px(10.0))
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(theme.accent)
                                                                 .child(r.short_name.clone()),
@@ -1022,7 +1025,7 @@ pub fn render_commit_detail_popover(
                                                 .gap(px(4.0))
                                                 .child(
                                                     div()
-                                                        .text_size(px(12.5))
+                                                        .text_size(aera_ui::rem_px(12.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme.foreground)
                                                         .child(commit.summary.clone()),
@@ -1031,7 +1034,7 @@ pub fn render_commit_detail_popover(
                                                     col.child(
                                                         div()
                                                             .font(aera_ui::monospace_font())
-                                                            .text_size(px(11.0))
+                                                            .text_size(aera_ui::rem_px(11.0))
                                                             .text_color(
                                                                 theme.foreground.alpha(0.85),
                                                             )
@@ -1114,7 +1117,7 @@ pub fn render_commit_detail_popover(
                                                         .gap(px(6.0))
                                                         .child(
                                                             div()
-                                                                .text_size(px(9.5))
+                                                                .text_size(aera_ui::rem_px(9.5))
                                                                 .font_weight(FontWeight::BOLD)
                                                                 .text_color(
                                                                     theme.foreground.alpha(0.55),
@@ -1126,7 +1129,9 @@ pub fn render_commit_detail_popover(
                                                         .when(state.is_loading_files, |el| {
                                                             el.child(
                                                                 div()
-                                                                    .text_size(px(10.0))
+                                                                    .text_size(aera_ui::rem_px(
+                                                                        10.0,
+                                                                    ))
                                                                     .text_color(
                                                                         theme
                                                                             .foreground
@@ -1145,7 +1150,9 @@ pub fn render_commit_detail_popover(
                                                             el.child(
                                                                 div()
                                                                     .font(aera_ui::monospace_font())
-                                                                    .text_size(px(10.5))
+                                                                    .text_size(aera_ui::rem_px(
+                                                                        10.5,
+                                                                    ))
                                                                     .font_weight(FontWeight::BOLD)
                                                                     .text_color(add_color)
                                                                     .child(format!(
@@ -1157,7 +1164,9 @@ pub fn render_commit_detail_popover(
                                                             el.child(
                                                                 div()
                                                                     .font(aera_ui::monospace_font())
-                                                                    .text_size(px(10.5))
+                                                                    .text_size(aera_ui::rem_px(
+                                                                        10.5,
+                                                                    ))
                                                                     .font_weight(FontWeight::BOLD)
                                                                     .text_color(del_color)
                                                                     .child(format!(
@@ -1212,7 +1221,9 @@ pub fn render_commit_detail_popover(
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(11.0))
+                                                                    .text_size(aera_ui::rem_px(
+                                                                        11.0,
+                                                                    ))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(theme.foreground)
                                                                     .flex_shrink_0()
@@ -1223,7 +1234,9 @@ pub fn render_commit_detail_popover(
                                                                     div()
                                                                         .flex_1()
                                                                         .min_w_0()
-                                                                        .text_size(px(10.0))
+                                                                        .text_size(aera_ui::rem_px(
+                                                                            10.0,
+                                                                        ))
                                                                         .text_color(
                                                                             theme
                                                                                 .foreground
@@ -1249,7 +1262,9 @@ pub fn render_commit_detail_popover(
                                                                             aera_ui::monospace_font(
                                                                             ),
                                                                         )
-                                                                        .text_size(px(10.0))
+                                                                        .text_size(aera_ui::rem_px(
+                                                                            10.0,
+                                                                        ))
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
@@ -1264,7 +1279,9 @@ pub fn render_commit_detail_popover(
                                                                             aera_ui::monospace_font(
                                                                             ),
                                                                         )
-                                                                        .text_size(px(10.0))
+                                                                        .text_size(aera_ui::rem_px(
+                                                                            10.0,
+                                                                        ))
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
@@ -1348,7 +1365,7 @@ pub fn render_commit_context_menu(
                                 .px(px(8.0))
                                 .py(px(5.0))
                                 .rounded(px(5.0))
-                                .text_size(px(12.0))
+                                .text_size(aera_ui::rem_px(12.0))
                                 .text_color(theme.foreground)
                                 .cursor(CursorStyle::PointingHand)
                                 .hover(|s| s.bg(theme.button_hover_bg()))
@@ -1365,7 +1382,7 @@ pub fn render_commit_context_menu(
                                 .px(px(8.0))
                                 .py(px(5.0))
                                 .rounded(px(5.0))
-                                .text_size(px(12.0))
+                                .text_size(aera_ui::rem_px(12.0))
                                 .text_color(theme.foreground)
                                 .cursor(CursorStyle::PointingHand)
                                 .hover(|s| s.bg(theme.button_hover_bg()))
@@ -1381,7 +1398,7 @@ pub fn render_commit_context_menu(
                                 .px(px(8.0))
                                 .py(px(5.0))
                                 .rounded(px(5.0))
-                                .text_size(px(12.0))
+                                .text_size(aera_ui::rem_px(12.0))
                                 .text_color(theme.foreground)
                                 .cursor(CursorStyle::PointingHand)
                                 .hover(|s| s.bg(theme.button_hover_bg()))

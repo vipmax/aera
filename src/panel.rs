@@ -123,7 +123,7 @@ impl PanelView {
         let on_event = Rc::clone(&self.on_event);
 
         div()
-            .h(px(HEADER_HEIGHT))
+            .h(aera_ui::rem_px(HEADER_HEIGHT))
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -160,7 +160,7 @@ impl PanelView {
         let header_extra = self.header_extra.take();
 
         div()
-            .h(px(HEADER_HEIGHT))
+            .h(aera_ui::rem_px(HEADER_HEIGHT))
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -206,7 +206,7 @@ impl PanelView {
                 div()
                     .id(("panel-title", id.index()))
                     .relative()
-                    .h(px(22.))
+                    .h(aera_ui::rem_px(22.))
                     .when(show_back, |el| el.px(px(6.)))
                     .rounded(px(5.))
                     .flex()

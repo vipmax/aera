@@ -62,6 +62,8 @@ pub(super) struct CompactToolRow {
     pub(super) item_id: u64,
     pub(super) idx: usize,
     pub(super) row_height: Pixels,
+    pub(super) zoom: f32,
+    pub(super) font_weight: FontWeight,
     pub(super) header_cache: Rc<RefCell<BoundedBlockCache<CachedToolHeader>>>,
     pub(super) badge_cache: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
     pub(super) kind: CompactToolRowKind,
@@ -125,6 +127,7 @@ impl Element for CompactToolRow {
             compute_review_chip_bounds(
                 inner_bounds,
                 self.row_height,
+                self.zoom,
                 self.item_id,
                 &self.header_cache,
             )
@@ -149,6 +152,9 @@ impl Element for CompactToolRow {
         cx: &mut App,
     ) {
         let inner_bounds = prepaint.inner_bounds;
+        let scale = self.zoom;
+        let pill_width = PILL_WIDTH * scale;
+        let chevron_size = CHEVRON_SIZE * scale;
         match self.kind {
             CompactToolRowKind::Group {
                 expanded,
@@ -158,7 +164,7 @@ impl Element for CompactToolRow {
                 let title_x = inner_bounds.origin.x + px(2.);
                 let chevron_gap = px(5.);
                 let max_title_w =
-                    (inner_bounds.right() - title_x - chevron_gap - CHEVRON_SIZE).max(px(0.));
+                    (inner_bounds.right() - title_x - chevron_gap - chevron_size).max(px(0.));
                 let painted_w = self.paint_cached_title(
                     title_x,
                     inner_bounds.origin.y,
@@ -167,14 +173,14 @@ impl Element for CompactToolRow {
                     cx,
                 );
                 let chevron_x = (title_x + painted_w + chevron_gap)
-                    .min(inner_bounds.right() - CHEVRON_SIZE)
+                    .min(inner_bounds.right() - chevron_size)
                     .max(title_x);
                 let chevron_bounds = Bounds::new(
                     point(
                         chevron_x,
-                        inner_bounds.origin.y + (self.row_height - CHEVRON_SIZE) * 0.5,
+                        inner_bounds.origin.y + (self.row_height - chevron_size) * 0.5,
                     ),
-                    size(CHEVRON_SIZE, CHEVRON_SIZE),
+                    size(chevron_size, chevron_size),
                 );
                 let (chev_key, chev_bytes) = chevron_svg_spec(expanded);
                 let _ = window.paint_svg(
@@ -196,7 +202,7 @@ impl Element for CompactToolRow {
             } => {
                 self.paint_pill(inner_bounds, badge, badge_bg, badge_fg, window, cx);
 
-                let title_x = inner_bounds.origin.x + px(2.) + PILL_WIDTH + px(8.);
+                let title_x = inner_bounds.origin.x + px(2.) + pill_width + px(8.);
                 let title_right = if let Some(rb) = prepaint.review_bounds {
                     rb.origin.x - px(8.)
                 } else {
@@ -260,9 +266,9 @@ impl Element for CompactToolRow {
                     cx,
                 );
 
-                let title_x = inner_bounds.origin.x + px(2.) + PILL_WIDTH + px(8.);
+                let title_x = inner_bounds.origin.x + px(2.) + pill_width + px(8.);
                 let title_right = if has_body {
-                    inner_bounds.right() - px(2.) - CHEVRON_SIZE - px(8.)
+                    inner_bounds.right() - px(2.) - chevron_size - px(8.)
                 } else {
                     inner_bounds.right() - px(2.)
                 };
@@ -303,7 +309,9 @@ impl CompactToolRow {
             underline: None,
             strikethrough: None,
         }];
-        let shaped = window.text_system().shape_line(label, px(11.), &runs, None);
+        let shaped = window
+            .text_system()
+            .shape_line(label, px(11. * self.zoom), &runs, None);
         cache.push((badge, badge_fg, shaped));
     }
 
@@ -341,11 +349,12 @@ impl CompactToolRow {
                 let display =
                     tool_group_display_title_with_elapsed(raw_src, is_active, elapsed_secs);
                 let title_text = SharedString::from(display.into_owned());
-                let title_font = aera_ui::monospace_font();
+                let mut title_font = aera_ui::monospace_font();
+                title_font.weight = self.font_weight;
                 let full_title = shape_single_line(
                     window,
                     title_text.clone(),
-                    px(12.),
+                    px(12. * self.zoom),
                     title_font.clone(),
                     text_color,
                 );
@@ -417,13 +426,21 @@ impl CompactToolRow {
                 };
                 let title_text = SharedString::from(title_cow.into_owned());
                 let mut title_font = aera_ui::monospace_font();
-                if has_diffs {
-                    title_font.weight = FontWeight::SEMIBOLD;
-                }
+                title_font.weight = if has_diffs {
+                    if self.font_weight.0 >= FontWeight::BOLD.0 {
+                        FontWeight::EXTRA_BOLD
+                    } else if self.font_weight.0 >= FontWeight::SEMIBOLD.0 {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::SEMIBOLD
+                    }
+                } else {
+                    self.font_weight
+                };
                 let full_title = shape_single_line(
                     window,
                     title_text.clone(),
-                    px(12.),
+                    px(12. * self.zoom),
                     title_font.clone(),
                     title_color,
                 );
@@ -433,7 +450,7 @@ impl CompactToolRow {
                     shape_single_line(
                         window,
                         SharedString::from(format!("+{added_lines}")),
-                        px(11.5),
+                        px(11.5 * self.zoom),
                         stat_font.clone(),
                         added_color,
                     )
@@ -442,7 +459,7 @@ impl CompactToolRow {
                     shape_single_line(
                         window,
                         SharedString::from(format!("-{deleted_lines}")),
-                        px(11.5),
+                        px(11.5 * self.zoom),
                         stat_font,
                         deleted_color,
                     )
@@ -493,11 +510,12 @@ impl CompactToolRow {
                     return;
                 }
                 let title_text = SharedString::from(single_line_header(raw_src).into_owned());
-                let title_font = aera_ui::monospace_font();
+                let mut title_font = aera_ui::monospace_font();
+                title_font.weight = self.font_weight;
                 let full_title = shape_single_line(
                     window,
                     title_text.clone(),
-                    px(12.),
+                    px(12. * self.zoom),
                     title_font.clone(),
                     title_color,
                 );
@@ -533,6 +551,7 @@ impl CompactToolRow {
 pub(crate) fn compute_review_chip_bounds(
     inner_bounds: Bounds<Pixels>,
     row_height: Pixels,
+    zoom: f32,
     item_id: u64,
     header_cache: &RefCell<BoundedBlockCache<CachedToolHeader>>,
 ) -> Option<Bounds<Pixels>> {
@@ -550,13 +569,15 @@ pub(crate) fn compute_review_chip_bounds(
     let review_w = px(8.) + content_w;
     let review_right = inner_bounds.right() - px(2.);
     let review_left = review_right - review_w;
-    if review_left < inner_bounds.origin.x + px(2.) + PILL_WIDTH + px(8.) {
+    let pill_width = PILL_WIDTH * zoom;
+    let review_chip_height = REVIEW_CHIP_HEIGHT * zoom;
+    if review_left < inner_bounds.origin.x + px(2.) + pill_width + px(8.) {
         return None;
     }
-    let review_y = inner_bounds.origin.y + (row_height - REVIEW_CHIP_HEIGHT) * 0.5;
+    let review_y = inner_bounds.origin.y + (row_height - review_chip_height) * 0.5;
     Some(Bounds::new(
         point(review_left, review_y),
-        size(review_w, REVIEW_CHIP_HEIGHT),
+        size(review_w, review_chip_height),
     ))
 }
 
@@ -570,12 +591,16 @@ impl CompactToolRow {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let scale = self.zoom;
+        let pill_width = PILL_WIDTH * scale;
+        let pill_height = PILL_HEIGHT * scale;
+        let pill_icon_size = PILL_ICON_SIZE * scale;
         let pill_bounds = Bounds::new(
             point(
                 inner_bounds.origin.x + px(2.),
-                inner_bounds.origin.y + (self.row_height - PILL_HEIGHT) * 0.5,
+                inner_bounds.origin.y + (self.row_height - pill_height) * 0.5,
             ),
-            size(PILL_WIDTH, PILL_HEIGHT),
+            size(pill_width, pill_height),
         );
         window.paint_quad(quad(
             pill_bounds,
@@ -588,8 +613,11 @@ impl CompactToolRow {
 
         let (icon_key, icon_bytes) = pill_svg_spec(badge);
         let icon_bounds = Bounds::new(
-            point(pill_bounds.origin.x + px(6.), pill_bounds.origin.y + px(4.)),
-            size(PILL_ICON_SIZE, PILL_ICON_SIZE),
+            point(
+                pill_bounds.origin.x + px(6. * scale),
+                pill_bounds.origin.y + (pill_height - pill_icon_size) * 0.5,
+            ),
+            size(pill_icon_size, pill_icon_size),
         );
         let _ = window.paint_svg(
             icon_bounds,
@@ -605,13 +633,15 @@ impl CompactToolRow {
             .iter()
             .find(|(b, c, _)| *b == badge && *c == badge_fg)
         {
-            let text_area_x = pill_bounds.origin.x + px(6.) + PILL_ICON_SIZE + px(4.);
-            let text_area_w = PILL_WIDTH - px(6.) - PILL_ICON_SIZE - px(4.) - px(6.);
+            let text_area_x =
+                pill_bounds.origin.x + px(6. * scale) + pill_icon_size + px(4. * scale);
+            let text_area_w =
+                pill_width - px(6. * scale) - pill_icon_size - px(4. * scale) - px(6. * scale);
             let label_x = text_area_x + ((text_area_w - shaped.width) * 0.5).max(px(0.));
             paint_single_color_line(
                 shaped,
                 point(label_x, pill_bounds.origin.y),
-                PILL_HEIGHT,
+                pill_height,
                 badge_fg,
                 window,
                 cx,
@@ -627,12 +657,13 @@ impl CompactToolRow {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let chevron_size = CHEVRON_SIZE * self.zoom;
         let chevron_bounds = Bounds::new(
             point(
-                inner_bounds.right() - px(2.) - CHEVRON_SIZE,
-                inner_bounds.origin.y + (self.row_height - CHEVRON_SIZE) * 0.5,
+                inner_bounds.right() - px(2.) - chevron_size,
+                inner_bounds.origin.y + (self.row_height - chevron_size) * 0.5,
             ),
-            size(CHEVRON_SIZE, CHEVRON_SIZE),
+            size(chevron_size, chevron_size),
         );
         let (chev_key, chev_bytes) = chevron_svg_spec(expanded);
         let _ = window.paint_svg(
@@ -696,7 +727,7 @@ impl CompactToolRow {
             let mut shaped = shape_single_line(
                 window,
                 SharedString::from(trunc_str),
-                px(12.),
+                px(12. * self.zoom),
                 cached.title_font.clone(),
                 cached.title_color,
             );
@@ -710,7 +741,7 @@ impl CompactToolRow {
                 shaped = shape_single_line(
                     window,
                     SharedString::from(retry_str),
-                    px(12.),
+                    px(12. * self.zoom),
                     cached.title_font.clone(),
                     cached.title_color,
                 );

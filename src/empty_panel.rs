@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-    Rgba, Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
+    Rgba, Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::*,
 };
 
 use crate::content::PanelContent;
@@ -33,14 +33,14 @@ struct Grid {
 const WIDE_GRID: Grid = Grid {
     columns: 3,
     card_height: 156.0,
-    icon_size: 42.0,
+    icon_size: 52.0,
     gap: 12.0,
 };
 
 const MEDIUM_GRID: Grid = Grid {
     columns: 2,
     card_height: 134.0,
-    icon_size: 36.0,
+    icon_size: 44.0,
     gap: 10.0,
 };
 
@@ -61,6 +61,15 @@ impl CardLayout {
             Self::List
         }
     }
+
+    fn for_scaled_width(available_width: f32, scale: f32) -> Self {
+        let effective_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        Self::for_width(available_width / effective_scale)
+    }
 }
 
 fn slot_label(slot: PanelId) -> &'static str {
@@ -73,27 +82,36 @@ fn slot_label(slot: PanelId) -> &'static str {
 
 fn slot_badge(slot: PanelId, accent: Rgba) -> impl IntoElement {
     div()
+        .flex_shrink_0()
         .px_1p5()
-        .py(px(1.5))
+        .py(aera_ui::rem_px(1.5))
         .rounded_sm()
         .bg(accent.alpha(0.14))
         .text_color(accent)
-        .text_size(px(9.5))
+        .text_size(aera_ui::rem_px(9.5))
         .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .child(slot_label(slot))
 }
 
 fn icon_badge(content: PanelContent, box_size: f32) -> impl IntoElement {
     let color = content.accent_color();
-    let radius = if box_size > 32.0 { 10.0 } else { 7.0 };
+    let radius = if box_size >= 48.0 {
+        12.0
+    } else if box_size >= 40.0 {
+        10.0
+    } else {
+        8.0
+    };
     div()
-        .size(px(box_size))
-        .rounded(px(radius))
+        .size(aera_ui::icon_px(box_size))
+        .flex_shrink_0()
+        .rounded(aera_ui::icon_px(radius))
         .bg(color.alpha(0.14))
         .flex()
         .items_center()
         .justify_center()
-        .child(render_icon(content.icon(), box_size * 0.56, color))
+        .child(render_icon(content.icon(), box_size * 0.58, color))
 }
 
 /// Everything a card needs to know about the panel it is rendered in.
@@ -135,17 +153,21 @@ impl CardContext<'_> {
     fn grid_card(&self, content: PanelContent, grid: Grid) -> impl IntoElement {
         let theme = self.theme;
         self.card(content)
-            .w(px(CARD_WIDTH))
-            .h(px(grid.card_height))
+            .w(aera_ui::rem_px(CARD_WIDTH))
+            .min_h(aera_ui::rem_px(grid.card_height))
+            .flex_shrink_0()
+            .overflow_hidden()
             .px_3()
             .py_2p5()
             .flex_col()
             .items_center()
             .justify_between()
+            .gap_1()
             .child(
-                // Fixed height so cards with and without a badge stay aligned.
+                // Reserve badge height so cards with and without a badge stay aligned.
                 div()
-                    .h(px(15.))
+                    .min_h(aera_ui::rem_px(16.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -156,23 +178,30 @@ impl CardContext<'_> {
             .child(icon_badge(content, grid.icon_size))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .max_w_full()
+                            .text_size(aera_ui::rem_px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(content.title()),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .w_full()
+                            .text_size(aera_ui::rem_px(10.5))
                             .text_color(theme.gutter_foreground)
                             .text_center()
-                            .line_height(px(13.))
+                            .line_height(aera_ui::rem_px(13.))
                             .child(content.description()),
                     ),
             )
@@ -182,11 +211,13 @@ impl CardContext<'_> {
         let theme = self.theme;
         self.card(content)
             .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
             .px_2p5()
             .py_2()
             .items_center()
             .gap_2p5()
-            .child(icon_badge(content, 30.0))
+            .child(icon_badge(content, 34.0))
             .child(
                 div()
                     .flex_1()
@@ -204,6 +235,7 @@ impl CardContext<'_> {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
+                                    .whitespace_nowrap()
                                     .child(content.title()),
                             )
                             .when_some(self.shown_elsewhere(content), |row, other| {
@@ -212,24 +244,43 @@ impl CardContext<'_> {
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(aera_ui::rem_px(10.5))
                             .text_color(theme.gutter_foreground)
                             .truncate()
                             .child(content.description()),
                     ),
             )
-            .child(render_icon(
-                Icon::ChevronRight,
-                12.0,
-                theme.gutter_foreground.alpha(0.6),
-            ))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(render_icon(
+                        Icon::ChevronRight,
+                        12.0,
+                        theme.gutter_foreground.alpha(0.6),
+                    )),
+            )
     }
 
     fn render_grid(&self, grid: Grid) -> Div {
-        let mut rows = div().flex().flex_col().items_center().gap(px(grid.gap));
+        let mut rows = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(aera_ui::rem_px(grid.gap));
         for chunk in PanelContent::ALL.chunks(grid.columns) {
             let cards = chunk.iter().map(|content| self.grid_card(*content, grid));
-            rows = rows.child(div().flex().flex_row().gap(px(grid.gap)).children(cards));
+            rows = rows.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(aera_ui::rem_px(grid.gap))
+                    .children(cards),
+            );
         }
         rows
     }
@@ -237,7 +288,8 @@ impl CardContext<'_> {
     fn render_list(&self) -> Div {
         div()
             .w_full()
-            .max_w(px(LIST_MAX_WIDTH))
+            .max_w(aera_ui::rem_px(LIST_MAX_WIDTH))
+            .flex_shrink_0()
             .px_2p5()
             .flex()
             .flex_col()
@@ -275,14 +327,15 @@ impl EmptyPanel {
 }
 
 impl RenderOnce for EmptyPanel {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let scale = aera_ui::rem_scale(window);
         let cards = CardContext {
             slot: self.slot,
             theme: self.theme,
             occupancy: self.occupancy,
             on_event: &self.on_event,
         };
-        let body = match CardLayout::for_width(self.available_width) {
+        let body = match CardLayout::for_scaled_width(self.available_width, scale) {
             CardLayout::Grid(grid) => cards.render_grid(grid),
             CardLayout::List => cards.render_list(),
         };
@@ -338,6 +391,20 @@ mod tests {
             let needed = columns * CARD_WIDTH + (columns - 1.0) * grid.gap;
             assert!(needed <= breakpoint, "{needed} > {breakpoint}");
         }
+    }
+
+    #[test]
+    fn scaled_width_collapses_columns_under_zoom() {
+        // At 200% zoom, a 600px panel has 300px of effective unscaled width -> List instead of 3-col Grid.
+        assert_eq!(CardLayout::for_scaled_width(600.0, 2.0), CardLayout::List);
+        assert_eq!(
+            CardLayout::for_scaled_width(700.0, 2.0),
+            CardLayout::Grid(MEDIUM_GRID)
+        );
+        assert_eq!(
+            CardLayout::for_scaled_width(1000.0, 2.0),
+            CardLayout::Grid(WIDE_GRID)
+        );
     }
 
     #[test]

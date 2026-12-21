@@ -90,8 +90,18 @@ impl Icon {
     }
 }
 
-/// Renders `icon` as a square of `size` pixels tinted with `color`.
+/// Renders `icon` as a square of `size` logical pixels (at default icon size / 100% zoom),
+/// scaling with the active icon size and UI zoom.
 pub fn render_icon(icon: Icon, size: f32, color: Rgba) -> Svg {
+    svg()
+        .data(icon.bytes())
+        .size(aera_ui::icon_px(size))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+/// Renders `icon` at an unscaled fixed pixel size (used for native window chrome buttons).
+pub fn render_icon_fixed(icon: Icon, size: f32, color: Rgba) -> Svg {
     svg()
         .data(icon.bytes())
         .size(px(size))

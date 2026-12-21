@@ -105,7 +105,7 @@ impl MultiBufferView {
                     self.display_map.line_at_y(
                         self.current_scroll_y,
                         self.theme.line_height,
-                        HEADER_HEIGHT,
+                        self.theme.header_height(),
                     )
                 },
                 |s| s.head.row,
@@ -444,7 +444,7 @@ impl MultiBufferView {
                         .flex()
                         .justify_end()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(aera_ui::rem_px(11.))
                         .text_color(theme.fg_muted)
                         .child(count_text),
                 )

@@ -48,17 +48,27 @@ impl AeraApp {
         self.apply_settings(cx);
     }
 
+    pub(crate) fn effective_terminal_font_size(&self) -> f32 {
+        (self.settings.terminal_font_size * self.settings.ui_zoom).clamp(6.0, 48.0)
+    }
+
     pub(super) fn apply_settings(&mut self, cx: &mut Context<Self>) {
         self.theme = self.settings.resolved_theme();
+        let icon_scale = self.settings.effective_icon_scale();
+        aera_ui::set_icon_scale(icon_scale);
+        aera_file_icons::set_icon_scale(icon_scale);
         let mb_theme = Arc::new(multibuffer_theme_from(
             self.theme,
             self.settings.editor_font_size,
             self.settings.editor_line_height,
+            self.settings.ui_zoom,
+            self.settings.editor_font_weight,
         ));
         self.multibuffer_theme = mb_theme.clone();
         let preview_theme = Arc::new(markdown_preview_theme_from(
             self.theme,
             self.settings.editor_font_size,
+            self.settings.ui_zoom,
         ));
         self.markdown_preview_theme = preview_theme.clone();
         for preview in self
@@ -88,7 +98,14 @@ impl AeraApp {
             gs.view
                 .update(cx, |view, cx| view.set_theme(mb_theme.clone(), cx));
         }
-        let chat_theme = chat_theme_from(self.theme, mb_theme);
+        let chat_theme = chat_theme_from(
+            self.theme,
+            mb_theme,
+            self.settings.ui_zoom,
+            self.settings.agent_chat_font_size,
+            self.settings.agent_chat_font_weight,
+            icon_scale,
+        );
         ChatTheme::set_global(chat_theme.clone(), cx);
         let layout_widths = self.settings.chat_layout_widths();
         let smooth_scroll = self.settings.agent_chat_smooth_scroll;
@@ -107,7 +124,8 @@ impl AeraApp {
         });
 
         let term_theme = terminal_theme_from(self.theme);
-        let term_font_size = self.settings.terminal_font_size;
+        let term_font_size = self.effective_terminal_font_size();
+        let term_font_weight = self.settings.terminal_font_weight.to_gpui();
         let term_mode: aera_terminal::TerminalDisplayMode =
             self.settings.terminal_default_mode.into();
         let term_shell = self.settings.terminal_shell_override();
@@ -115,6 +133,7 @@ impl AeraApp {
             terminal.update(cx, |tp, cx| {
                 tp.set_theme(term_theme, cx);
                 tp.set_font_size(term_font_size, cx);
+                tp.set_font_weight(term_font_weight, cx);
                 tp.set_default_display_mode(term_mode);
                 tp.set_shell(term_shell.clone());
             });
@@ -306,6 +325,118 @@ impl AeraApp {
     pub(crate) fn set_theme_id(&mut self, theme_id: &str, cx: &mut Context<Self>) {
         let id = theme_id.to_string();
         self.update_settings(cx, |s| s.theme_id = id);
+    }
+
+    pub(crate) fn step_ui_zoom(
+        &mut self,
+        delta: f32,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| {
+            let next = ((s.ui_zoom + delta) * 100.0).round() / 100.0;
+            s.ui_zoom = next.clamp(MIN_UI_ZOOM, MAX_UI_ZOOM);
+        });
+        if let Some(window) = window {
+            window.set_rem_size(px(self.settings.effective_rem_size()));
+            window.refresh();
+        }
+    }
+
+    pub(crate) fn reset_ui_zoom(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.ui_zoom = DEFAULT_UI_ZOOM);
+        if let Some(window) = window {
+            window.set_rem_size(px(self.settings.effective_rem_size()));
+            window.refresh();
+        }
+    }
+
+    pub(crate) fn step_ui_font_size(
+        &mut self,
+        delta: f32,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| {
+            s.ui_font_size = (s.ui_font_size + delta).clamp(
+                crate::settings::MIN_UI_FONT_SIZE,
+                crate::settings::MAX_UI_FONT_SIZE,
+            );
+        });
+        if let Some(window) = window {
+            window.set_rem_size(px(self.settings.effective_rem_size()));
+            window.refresh();
+        }
+    }
+
+    pub(crate) fn reset_ui_font_size(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| {
+            s.ui_font_size = crate::settings::DEFAULT_UI_FONT_SIZE;
+        });
+        if let Some(window) = window {
+            window.set_rem_size(px(self.settings.effective_rem_size()));
+            window.refresh();
+        }
+    }
+
+    pub(crate) fn set_ui_font_weight(
+        &mut self,
+        weight: crate::settings::FontWeightSetting,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| s.ui_font_weight = weight);
+    }
+
+    pub(crate) fn step_ui_icon_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.ui_icon_size = (s.ui_icon_size + delta).clamp(
+                crate::settings::MIN_ICON_SIZE,
+                crate::settings::MAX_ICON_SIZE,
+            );
+        });
+    }
+
+    pub(crate) fn reset_ui_icon_size(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.ui_icon_size = crate::settings::DEFAULT_ICON_SIZE;
+        });
+    }
+
+    pub(crate) fn set_editor_font_weight(
+        &mut self,
+        weight: crate::settings::FontWeightSetting,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| s.editor_font_weight = weight);
+    }
+
+    pub(crate) fn set_terminal_font_weight(
+        &mut self,
+        weight: crate::settings::FontWeightSetting,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| s.terminal_font_weight = weight);
+    }
+
+    pub(crate) fn step_agent_chat_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| {
+            s.agent_chat_font_size = (s.agent_chat_font_size + delta).clamp(
+                crate::settings::MIN_CHAT_FONT_SIZE,
+                crate::settings::MAX_CHAT_FONT_SIZE,
+            );
+        });
+    }
+
+    pub(crate) fn set_agent_chat_font_weight(
+        &mut self,
+        weight: crate::settings::FontWeightSetting,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings(cx, |s| s.agent_chat_font_weight = weight);
     }
 
     pub(crate) fn step_editor_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {

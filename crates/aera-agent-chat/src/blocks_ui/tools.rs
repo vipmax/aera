@@ -57,11 +57,14 @@ impl ChatView {
     ) -> AnyElement {
         let expanded = item.expanded;
         let is_active = self.model.is_tool_group_active(item.group_id);
+        let scale = self.theme.text_scale();
         let row = CompactToolRow {
             chat_view: cx.entity(),
             item_id: item.id,
             idx,
-            row_height: px(22.),
+            row_height: px(22. * scale),
+            zoom: scale,
+            font_weight: self.theme.font_weight,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
             kind: CompactToolRowKind::Group {
@@ -116,11 +119,14 @@ impl ChatView {
                 (a + diff.added_lines, d + diff.deleted_lines)
             });
 
+        let scale = t.text_scale();
         let row = CompactToolRow {
             chat_view: cx.entity(),
             item_id: item.id,
             idx,
-            row_height: px(21.),
+            row_height: px(21. * scale),
+            zoom: scale,
+            font_weight: t.font_weight,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
             kind: CompactToolRowKind::ToolCall {
@@ -170,11 +176,14 @@ impl ChatView {
         let t = &self.theme;
         let expanded = item.expanded;
         let has_body = !thought.detail.is_empty();
+        let scale = t.text_scale();
         let row = CompactToolRow {
             chat_view: cx.entity(),
             item_id: item.id,
             idx,
-            row_height: px(21.),
+            row_height: px(21. * scale),
+            zoom: scale,
+            font_weight: t.font_weight,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
             kind: CompactToolRowKind::Thought {
@@ -310,14 +319,15 @@ impl ChatView {
                     .px(px(12.))
                     .py(px(8.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
                             .min_w_0()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(t.scaled_px(12.5))
+                            .font_weight(t.bold_weight())
                             .text_color(if is_reverted { t.muted } else { t.fg })
                             .truncate()
                             .child(cached.title.clone()),
@@ -326,14 +336,15 @@ impl ChatView {
                         div()
                             .flex_shrink_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .when(show_revert_btn, |d| {
                                 d.child(
                                     div()
                                         .id(("ef-revert", item_id))
-                                        .h(px(24.))
-                                        .px(px(10.))
+                                        .h(t.scaled_px(24.))
+                                        .px(t.scaled_px(10.))
                                         .rounded(px(6.))
                                         .bg(btn_bg)
                                         .flex()
@@ -351,8 +362,8 @@ impl ChatView {
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(t.scaled_px(12.))
+                                                .font_weight(t.bold_weight())
                                                 .text_color(revert_color)
                                                 .child(revert_label),
                                         ),
@@ -362,8 +373,8 @@ impl ChatView {
                                 d.child(
                                     div()
                                         .id(("ef-review", item_id))
-                                        .h(px(24.))
-                                        .px(px(10.))
+                                        .h(t.scaled_px(24.))
+                                        .px(t.scaled_px(10.))
                                         .rounded(px(6.))
                                         .bg(btn_bg)
                                         .flex()
@@ -380,8 +391,8 @@ impl ChatView {
                                         }))
                                         .child(
                                             div()
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(t.scaled_px(12.))
+                                                .font_weight(t.bold_weight())
                                                 .text_color(t.fg)
                                                 .child("Review"),
                                         ),
@@ -397,8 +408,8 @@ impl ChatView {
                                             el.child(
                                                 div()
                                                     .font(aera_ui::monospace_font())
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_size(t.scaled_px(11.5))
+                                                    .font_weight(t.bold_weight())
                                                     .text_color(fg_added)
                                                     .child(label),
                                             )
@@ -409,8 +420,8 @@ impl ChatView {
                                                 el.child(
                                                     div()
                                                         .font(aera_ui::monospace_font())
-                                                        .text_size(px(11.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_size(t.scaled_px(11.5))
+                                                        .font_weight(t.bold_weight())
                                                         .text_color(fg_deleted)
                                                         .child(label),
                                                 )
@@ -422,6 +433,16 @@ impl ChatView {
             );
 
         if !summary.files.is_empty() {
+            let vp_w: f32 = self.list_state.viewport_bounds().size.width.into();
+            let scale = t.text_scale();
+            let av = self.effective_avatar_size();
+            let card_row_w = (vp_w > 1.0).then(|| {
+                let max_tool_w = self.layout_widths.tool_max_width.unwrap_or(f32::INFINITY);
+                let avail_card_w = (vp_w - 36.0 - (av + 14.0) - 12.0).min(max_tool_w);
+                (avail_card_w - 24.0).max(0.0)
+            });
+            let char_w = 11.5 * scale * 0.64;
+
             card = card.child(div().h(px(1.)).mx(px(10.)).bg(divider_bg));
             let mut rows = div()
                 .w_full()
@@ -444,13 +465,47 @@ impl ChatView {
                             if is_reverted { t.muted } else { t.dim }.into(),
                         )
                     });
-                let show_row_stats = !is_reverted && (file.additions > 0 || file.deletions > 0);
+                let icon_w = if file_icon.is_some() {
+                    13.0 * aera_ui::icon_scale() + 7.0
+                } else {
+                    0.0
+                };
+                let name_w = row_cache.filename.chars().count() as f32 * char_w;
+                let stats_chars = row_cache
+                    .added_label
+                    .as_ref()
+                    .map_or(0, |s| s.chars().count())
+                    + row_cache
+                        .deleted_label
+                        .as_ref()
+                        .map_or(0, |s| s.chars().count());
+                let stats_gap =
+                    if row_cache.added_label.is_some() && row_cache.deleted_label.is_some() {
+                        6.0
+                    } else {
+                        0.0
+                    };
+                let stats_w = if stats_chars > 0 {
+                    stats_chars as f32 * char_w + stats_gap + 12.0
+                } else {
+                    0.0
+                };
+                // Prioritize the filename over diff stats when the card is narrow.
+                let stats_fit = card_row_w.is_none_or(|w| icon_w + name_w + stats_w <= w);
+                let show_row_stats =
+                    !is_reverted && (file.additions > 0 || file.deletions > 0) && stats_fit;
+                let show_dir = !row_cache.directory.is_empty()
+                    && card_row_w.is_none_or(|w| {
+                        let reserved = icon_w + name_w + if show_row_stats { stats_w } else { 0.0 };
+                        w - reserved >= 24.0
+                    });
                 let row_key = item_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (file_ix as u64);
 
                 rows = rows.child(
                     div()
                         .id(("ef-row", row_key))
                         .w_full()
+                        .overflow_hidden()
                         .px(px(8.))
                         .py(px(4.))
                         .rounded(px(6.))
@@ -469,27 +524,31 @@ impl ChatView {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .gap(px(7.))
                                 .when_some(file_icon, gpui::ParentElement::child)
                                 .child(
                                     div()
-                                        .flex_shrink_0()
+                                        .min_w_0()
+                                        .when(!show_dir, gpui::Styled::flex_1)
                                         .font(aera_ui::monospace_font())
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(t.scaled_px(11.5))
+                                        .font_weight(t.bold_weight())
                                         .text_color(if is_reverted { t.muted } else { t.fg })
                                         .whitespace_nowrap()
+                                        .truncate()
                                         .child(row_cache.filename.clone()),
                                 )
-                                .when(!row_cache.directory.is_empty(), |d| {
+                                .when(show_dir, |d| {
                                     d.child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .font(aera_ui::monospace_font())
-                                            .text_size(px(11.5))
+                                            .text_size(t.scaled_px(11.5))
+                                            .font_weight(t.font_weight)
                                             .text_color(t.muted)
                                             .whitespace_nowrap()
                                             .truncate()
@@ -508,8 +567,8 @@ impl ChatView {
                                         el.child(
                                             div()
                                                 .font(aera_ui::monospace_font())
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(t.scaled_px(11.5))
+                                                .font_weight(t.bold_weight())
                                                 .text_color(fg_added)
                                                 .child(label),
                                         )
@@ -518,8 +577,8 @@ impl ChatView {
                                         el.child(
                                             div()
                                                 .font(aera_ui::monospace_font())
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(t.scaled_px(11.5))
+                                                .font_weight(t.bold_weight())
                                                 .text_color(fg_deleted)
                                                 .child(label),
                                         )
@@ -857,7 +916,8 @@ impl ChatView {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .text_size(px(13.))
+                    .text_size(self.theme.scaled_px(13.))
+                    .font_weight(self.theme.font_weight)
                     .child(div().flex_shrink_0().text_color(color).child(line.mark))
                     .child(
                         div()
@@ -951,7 +1011,7 @@ impl ChatView {
             .border_1()
             .border_color(self.theme.border)
             .bg(self.theme.bg)
-            .text_size(px(12.))
+            .text_size(aera_ui::rem_px(12.))
             .text_color(self.theme.dim)
             .child(label)
             .into_any_element()

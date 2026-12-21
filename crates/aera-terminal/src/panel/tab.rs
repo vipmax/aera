@@ -126,9 +126,14 @@ impl TerminalTab {
         };
 
         let mut interactive_state = InteractiveState::default();
+        let mut block_view_state = BlockViewState::default();
         if options.font_size.is_finite() {
-            interactive_state.font_size = options.font_size.clamp(9.0, 24.0);
+            let clamped = options.font_size.clamp(6.0, 48.0);
+            interactive_state.font_size = clamped;
+            block_view_state.scroll_state.font_size = clamped;
         }
+        interactive_state.font_weight = options.font_weight;
+        block_view_state.scroll_state.font_weight = options.font_weight;
 
         let search_input =
             cx.new(|cx| TextInput::new("Find in terminal...", cx).with_compact(true));
@@ -151,7 +156,7 @@ impl TerminalTab {
             custom_title: None,
             display_mode,
             block_session,
-            block_view_state: BlockViewState::default(),
+            block_view_state,
             input_focus: cx.focus_handle(),
             search_input,
             search_focus,

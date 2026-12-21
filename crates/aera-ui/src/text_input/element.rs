@@ -93,6 +93,7 @@ pub struct PrepaintTextSegment {
     pub cursor: Option<PaintQuad>,
     pub selections: SelectionQuads,
     pub line_height: Pixels,
+    pub is_placeholder: bool,
 }
 
 impl std::fmt::Debug for PrepaintTextSegment {
@@ -102,6 +103,7 @@ impl std::fmt::Debug for PrepaintTextSegment {
             .field("has_cursor", &self.cursor.is_some())
             .field("selections", &self.selections.len())
             .field("line_height", &self.line_height)
+            .field("is_placeholder", &self.is_placeholder)
             .finish()
     }
 }
@@ -397,15 +399,10 @@ fn shape_segment_lines(
         text_color,
         font,
     );
+    let wrap = (!show_placeholder).then_some(wrap_width);
     let lines = window
         .text_system()
-        .shape_text(
-            display_text,
-            font_size,
-            runs.as_slice(),
-            Some(wrap_width),
-            None,
-        )
+        .shape_text(display_text, font_size, runs.as_slice(), wrap, None)
         .map_or_else(|_| empty_wrapped_lines(), Arc::from_iter);
     (lines, true)
 }
@@ -660,6 +657,7 @@ pub fn prepaint_text_segment(
         cursor,
         selections,
         line_height,
+        is_placeholder: show_placeholder,
     }
 }
 
@@ -729,17 +727,24 @@ pub fn paint_text_segment<V: EntityInputHandler + 'static>(
     prepaint.selections.paint_all(window);
 
     let line_height = window.line_height();
-    let mut cur_y = bounds.top();
-    for line in prepaint.lines.iter() {
-        let _ = line.paint(
-            point(bounds.left(), cur_y),
-            line_height,
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-        cur_y += line.size(line_height).height.max(line_height);
+    let mut paint_lines = |window: &mut Window| {
+        let mut cur_y = bounds.top();
+        for line in prepaint.lines.iter() {
+            let _ = line.paint(
+                point(bounds.left(), cur_y),
+                line_height,
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            cur_y += line.size(line_height).height.max(line_height);
+        }
+    };
+    if prepaint.is_placeholder {
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), paint_lines);
+    } else {
+        paint_lines(window);
     }
 
     let caret_visible_in_mask = prepaint

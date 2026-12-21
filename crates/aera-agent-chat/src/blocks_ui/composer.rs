@@ -101,7 +101,7 @@ impl ChatView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(11.5))
+                                            .text_size(aera_ui::rem_px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.muted)
                                             .whitespace_nowrap()
@@ -116,7 +116,7 @@ impl ChatView {
                                     .px(px(5.))
                                     .py(px(2.))
                                     .rounded(px(4.))
-                                    .text_size(px(12.))
+                                    .text_size(aera_ui::rem_px(12.))
                                     .text_color(t.dim)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
@@ -146,9 +146,9 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row_idx = self.model.items.len();
-        let av = self.avatars.size;
+        let av = self.effective_avatar_size();
         let text_pl = av + 14.0;
-        let text_top = (av * 0.5 - 10.0).max(0.0).round();
+        let text_top = (av * 0.5 - 10.0 * self.theme.zoom()).max(0.0).round();
         let composer_pl = text_pl - 6.0;
         let composer_pt = (text_top - 6.0).max(0.0);
         let text_max_width = self.layout_widths.text_max_width;
@@ -384,7 +384,7 @@ impl ChatView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.))
+                    .text_size(aera_ui::rem_px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.accent)
                     .child("❝"),
@@ -398,7 +398,7 @@ impl ChatView {
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.fg)
                             .whitespace_nowrap()
@@ -408,7 +408,7 @@ impl ChatView {
                     .child(
                         div()
                             .font(aera_ui::monospace_font())
-                            .text_size(px(11.))
+                            .text_size(aera_ui::rem_px(11.))
                             .text_color(t.muted)
                             .whitespace_nowrap()
                             .truncate()
@@ -427,7 +427,7 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.5))
+                    .text_size(aera_ui::rem_px(10.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(t.muted)
                     .cursor_pointer()

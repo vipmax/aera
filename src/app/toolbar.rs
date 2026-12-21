@@ -157,8 +157,10 @@ impl AeraApp {
             }
         };
 
+        let toolbar_h = toolbar_height(window);
+
         div()
-            .h(px(TOOLBAR_HEIGHT))
+            .h(px(toolbar_h))
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -218,7 +220,7 @@ impl AeraApp {
                                         div()
                                             .id("toolbar-remote-status")
                                             .debug_selector(|| "toolbar-remote-status".to_string())
-                                            .h(px(26.0))
+                                            .h(aera_ui::rem_px(26.0))
                                             .px(px(6.0))
                                             .rounded(px(7.0))
                                             .when(highlight, |el| {
@@ -277,7 +279,7 @@ impl AeraApp {
                                                 };
                                                 el.child(
                                                     div()
-                                                        .text_size(px(11.0))
+                                                        .text_size(aera_ui::rem_px(11.0))
                                                         .text_color(
                                                             theme.gutter_foreground.alpha(0.55),
                                                         )
@@ -286,7 +288,7 @@ impl AeraApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
+                                                        .text_size(aera_ui::rem_px(11.0))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(label_color)
                                                         .flex_shrink_0()
@@ -306,7 +308,7 @@ impl AeraApp {
                             .child(
                                 div()
                                     .id("toolbar-project-picker")
-                                    .h(px(26.0))
+                                    .h(aera_ui::rem_px(26.0))
                                     .px(px(6.0))
                                     .rounded(px(7.0))
                                     .when(self.project_popover.open, |s| {
@@ -352,7 +354,7 @@ impl AeraApp {
                             div()
                                 .id("toolbar-branch-picker")
                                 .debug_selector(|| "toolbar-branch-picker".to_string())
-                                .h(px(26.0))
+                                .h(aera_ui::rem_px(26.0))
                                 .px(px(6.0))
                                 .rounded(px(7.0))
                                 .when(self.branch_popover.open, |s| s.bg(theme.button_hover_bg()))
@@ -539,7 +541,7 @@ impl AeraApp {
                             div()
                                 .id("toolbar-update-open")
                                 .debug_selector(|| "toolbar-update-open".to_string())
-                                .h(px(26.0))
+                                .h(aera_ui::rem_px(26.0))
                                 .px(px(6.0))
                                 .rounded(px(7.0))
                                 .flex()
@@ -565,8 +567,8 @@ impl AeraApp {
                             div()
                                 .id("toolbar-update-dismiss")
                                 .debug_selector(|| "toolbar-update-dismiss".to_string())
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(aera_ui::rem_px(20.0))
+                                .h(aera_ui::rem_px(20.0))
                                 .rounded(px(5.0))
                                 .flex()
                                 .items_center()

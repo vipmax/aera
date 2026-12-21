@@ -88,7 +88,7 @@ impl AeraApp {
                         el.child(
                             div()
                                 .pl_1()
-                                .pr(px(8.0))
+                                .pr(aera_ui::rem_px(8.0))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
@@ -273,12 +273,12 @@ impl AeraApp {
                                     let app_handle = app_entity.clone();
 
                                     Some(
-                                        div().w_full().px(px(4.0)).py(px(0.5)).child(
+                                        div().w_full().px(aera_ui::rem_px(4.0)).py(px(0.5)).child(
                                             div()
                                                 .id(("change-row", row_idx))
-                                                .h(px(34.0))
+                                                .h(aera_ui::rem_px(34.0))
                                                 .w_full()
-                                                .px(px(6.0))
+                                                .px(aera_ui::rem_px(6.0))
                                                 .rounded(px(6.0))
                                                 .bg(row_bg)
                                                 .flex()
@@ -333,7 +333,7 @@ impl AeraApp {
                                                                 .when_some(dir_name, |col, dir| {
                                                                     col.child(
                                                                         div()
-                                                                            .text_size(px(10.5))
+                                                                            .text_size(aera_ui::rem_px(10.5))
                                                                             .text_color(
                                                                                 theme
                                                                                     .gutter_foreground,
@@ -350,7 +350,7 @@ impl AeraApp {
                                                     row.child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .pr(px(4.0))
+                                                            .pr(aera_ui::rem_px(4.0))
                                                             .flex()
                                                             .items_center()
                                                             .gap_1p5()

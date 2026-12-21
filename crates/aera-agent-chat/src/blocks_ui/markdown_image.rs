@@ -514,7 +514,7 @@ impl ChatView {
                     .bg(t.surface)
                     .border_1()
                     .border_color(t.border)
-                    .text_size(px(12.5))
+                    .text_size(aera_ui::rem_px(12.5))
                     .text_color(t.muted)
                     .child(div().text_color(t.fg).child(title.to_string()))
                     .child(format!("— {status}"))

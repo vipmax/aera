@@ -59,9 +59,9 @@ use crate::project_backend::{
     RemoteTurnDiffBackend, WriteFileError, expand_remote_tilde, normalize_lexical_path,
 };
 use crate::settings::{
-    AppSettings, DockBounceMode, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MIN_FONT_SIZE, MIN_LINE_HEIGHT,
-    TerminalModeSetting, YamlSettingsBundle, chat_theme_from, markdown_preview_theme_from,
-    multibuffer_theme_from,
+    AppSettings, DEFAULT_UI_ZOOM, DockBounceMode, MAX_FONT_SIZE, MAX_LINE_HEIGHT, MAX_UI_ZOOM,
+    MIN_FONT_SIZE, MIN_LINE_HEIGHT, MIN_UI_ZOOM, TerminalModeSetting, UI_ZOOM_STEP,
+    YamlSettingsBundle, chat_theme_from, markdown_preview_theme_from, multibuffer_theme_from,
 };
 use crate::storage::{AppDatabase, StartupSnapshot};
 use crate::theme::Theme;
@@ -78,6 +78,9 @@ actions!(
         ToggleCenterPanel,
         ToggleRightPanel,
         ResetPanels,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
         GlobalSearch,
         OpenSettings,
         ToggleMarkdownPreview,
@@ -91,6 +94,10 @@ const KEY_CONTEXT: &str = "AeraApp";
 const TOOLBAR_HEIGHT: f32 = 44.0;
 /// Room reserved for the macOS traffic-light buttons.
 const TRAFFIC_LIGHTS_INSET: f32 = 88.0;
+
+fn toolbar_height(window: &Window) -> f32 {
+    (TOOLBAR_HEIGHT * aera_ui::rem_scale(window)).max(TOOLBAR_HEIGHT)
+}
 
 /// Registers global key bindings, the menu bar and application-level actions.
 pub fn init(cx: &mut App) {
@@ -117,7 +124,14 @@ fn bind_keys(cx: &mut App) {
         aera_ui::key_binding(cx, "secondary-1", ToggleLeftPanel, Some(KEY_CONTEXT)),
         aera_ui::key_binding(cx, "secondary-2", ToggleCenterPanel, Some(KEY_CONTEXT)),
         aera_ui::key_binding(cx, "secondary-3", ToggleRightPanel, Some(KEY_CONTEXT)),
-        aera_ui::key_binding(cx, "secondary-0", ResetPanels, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-alt-0", ResetPanels, Some(KEY_CONTEXT)),
+        aera_ui::key_binding(cx, "secondary-=", ZoomIn, None),
+        aera_ui::key_binding(cx, "secondary-+", ZoomIn, None),
+        aera_ui::key_binding(cx, "secondary-shift-=", ZoomIn, None),
+        aera_ui::key_binding(cx, "secondary--", ZoomOut, None),
+        aera_ui::key_binding(cx, "secondary-_", ZoomOut, None),
+        aera_ui::key_binding(cx, "secondary-shift--", ZoomOut, None),
+        aera_ui::key_binding(cx, "secondary-0", ResetZoom, None),
         aera_ui::key_binding(cx, "secondary-shift-f", GlobalSearch, None),
         aera_ui::key_binding(cx, "secondary-,", OpenSettings, None),
         aera_ui::key_binding(cx, "secondary-e", ToggleMarkdownPreview, Some(KEY_CONTEXT)),
@@ -141,6 +155,10 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Toggle Center Panel", ToggleCenterPanel),
             MenuItem::action("Toggle Right Panel", ToggleRightPanel),
             MenuItem::action("Show All Panels", ResetPanels),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Reset Zoom", ResetZoom),
             MenuItem::separator(),
             MenuItem::action("Settings...", OpenSettings),
             MenuItem::separator(),
@@ -779,16 +797,30 @@ impl AeraApp {
         let empty_mb = Arc::new(empty_mb);
         let display_map = Arc::new(DisplayMap::from_shared(empty_mb.clone()));
         let theme = settings.resolved_theme();
+        window.set_rem_size(px(settings.effective_rem_size()));
+        let icon_scale = settings.effective_icon_scale();
+        aera_ui::set_icon_scale(icon_scale);
+        aera_file_icons::set_icon_scale(icon_scale);
         let multibuffer_theme = Arc::new(multibuffer_theme_from(
             theme,
             settings.editor_font_size,
             settings.editor_line_height,
+            settings.ui_zoom,
+            settings.editor_font_weight,
         ));
         let markdown_preview_theme = Arc::new(markdown_preview_theme_from(
             theme,
             settings.editor_font_size,
+            settings.ui_zoom,
         ));
-        let chat_theme = chat_theme_from(theme, multibuffer_theme.clone());
+        let chat_theme = chat_theme_from(
+            theme,
+            multibuffer_theme.clone(),
+            settings.ui_zoom,
+            settings.agent_chat_font_size,
+            settings.agent_chat_font_weight,
+            icon_scale,
+        );
         ChatTheme::set_global(chat_theme.clone(), cx);
         let layout_widths = settings.chat_layout_widths();
         let smooth_scroll = settings.agent_chat_smooth_scroll;
@@ -1370,10 +1402,13 @@ impl AeraApp {
             theme,
             settings.editor_font_size,
             settings.editor_line_height,
+            settings.ui_zoom,
+            settings.editor_font_weight,
         ));
         let markdown_preview_theme = Arc::new(markdown_preview_theme_from(
             theme,
             settings.editor_font_size,
+            settings.ui_zoom,
         ));
         let mut files_tree = FileTreeState::default();
         let _ = files_tree.set_root(Some(project_dir.clone()));
@@ -1751,6 +1786,17 @@ impl Focusable for AeraApp {
 
 impl Render for AeraApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let target_rem_size = px(self.settings.effective_rem_size());
+        if (f32::from(window.rem_size()) - f32::from(target_rem_size)).abs() > 0.001 {
+            window.set_rem_size(target_rem_size);
+        }
+        let target_icon_scale = self.settings.effective_icon_scale();
+        if (aera_ui::icon_scale() - target_icon_scale).abs() > 0.001 {
+            aera_ui::set_icon_scale(target_icon_scale);
+        }
+        if (aera_file_icons::icon_scale() - target_icon_scale).abs() > 0.001 {
+            aera_file_icons::set_icon_scale(target_icon_scale);
+        }
         if let Some(focus) = self.pending_focus.take() {
             window.focus(&focus, cx);
         }
@@ -1905,6 +1951,7 @@ impl Render for AeraApp {
 
         let root = div()
             .id("aera-root")
+            .font_weight(self.settings.ui_font_weight.to_gpui())
             .relative()
             .track_focus(&self.focus_handle)
             .key_context(KEY_CONTEXT)
@@ -2076,6 +2123,27 @@ impl Render for AeraApp {
             .on_action(cx.listener(|this, _: &ResetPanels, _, cx| {
                 this.show_all_panels(cx);
             }))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                if let Some(viewer) = &this.image_viewer {
+                    viewer.update(cx, aera_agent_chat::ImageViewerModal::zoom_in);
+                } else {
+                    this.step_ui_zoom(UI_ZOOM_STEP, Some(window), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                if let Some(viewer) = &this.image_viewer {
+                    viewer.update(cx, aera_agent_chat::ImageViewerModal::zoom_out);
+                } else {
+                    this.step_ui_zoom(-UI_ZOOM_STEP, Some(window), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ResetZoom, window, cx| {
+                if let Some(viewer) = &this.image_viewer {
+                    viewer.update(cx, aera_agent_chat::ImageViewerModal::set_fit);
+                } else {
+                    this.reset_ui_zoom(Some(window), cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
                 this.toggle_global_search(window, cx);
             }))
@@ -2103,15 +2171,25 @@ impl Render for AeraApp {
             .child(self.render_toolbar(toolbar_left_inset, window, cx))
             .child(body)
             .when(self.project_popover.open, |root| {
-                root.child(self.render_project_popover(toolbar_left_inset, cx))
+                root.child(self.render_project_popover(
+                    toolbar_left_inset,
+                    toolbar_height(window),
+                    window,
+                    cx,
+                ))
             })
             .when(self.branch_popover.open, |root| {
-                root.child(self.render_branch_popover(toolbar_left_inset, cx))
+                root.child(self.render_branch_popover(
+                    toolbar_left_inset,
+                    toolbar_height(window),
+                    window,
+                    cx,
+                ))
             })
             .when(self.settings_ui.popup_open, |root| {
                 root.child(self.render_settings_popup(
                     toolbar_left_inset,
-                    TOOLBAR_HEIGHT,
+                    toolbar_height(window),
                     window,
                     cx,
                 ))

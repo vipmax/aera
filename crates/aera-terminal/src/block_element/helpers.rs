@@ -1,16 +1,17 @@
 use super::{
-    App, BODY_PAD_TOP, BlockLine, BlockRange, BlockStatus, BlockTerminalSession, Bounds,
-    ContentMask, FONT_SIZE, HEADER_HEIGHT, HORIZONTAL_PAD, HeaderButtonKind, PathBuilder, Pixels,
-    Point, Range, ShapedLine, SharedString, TERM_FONT, TerminalBlock, TerminalColor,
-    TerminalInlineQuoteSlot, TerminalPoint, TerminalShapeCache, TerminalTheme, TextAlign, TextRun,
-    Window, collapse_btn_bounds, copy_btn_bounds, fill, font, line_idx_for_body_y, paint_chevron,
-    point, px, size,
+    App, BODY_PAD_TOP, BlockFontMetrics, BlockLine, BlockRange, BlockStatus, BlockTerminalSession,
+    Bounds, ContentMask, HORIZONTAL_PAD, HeaderButtonKind, PathBuilder, Pixels, Point, Range,
+    ShapedLine, SharedString, TERM_FONT, TerminalBlock, TerminalColor, TerminalInlineQuoteSlot,
+    TerminalPoint, TerminalShapeCache, TerminalTheme, TextAlign, TextRun, Window,
+    collapse_btn_bounds, copy_btn_bounds, fill, font, line_idx_for_body_y_with_metrics,
+    paint_chevron, point, px, size,
 };
 
 pub(super) fn shape_terminal_line(
     line: &BlockLine,
     term_font: &gpui::Font,
     theme: &TerminalTheme,
+    font_size: f32,
     window: &mut Window,
 ) -> ShapedLine {
     if line.raw_text.is_empty() {
@@ -24,7 +25,7 @@ pub(super) fn shape_terminal_line(
         };
         return window.text_system().shape_line(
             SharedString::from(""),
-            px(FONT_SIZE),
+            px(font_size),
             &[run],
             None,
         );
@@ -41,7 +42,7 @@ pub(super) fn shape_terminal_line(
         };
         return window.text_system().shape_line(
             SharedString::from(line.raw_text.clone()),
-            px(FONT_SIZE),
+            px(font_size),
             &[run],
             None,
         );
@@ -90,34 +91,37 @@ pub(super) fn shape_terminal_line(
 
     window.text_system().shape_line(
         SharedString::from(line.raw_text.clone()),
-        px(FONT_SIZE),
+        px(font_size),
         &runs,
         None,
     )
 }
 
 pub(super) fn paint_copy_icon(origin: Point<Pixels>, color: gpui::Hsla, window: &mut Window) {
-    // Two overlapping 7x8 squares inside the 20x20 copy button.
-    let mut front = PathBuilder::stroke(px(1.2));
-    let fx = origin.x + px(5.0);
-    let fy = origin.y + px(7.0);
+    // Two overlapping 7x8 squares centered inside the 20x20 copy button.
+    let s = aera_ui::icon_scale().clamp(0.6, 1.6);
+    let cx = origin.x + px(10.0);
+    let cy = origin.y + px(10.0);
+    let mut front = PathBuilder::stroke(px(1.2 * s));
+    let fx = cx - px(5.0 * s);
+    let fy = cy - px(3.0 * s);
     front.move_to(point(fx, fy));
-    front.line_to(point(fx + px(6.5), fy));
-    front.line_to(point(fx + px(6.5), fy + px(7.5)));
-    front.line_to(point(fx, fy + px(7.5)));
+    front.line_to(point(fx + px(6.5 * s), fy));
+    front.line_to(point(fx + px(6.5 * s), fy + px(7.5 * s)));
+    front.line_to(point(fx, fy + px(7.5 * s)));
     front.close();
     if let Ok(path) = front.build() {
         window.paint_path(path, color);
     }
 
-    let mut back = PathBuilder::stroke(px(1.2));
-    let bx = origin.x + px(7.5);
-    let by = origin.y + px(4.5);
-    back.move_to(point(bx, by + px(2.0)));
+    let mut back = PathBuilder::stroke(px(1.2 * s));
+    let bx = cx - px(2.5 * s);
+    let by = cy - px(5.5 * s);
+    back.move_to(point(bx, by + px(2.0 * s)));
     back.line_to(point(bx, by));
-    back.line_to(point(bx + px(6.5), by));
-    back.line_to(point(bx + px(6.5), by + px(7.5)));
-    back.line_to(point(bx + px(4.5), by + px(7.5)));
+    back.line_to(point(bx + px(6.5 * s), by));
+    back.line_to(point(bx + px(6.5 * s), by + px(7.5 * s)));
+    back.line_to(point(bx + px(4.5 * s), by + px(7.5 * s)));
     if let Ok(path) = back.build() {
         window.paint_path(path, color);
     }
@@ -165,6 +169,7 @@ pub(super) fn prepare_header(
     term_font: &gpui::Font,
     ui_font: &gpui::Font,
     theme: &TerminalTheme,
+    metrics: BlockFontMetrics,
     window: &mut Window,
 ) -> PreparedHeader {
     let mut folder_color: gpui::Hsla = theme.accent.into();
@@ -180,7 +185,7 @@ pub(super) fn prepare_header(
     };
     let folder_shaped = window.text_system().shape_line(
         SharedString::from(folder_name),
-        px(FONT_SIZE),
+        px(metrics.font_size),
         &[folder_run],
         None,
     );
@@ -198,7 +203,7 @@ pub(super) fn prepare_header(
     };
     let cmd_shaped = window.text_system().shape_line(
         SharedString::from(cmd_text),
-        px(FONT_SIZE),
+        px(metrics.font_size),
         &[cmd_run],
         None,
     );
@@ -232,7 +237,7 @@ pub(super) fn prepare_header(
     };
     let status_shaped = window.text_system().shape_line(
         SharedString::from(status_label),
-        px(11.0),
+        px(metrics.status_font_size),
         &[status_run],
         None,
     );
@@ -254,10 +259,11 @@ pub(super) fn paint_header(
     ph: &PreparedHeader,
     bounds: Bounds<Pixels>,
     theme: &TerminalTheme,
+    metrics: BlockFontMetrics,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let header_h = px(HEADER_HEIGHT);
+    let header_h = px(metrics.header_height);
     let h_bounds = Bounds::new(
         point(bounds.origin.x, ph.y_top),
         size(bounds.size.width, header_h),
@@ -294,11 +300,12 @@ pub(super) fn paint_header(
     copy_color.a *= ph.text_alpha;
     paint_copy_icon(cp_bounds.origin, copy_color, window);
 
+    let status_line_h = (metrics.status_font_size * 1.28).round().max(12.0);
     let status_x = cp_bounds.origin.x - px(8.0) - ph.status_shaped.width;
-    let status_y = ph.y_top + px((HEADER_HEIGHT - 14.0) * 0.5);
+    let status_y = ph.y_top + px(((metrics.header_height - status_line_h) * 0.5).max(0.0));
     let _ = ph.status_shaped.paint(
         point(status_x, status_y),
-        px(14.0),
+        px(status_line_h),
         TextAlign::Left,
         None,
         window,
@@ -308,7 +315,7 @@ pub(super) fn paint_header(
     let mut left_limit_x = status_x - px(8.0);
     if ph.is_running {
         let dot_x = status_x - px(11.5);
-        let dot_y = ph.y_top + px((HEADER_HEIGHT - 5.5) * 0.5);
+        let dot_y = ph.y_top + px(((metrics.header_height - 5.5) * 0.5).max(0.0));
         let mut dot_color: gpui::Hsla = theme.accent.into();
         dot_color.a *= ph.text_alpha;
         window.paint_quad(fill(
@@ -319,11 +326,12 @@ pub(super) fn paint_header(
     }
 
     // Folder + command on the left
+    let text_line_h = (metrics.font_size * 1.34).round().max(14.0);
     let folder_x = bounds.origin.x + px(34.0);
-    let text_y = ph.y_top + px((HEADER_HEIGHT - 16.0) * 0.5);
+    let text_y = ph.y_top + px(((metrics.header_height - text_line_h) * 0.5).max(0.0));
     let _ = ph.folder_shaped.paint(
         point(folder_x, text_y),
-        px(16.0),
+        px(text_line_h),
         TextAlign::Left,
         None,
         window,
@@ -339,7 +347,7 @@ pub(super) fn paint_header(
         window.with_content_mask(Some(cmd_mask), |window| {
             let _ = ph.cmd_shaped.paint(
                 point(cmd_x, text_y),
-                px(16.0),
+                px(text_line_h),
                 TextAlign::Left,
                 None,
                 window,
@@ -366,6 +374,7 @@ pub(super) fn hit_test_terminal_position(
     current_scroll_x: f64,
     cache: &mut TerminalShapeCache,
     theme: &TerminalTheme,
+    metrics: BlockFontMetrics,
     window: &mut Window,
     prefer_down: bool,
 ) -> Option<TerminalPoint> {
@@ -400,11 +409,11 @@ pub(super) fn hit_test_terminal_position(
 
     let range = &ranges[range_idx];
     let block = session.blocks.get(range.block_idx)?;
-    let lines_y_start = range.y_start + f64::from(HEADER_HEIGHT + BODY_PAD_TOP);
+    let lines_y_start = range.y_start + f64::from(metrics.header_height + BODY_PAD_TOP);
     let line_idx = if rel_y < lines_y_start {
         0
     } else {
-        line_idx_for_body_y(block, rel_y - lines_y_start, slots)
+        line_idx_for_body_y_with_metrics(block, rel_y - lines_y_start, slots, metrics)
     };
 
     let line = &block.lines[line_idx];
@@ -414,8 +423,9 @@ pub(super) fn hit_test_terminal_position(
     let col = if let Some(shaped) = cache.get(block.id, line_idx, block.version, theme.is_dark) {
         shaped.closest_index_for_x(rel_x)
     } else {
-        let term_font = font(TERM_FONT);
-        let shaped = shape_terminal_line(line, &term_font, theme, window);
+        let mut term_font = font(TERM_FONT);
+        term_font.weight = metrics.font_weight;
+        let shaped = shape_terminal_line(line, &term_font, theme, metrics.font_size, window);
         let col = shaped.closest_index_for_x(rel_x);
         cache.insert(block.id, line_idx, block.version, theme.is_dark, shaped);
         col

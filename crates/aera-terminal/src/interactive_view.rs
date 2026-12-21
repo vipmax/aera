@@ -11,9 +11,10 @@ use crate::screen::{MouseTrackingMode, TerminalCell, TerminalScreen};
 use crate::vt_input::TermMouseButton;
 use gpui::{
     BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges,
-    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent, ShapedLine,
-    SharedString, Styled, TextAlign, TextRun, Window, canvas, div, fill, point, px, quad, size,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent,
+    ShapedLine, SharedString, Styled, TextAlign, TextRun, Window, canvas, div, fill, point, px,
+    quad, size,
 };
 
 /// Selection coordinates in global line-index + column space.
@@ -43,6 +44,7 @@ pub struct InteractiveState {
     pub is_selecting: bool,
     pub last_bounds: Bounds<Pixels>,
     pub font_size: f32,
+    pub font_weight: FontWeight,
     pub pressed_button: Option<TermMouseButton>,
     pub scroll_remainder_px: f32,
     pub row_shape_cache: RowShapeCache,
@@ -57,6 +59,7 @@ impl Default for InteractiveState {
             is_selecting: false,
             last_bounds: Bounds::default(),
             font_size: 12.0,
+            font_weight: FontWeight::NORMAL,
             pressed_button: None,
             scroll_remainder_px: 0.0,
             row_shape_cache: Rc::new(RefCell::new(Vec::new())),
@@ -204,7 +207,8 @@ pub fn render_interactive_terminal<V: 'static>(
     };
     let scroll_offset = state.scroll_offset;
     let line_height_f = line_height;
-    let term_font = aera_ui::monospace_font();
+    let mut term_font = aera_ui::monospace_font();
+    term_font.weight = state.font_weight;
     let mut paint_rows: Vec<(Option<usize>, Option<char>)> = Vec::with_capacity(visible_rows);
     {
         let mut cache = state.row_shape_cache.borrow_mut();
@@ -227,8 +231,14 @@ pub fn render_interactive_terminal<V: 'static>(
             });
             paint_rows.push((row_cursor_col, cursor_char));
 
-            let row_hash =
-                row_render_hash(cells_opt, global_line, selection, theme.is_dark, font_size);
+            let row_hash = row_render_hash(
+                cells_opt,
+                global_line,
+                selection,
+                theme.is_dark,
+                font_size,
+                state.font_weight,
+            );
             let is_hit = cache[row_idx]
                 .as_ref()
                 .is_some_and(|entry| entry.hash == row_hash);
@@ -447,6 +457,7 @@ fn row_render_hash(
     selection: Option<(GridPoint, GridPoint)>,
     is_dark: bool,
     font_size: f32,
+    font_weight: FontWeight,
 ) -> u64 {
     let Some(cells) = cells_opt else {
         return 0;
@@ -454,6 +465,7 @@ fn row_render_hash(
     let mut hasher = DefaultHasher::new();
     is_dark.hash(&mut hasher);
     font_size.to_bits().hash(&mut hasher);
+    font_weight.0.to_bits().hash(&mut hasher);
     let sel_cols = selection_cols_for_line(global_line, cells.len(), selection);
     sel_cols.hash(&mut hasher);
 

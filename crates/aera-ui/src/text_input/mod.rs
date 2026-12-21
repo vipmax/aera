@@ -1288,7 +1288,13 @@ impl TextInput {
 
     #[inline]
     fn effective_line_height(&self) -> Pixels {
-        px(if self.compact { 18. } else { 20. })
+        self.segment_layout
+            .as_ref()
+            .filter(|s| s.line_height > px(0.))
+            .map_or_else(
+                || px(if self.compact { 18. } else { 20. }),
+                |s| s.line_height,
+            )
     }
 
     /// Returns the cached prepainted text segment layout, if available.
@@ -1903,8 +1909,8 @@ impl Render for TextInput {
             .pt(px(top_pad))
             .pb(px(if self.compact { 1. } else { 6. }))
             .px(px(if self.compact { 2. } else { 6. }))
-            .text_size(px(if self.compact { 12. } else { 13.5 }))
-            .line_height(self.effective_line_height())
+            .text_size(crate::rem_px(if self.compact { 12. } else { 13.5 }))
+            .line_height(crate::rem_px(if self.compact { 18. } else { 20. }))
             .child(PlainTextElement {
                 input: cx.entity().clone(),
                 shape_cache: self.shape_cache.clone(),

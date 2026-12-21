@@ -227,13 +227,13 @@ impl AeraApp {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(aera_ui::rem_px(11.0))
                                     .text_color(theme.gutter_foreground)
                                     .child("Read-Only"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(aera_ui::rem_px(11.5))
                                     .text_color(theme.gutter_foreground)
                                     .child("×"),
                             ),
@@ -370,13 +370,13 @@ impl AeraApp {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(aera_ui::rem_px(11.0))
                                     .text_color(theme.gutter_foreground)
                                     .child("Read-Only"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(aera_ui::rem_px(11.5))
                                     .text_color(theme.gutter_foreground)
                                     .child("×"),
                             ),

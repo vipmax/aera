@@ -477,7 +477,7 @@ impl AeraApp {
             .gap_2()
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(aera_ui::rem_px(11.0))
                     .text_color(theme.gutter_foreground.alpha(0.8))
                     .when(commit_count > 0, |el| el.child(commit_count.to_string())),
             )

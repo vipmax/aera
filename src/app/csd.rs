@@ -8,7 +8,7 @@ use gpui::{
     transparent_black,
 };
 
-use crate::icons::{Icon, render_icon};
+use crate::icons::{Icon, render_icon_fixed};
 use crate::theme::Theme;
 
 pub(super) const CSD_SHADOW_PX: f32 = 12.0;
@@ -257,7 +257,7 @@ fn render_linux_window_button(
                 WindowButton::Close => window.remove_window(),
             }
         })
-        .child(render_icon(icon, 14.0, icon_color))
+        .child(render_icon_fixed(icon, 14.0, icon_color))
         .into_any_element()
 }
 

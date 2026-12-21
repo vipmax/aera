@@ -174,7 +174,7 @@ impl ChatView {
         aura_id: impl Into<gpui::SharedString>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let av = self.avatars.size;
+        let av = self.effective_avatar_size();
         let avatar_content: AnyElement = match role {
             AuthorRole::User => match &self.avatars.user_avatar {
                 Some(img_src) => img(img_src.clone())
@@ -275,17 +275,18 @@ impl ChatView {
         text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let av = self.avatars.size;
+        let av = self.effective_avatar_size();
+        let text_scale = self.theme.text_scale();
         let text_pl = av + 14.0;
         let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
         let show_inline_avatar =
             allow_inline_avatar && item.is_first_in_turn && !hide_inline_avatar;
         // Center the first line vertically against the avatar (center at av / 2).
-        let text_top = (av * 0.5 - 10.0).max(0.0);
+        let text_top = (av * 0.5 - 10.0 * text_scale).max(0.0);
         let item_kind = item.kind();
         let body_top_pad = if item.is_first_in_turn {
             match item_kind {
-                BlockKind::Heading => px((av * 0.5 - 11.0).max(0.0)),
+                BlockKind::Heading => px((av * 0.5 - 11.0 * text_scale).max(0.0)),
                 BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought => {
                     px((text_top - 2.0).max(0.0))
                 }
@@ -359,7 +360,8 @@ impl ChatView {
             BlockKind::Loading => synced_pulse_element(
                 ("agent-loading-pulse", item.id),
                 div()
-                    .text_size(px(13.5))
+                    .text_size(self.theme.scaled_px(13.5))
+                    .font_weight(self.theme.font_weight)
                     .text_color(self.theme.muted)
                     .child(if self.acp.cancel_cleanup_task.is_some() {
                         "Stopping..."
@@ -749,9 +751,19 @@ impl ChatView {
                 prev.turn_id == item.turn_id && prev.kind() == BlockKind::ThematicBreak
             });
         let (text_size, line_h, weight, base_color) = if is_heading {
-            (px(15.5), px(22.), FontWeight::SEMIBOLD, self.theme.fg)
+            (
+                self.theme.scaled_px(15.5),
+                self.theme.scaled_px(22.),
+                self.theme.bold_weight(),
+                self.theme.fg,
+            )
         } else {
-            (px(13.5), px(20.), FontWeight::NORMAL, self.theme.text)
+            (
+                self.theme.scaled_px(13.5),
+                self.theme.scaled_px(20.),
+                self.theme.font_weight,
+                self.theme.text,
+            )
         };
         let allow_incomplete_links = self.model.is_streaming && idx + 1 == self.model.items.len();
         let rendered = self.cached_text_render(
@@ -933,8 +945,9 @@ impl ChatView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.))
-                    .line_height(px(19.5))
+                    .text_size(t.scaled_px(13.))
+                    .line_height(t.scaled_px(19.5))
+                    .font_weight(t.font_weight)
                     .text_color(t.muted)
                     .child(quote_content),
             )
@@ -1043,7 +1056,7 @@ impl ChatView {
                             .child(
                                 svg()
                                     .data(COPY_SVG)
-                                    .size(px(13.))
+                                    .size(aera_ui::icon_px(13.))
                                     .text_color(t.muted)
                                     .group_hover("copy-code-btn", move |s| s.text_color(accent)),
                             )
@@ -1062,8 +1075,9 @@ impl ChatView {
                 div()
                     .w_full()
                     .font(aera_ui::monospace_font())
-                    .text_size(px(12.5))
-                    .line_height(px(18.))
+                    .text_size(t.scaled_px(12.5))
+                    .line_height(t.scaled_px(18.))
+                    .font_weight(t.font_weight)
                     .text_color(t.text)
                     .child(selectable),
             );
@@ -1190,12 +1204,12 @@ impl ChatView {
                     .when(align == crate::markdown::TableAlign::Right, |d| {
                         d.items_end()
                     })
-                    .text_size(px(13.))
-                    .line_height(px(18.5))
+                    .text_size(t.scaled_px(13.))
+                    .line_height(t.scaled_px(18.5))
                     .font_weight(if is_header {
-                        FontWeight::SEMIBOLD
+                        t.bold_weight()
                     } else {
-                        FontWeight::NORMAL
+                        t.font_weight
                     })
                     .text_color(if is_header { t.fg } else { t.text })
                     .child(inner)

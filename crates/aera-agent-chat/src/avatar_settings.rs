@@ -768,7 +768,7 @@ impl ChatView {
                 .px(px(8.))
                 .rounded(px(6.))
                 .text_center()
-                .text_size(px(11.5))
+                .text_size(aera_ui::rem_px(11.5))
                 .font_weight(if is_active {
                     gpui::FontWeight::SEMIBOLD
                 } else {
@@ -961,7 +961,7 @@ impl ChatView {
                                                 .bg(theme.control)
                                                 .hover(|s| s.bg(theme.hover))
                                                 .cursor(CursorStyle::PointingHand)
-                                                .text_size(px(12.))
+                                                .text_size(aera_ui::rem_px(12.))
                                                 .text_color(theme.fg)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.close_avatar_popover_with_window(
@@ -980,7 +980,7 @@ impl ChatView {
                                                 .bg(theme.accent)
                                                 .hover(|s| s.bg(theme.accent_hover))
                                                 .cursor(CursorStyle::PointingHand)
-                                                .text_size(px(12.))
+                                                .text_size(aera_ui::rem_px(12.))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme.accent_fg)
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1039,7 +1039,7 @@ impl ChatView {
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(aera_ui::rem_px(11.5))
                         .text_color(theme.muted)
                         .child("Agent Profile:"),
                 )
@@ -1070,12 +1070,17 @@ impl ChatView {
                         }))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(aera_ui::rem_px(11.5))
                                 .text_color(theme.fg)
                                 .truncate()
                                 .child(selected_label),
                         )
-                        .child(div().text_size(px(10.)).text_color(theme.muted).child("▾")),
+                        .child(
+                            div()
+                                .text_size(aera_ui::rem_px(10.))
+                                .text_color(theme.muted)
+                                .child("▾"),
+                        ),
                 )
                 .when(pop.show_profile_menu, |d| {
                     let items: Vec<_> = self
@@ -1100,7 +1105,7 @@ impl ChatView {
                                 })
                                 .hover(|s| s.bg(theme.hover))
                                 .cursor(CursorStyle::PointingHand)
-                                .text_size(px(11.5))
+                                .text_size(aera_ui::rem_px(11.5))
                                 .when(is_all_row, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                                 .text_color(if is_sel { theme.accent } else { theme.fg })
                                 .truncate()
@@ -1318,7 +1323,7 @@ impl ChatView {
                             .w(px(20.))
                             .text_center()
                             .cursor(CursorStyle::PointingHand)
-                            .text_size(px(14.))
+                            .text_size(aera_ui::rem_px(14.))
                             .text_color(theme.muted)
                             .hover(|s| s.text_color(theme.fg))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1420,7 +1425,7 @@ impl ChatView {
                             .w(px(20.))
                             .text_center()
                             .cursor(CursorStyle::PointingHand)
-                            .text_size(px(14.))
+                            .text_size(aera_ui::rem_px(14.))
                             .text_color(theme.muted)
                             .hover(|s| s.text_color(theme.fg))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1446,7 +1451,7 @@ impl ChatView {
                         div()
                             .w(px(36.))
                             .text_right()
-                            .text_size(px(11.))
+                            .text_size(aera_ui::rem_px(11.))
                             .text_color(theme.muted)
                             .child(format!("{zoom_pct}%")),
                     ),
@@ -1469,7 +1474,7 @@ impl ChatView {
                             .bg(theme.control)
                             .hover(|s| s.bg(theme.hover))
                             .cursor(CursorStyle::PointingHand)
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(theme.fg)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.choose_avatar_image(cx);
@@ -1485,7 +1490,7 @@ impl ChatView {
                             .bg(theme.control)
                             .hover(|s| s.bg(theme.hover))
                             .cursor(CursorStyle::PointingHand)
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(theme.fg)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(p) = &mut this.avatars.popover {
@@ -1508,7 +1513,7 @@ impl ChatView {
                             .rounded(px(6.))
                             .hover(|s| s.bg(theme.hover).text_color(theme.fg))
                             .cursor(CursorStyle::PointingHand)
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(theme.muted)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(p) = &mut this.avatars.popover {
@@ -1560,7 +1565,7 @@ impl ChatView {
                     .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(aera_ui::rem_px(10.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.dim)
                             .child("LIVE CHAT PREVIEW"),
@@ -1600,7 +1605,7 @@ impl ChatView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(aera_ui::rem_px(12.))
                                             .text_color(theme.fg)
                                             .child("User message appearance"),
                                     ),
@@ -1633,7 +1638,7 @@ impl ChatView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(aera_ui::rem_px(12.))
                                             .text_color(theme.text)
                                             .truncate()
                                             .child(format!(
@@ -1653,7 +1658,7 @@ impl ChatView {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(theme.muted)
                             .child("Avatar Size:"),
                     )
@@ -1724,7 +1729,7 @@ impl ChatView {
                         div()
                             .w(px(38.))
                             .text_right()
-                            .text_size(px(11.5))
+                            .text_size(aera_ui::rem_px(11.5))
                             .text_color(theme.fg)
                             .child(format!("{} px", size as u32)),
                     ),
@@ -1738,7 +1743,7 @@ impl ChatView {
                         .rounded(px(5.))
                         .hover(|s| s.bg(theme.hover).text_color(theme.fg))
                         .cursor(CursorStyle::PointingHand)
-                        .text_size(px(11.))
+                        .text_size(aera_ui::rem_px(11.))
                         .text_color(theme.muted)
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.avatars.popover {

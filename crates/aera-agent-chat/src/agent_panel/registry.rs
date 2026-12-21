@@ -192,7 +192,7 @@ impl AgentPanel {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(aera_ui::rem_px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
                                     .child("Agents"),
@@ -210,7 +210,7 @@ impl AgentPanel {
                                     })
                                     .hover(move |s| s.bg(hover_bg))
                                     .cursor(CursorStyle::PointingHand)
-                                    .text_size(px(11.))
+                                    .text_size(aera_ui::rem_px(11.))
                                     .text_color(if installed_only {
                                         theme.accent
                                     } else {
@@ -257,7 +257,7 @@ impl AgentPanel {
                                     .child(
                                         svg()
                                             .data(SEARCH_ICON_SVG)
-                                            .size(px(14.))
+                                            .size(aera_ui::icon_px(14.))
                                             .flex_shrink_0()
                                             .text_color(if search_open {
                                                 theme.accent
@@ -291,7 +291,7 @@ impl AgentPanel {
                                     .child(
                                         svg()
                                             .data(REFRESH_ICON_SVG)
-                                            .size(px(14.))
+                                            .size(aera_ui::icon_px(14.))
                                             .flex_shrink_0()
                                             .text_color(theme.muted)
                                             .opacity(if is_loading { 0.4 } else { 1.0 }),
@@ -328,7 +328,7 @@ impl AgentPanel {
                                 .child(
                                     svg()
                                         .data(SEARCH_ICON_SVG)
-                                        .size(px(13.))
+                                        .size(aera_ui::icon_px(13.))
                                         .flex_shrink_0()
                                         .text_color(theme.muted),
                                 )
@@ -345,7 +345,7 @@ impl AgentPanel {
                         .bg(theme.danger_bg)
                         .border_b_1()
                         .border_color(theme.danger_border)
-                        .text_size(px(11.5))
+                        .text_size(aera_ui::rem_px(11.5))
                         .text_color(theme.danger)
                         .child(SharedString::from(err)),
                 )
@@ -376,7 +376,7 @@ impl AgentPanel {
                                         .w_full()
                                         .py(px(28.))
                                         .text_center()
-                                        .text_size(px(12.))
+                                        .text_size(aera_ui::rem_px(12.))
                                         .text_color(theme.muted)
                                         .child("No ACP agents found."),
                                 )
@@ -439,8 +439,7 @@ impl AgentPanel {
                                                             d.child(
                                                                 svg()
                                                                     .external_path(path)
-                                                                    .w(px(16.))
-                                                                    .h(px(16.))
+                                                                    .size(aera_ui::icon_px(16.))
                                                                     .text_color(theme.muted),
                                                             )
                                                         } else {
@@ -450,7 +449,7 @@ impl AgentPanel {
                                                                     |c| c.to_uppercase().to_string(),
                                                                 ),
                                                             );
-                                                            d.text_size(px(12.5))
+                                                            d.text_size(aera_ui::rem_px(12.5))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(theme.muted)
                                                                 .child(monogram)
@@ -459,7 +458,7 @@ impl AgentPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
+                                                    .text_size(aera_ui::rem_px(13.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.fg)
                                                     .truncate()
@@ -471,7 +470,7 @@ impl AgentPanel {
                                                     .py(px(1.))
                                                     .rounded(px(4.))
                                                     .bg(theme.control)
-                                                    .text_size(px(10.5))
+                                                    .text_size(aera_ui::rem_px(10.5))
                                                     .text_color(theme.muted)
                                                     .flex_shrink_0()
                                                     .child(version),
@@ -482,7 +481,7 @@ impl AgentPanel {
                                                     .py(px(1.))
                                                     .rounded(px(4.))
                                                     .bg(theme.control)
-                                                    .text_size(px(10.5))
+                                                    .text_size(aera_ui::rem_px(10.5))
                                                     .text_color(theme.dim)
                                                     .flex_shrink_0()
                                                     .child(dist_label),
@@ -502,7 +501,7 @@ impl AgentPanel {
                                                     .items_center()
                                                     .flex_wrap()
                                                     .gap(px(8.))
-                                                    .text_size(px(11.))
+                                                    .text_size(aera_ui::rem_px(11.))
                                                     .text_color(theme.dim)
                                                     .child(provider)
                                                     .when_some(repo_url, |d, url| {
@@ -557,7 +556,7 @@ impl AgentPanel {
                                                                     .rounded(px(6.))
                                                                     .bg(theme.control)
                                                                     .text_color(theme.accent)
-                                                                    .text_size(px(11.))
+                                                                    .text_size(aera_ui::rem_px(11.))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .child("Updating…"),
                                                             )
@@ -580,7 +579,7 @@ impl AgentPanel {
                                                                             s.bg(hover_bg)
                                                                         })
                                                                         .text_color(theme.accent)
-                                                                        .text_size(px(11.5))
+                                                                        .text_size(aera_ui::rem_px(11.5))
                                                                         .font_weight(
                                                                             FontWeight::MEDIUM,
                                                                         )
@@ -618,7 +617,7 @@ impl AgentPanel {
                                                                 .rounded(px(6.))
                                                                 .bg(theme.accent)
                                                                 .text_color(theme.accent_fg)
-                                                                .text_size(px(11.5))
+                                                                .text_size(aera_ui::rem_px(11.5))
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .cursor(CursorStyle::PointingHand)
                                                                 .on_click(cx.listener(
@@ -649,7 +648,7 @@ impl AgentPanel {
                                                                 .bg(theme.control)
                                                                 .hover(move |s| s.bg(hover_bg))
                                                                 .text_color(theme.muted)
-                                                                .text_size(px(11.5))
+                                                                .text_size(aera_ui::rem_px(11.5))
                                                                 .cursor(CursorStyle::PointingHand)
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
@@ -683,7 +682,7 @@ impl AgentPanel {
                                                                     .bg(theme.control)
                                                                     .hover(move |s| s.bg(hover_bg))
                                                                     .text_color(theme.fg)
-                                                                    .text_size(px(11.5))
+                                                                    .text_size(aera_ui::rem_px(11.5))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .cursor(
                                                                         CursorStyle::PointingHand,
@@ -719,7 +718,7 @@ impl AgentPanel {
                                                         ));
                                                         d.child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .text_size(aera_ui::rem_px(11.))
                                                                 .text_color(theme.accent)
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .child(pct),
@@ -733,7 +732,7 @@ impl AgentPanel {
                                                                 .bg(theme.control)
                                                                 .hover(move |s| s.bg(hover_bg))
                                                                 .text_color(theme.muted)
-                                                                .text_size(px(11.5))
+                                                                .text_size(aera_ui::rem_px(11.5))
                                                                 .cursor(CursorStyle::PointingHand)
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
@@ -759,7 +758,7 @@ impl AgentPanel {
                                                                 .rounded(px(6.))
                                                                 .bg(theme.control)
                                                                 .text_color(theme.dim)
-                                                                .text_size(px(11.))
+                                                                .text_size(aera_ui::rem_px(11.))
                                                                 .child("Unsupported"),
                                                         )
                                                     }),
@@ -767,7 +766,7 @@ impl AgentPanel {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(aera_ui::rem_px(11.5))
                                             .text_color(theme.muted)
                                             .child(desc),
                                     )

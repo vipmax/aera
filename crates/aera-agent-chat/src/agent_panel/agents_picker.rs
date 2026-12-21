@@ -63,18 +63,19 @@ impl AgentPanel {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.launch_acp_agent(&selected_for_launch, window, cx);
             }))
-            .child(
+            .child({
+                let card_av = (46. * theme.zoom()).round();
                 div()
-                    .w(px(46.))
-                    .h(px(46.))
+                    .w(px(card_av))
+                    .h(px(card_av))
                     .rounded_full()
                     .overflow_hidden()
                     .flex_shrink_0()
                     .bg(theme.control)
                     .child(crate::avatar_settings::render_agent_avatar(
-                        avatar, 46., &theme,
-                    )),
-            )
+                        avatar, card_av, &theme,
+                    ))
+            })
             .child(
                 div()
                     .flex_1()
@@ -86,7 +87,7 @@ impl AgentPanel {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(14.))
+                            .text_size(aera_ui::rem_px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.fg)
                             .text_center()
@@ -124,7 +125,7 @@ impl AgentPanel {
                                             .flex()
                                             .items_center()
                                             .gap(px(5.))
-                                            .text_size(px(11.5))
+                                            .text_size(aera_ui::rem_px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.muted)
                                             .child(
@@ -157,7 +158,7 @@ impl AgentPanel {
                                             .child(
                                                 svg()
                                                     .data(PERSON_CIRCLE_SVG)
-                                                    .size(px(12.))
+                                                    .size(aera_ui::icon_px(12.))
                                                     .flex_shrink_0()
                                                     .text_color(theme.muted),
                                             )
@@ -165,7 +166,7 @@ impl AgentPanel {
                                             .child(
                                                 svg()
                                                     .data(CHEVRON_DOWN_SVG)
-                                                    .size(px(10.))
+                                                    .size(aera_ui::icon_px(10.))
                                                     .flex_shrink_0()
                                                     .text_color(theme.muted),
                                             ),
@@ -187,7 +188,7 @@ impl AgentPanel {
                                             .flex()
                                             .items_center()
                                             .gap(px(4.))
-                                            .text_size(px(11.5))
+                                            .text_size(aera_ui::rem_px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(role_fg)
                                             .child(
@@ -220,17 +221,20 @@ impl AgentPanel {
                                             .child(
                                                 svg()
                                                     .data(ROLE_SPARKLE_SVG)
-                                                    .size(px(11.5))
+                                                    .size(aera_ui::icon_px(11.5))
                                                     .flex_shrink_0()
                                                     .text_color(role_fg),
                                             )
                                             .child(
-                                                div().max_w(px(130.)).truncate().child(role_label),
+                                                div()
+                                                    .max_w(aera_ui::rem_px(130.))
+                                                    .truncate()
+                                                    .child(role_label),
                                             )
                                             .child(
                                                 svg()
                                                     .data(CHEVRON_DOWN_SVG)
-                                                    .size(px(10.))
+                                                    .size(aera_ui::icon_px(10.))
                                                     .flex_shrink_0()
                                                     .text_color(role_fg),
                                             )
@@ -261,7 +265,7 @@ impl AgentPanel {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
-                                        .text_size(px(11.5))
+                                        .text_size(aera_ui::rem_px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.muted)
                                         .child(
@@ -290,17 +294,20 @@ impl AgentPanel {
                                         .child(
                                             svg()
                                                 .data(FOLDER_SVG)
-                                                .size(px(12.))
+                                                .size(aera_ui::icon_px(12.))
                                                 .flex_shrink_0()
                                                 .text_color(theme.muted),
                                         )
                                         .child(
-                                            div().max_w(px(140.)).truncate().child(project_label),
+                                            div()
+                                                .max_w(aera_ui::rem_px(140.))
+                                                .truncate()
+                                                .child(project_label),
                                         )
                                         .child(
                                             svg()
                                                 .data(CHEVRON_DOWN_SVG)
-                                                .size(px(10.))
+                                                .size(aera_ui::icon_px(10.))
                                                 .flex_shrink_0()
                                                 .text_color(theme.muted),
                                         ),
@@ -325,7 +332,7 @@ impl AgentPanel {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
-                                        .text_size(px(11.5))
+                                        .text_size(aera_ui::rem_px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(work_in_icon_color)
                                         .child(
@@ -353,7 +360,7 @@ impl AgentPanel {
                                         .child(
                                             svg()
                                                 .data(CHEVRON_DOWN_SVG)
-                                                .size(px(10.))
+                                                .size(aera_ui::icon_px(10.))
                                                 .flex_shrink_0()
                                                 .text_color(work_in_icon_color),
                                         ),
@@ -365,7 +372,7 @@ impl AgentPanel {
             )
             .child(
                 div()
-                    .w(px(46.))
+                    .w(aera_ui::rem_px(46.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -374,7 +381,7 @@ impl AgentPanel {
                     .child(
                         svg()
                             .data(CHEVRON_RIGHT_SVG)
-                            .size(px(13.))
+                            .size(aera_ui::icon_px(13.))
                             .flex_shrink_0()
                             .text_color(theme.dim),
                     ),
@@ -394,7 +401,7 @@ impl AgentPanel {
 
         let picker_column = div()
             .w_full()
-            .max_w(px(420.))
+            .max_w(aera_ui::rem_px(420.))
             .flex()
             .flex_col()
             .items_center()
@@ -409,14 +416,14 @@ impl AgentPanel {
                     .gap(px(5.))
                     .child(
                         div()
-                            .text_size(px(17.))
+                            .text_size(aera_ui::rem_px(17.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.fg)
                             .child("Choose an Agent"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(aera_ui::rem_px(12.))
                             .text_color(theme.muted)
                             .text_center()
                             .child(
@@ -527,7 +534,7 @@ impl AgentPanel {
                         div()
                             .id("empty-picker-scroll")
                             .w_full()
-                            .max_w(px(420.))
+                            .max_w(aera_ui::rem_px(420.))
                             .max_h_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.empty_picker_scroll)
@@ -550,7 +557,7 @@ impl AgentPanel {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(460.))
+                            .max_w(aera_ui::rem_px(460.))
                             .h_full()
                             .min_h_0()
                             .child(self.render_saved_sessions(cx)),

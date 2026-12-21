@@ -166,11 +166,13 @@ impl PromptInput {
 
     #[inline]
     pub(crate) fn effective_line_height(&self) -> Pixels {
-        px(if self.has_inline_line_height() {
-            self.inline_line_height
-        } else {
-            20.
-        })
+        if self.has_inline_line_height() {
+            return px(self.inline_line_height);
+        }
+        self.segment_layouts
+            .first()
+            .filter(|s| s.line_height > px(0.))
+            .map_or(px(20.), |s| s.line_height)
     }
 
     #[inline]
@@ -1575,7 +1577,6 @@ impl Render for PromptInput {
             self.context_menu = None;
         }
         let has_inline_lh = self.has_inline_line_height();
-        let line_height = self.effective_line_height();
         let top_pad = if self.top_padding.is_finite() {
             self.top_padding
         } else if has_inline_lh {
@@ -1585,6 +1586,23 @@ impl Render for PromptInput {
         } else {
             6.
         };
+        let (input_text_size, input_line_height, input_font_weight) =
+            cx.try_global::<ChatTheme>().map_or_else(
+                || {
+                    (
+                        px(if has_inline_lh { 12.5 } else { 13.5 }),
+                        px(20.),
+                        gpui::FontWeight::NORMAL,
+                    )
+                },
+                |t| {
+                    (
+                        t.scaled_px(if has_inline_lh { 12.5 } else { 13.5 }),
+                        t.scaled_px(20.),
+                        t.font_weight,
+                    )
+                },
+            );
         let root = div()
             .id("prompt-input")
             .relative()
@@ -1658,8 +1676,12 @@ impl Render for PromptInput {
             } else {
                 6.
             }))
-            .text_size(px(if has_inline_lh { 12.5 } else { 13.5 }))
-            .line_height(line_height)
+            .text_size(input_text_size)
+            .font_weight(input_font_weight)
+            .when(has_inline_lh, |d| {
+                d.line_height(px(self.inline_line_height))
+            })
+            .when(!has_inline_lh, |d| d.line_height(input_line_height))
             .flex()
             .flex_col()
             .gap(px(if has_inline_lh { 0. } else { 6. }))
