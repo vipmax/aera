@@ -33,7 +33,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       should_release: ${{ steps.meta.outputs.should_release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Resolve and verify version
         id: meta
         shell: bash
@@ -68,7 +68,7 @@ jobs:
     if: needs.meta.outputs.should_release == 'true'
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -89,7 +89,7 @@ jobs:
         run: just build-remote aarch64-apple-darwin dist
 
       - name: Upload macOS arm64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: |
@@ -104,7 +104,7 @@ jobs:
     if: needs.meta.outputs.should_release == 'true'
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -125,7 +125,7 @@ jobs:
         run: just build-remote x86_64-apple-darwin dist
 
       - name: Upload macOS x86_64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos-x86_64
           path: |
@@ -140,7 +140,7 @@ jobs:
     if: needs.meta.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -152,7 +152,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - uses: mlugg/setup-zig@v2
+      - name: Install Zig
+        run: |
+          python3 -m pip install --user --break-system-packages ziglang
+          python3 -m ziglang version
       - uses: taiki-e/install-action@just
       - uses: taiki-e/install-action@cargo-zigbuild
 
@@ -162,7 +165,7 @@ jobs:
           just build-remote aarch64-unknown-linux-musl dist
 
       - name: Upload Linux remote daemon artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-remote-linux
           path: dist/aera-remote-*-unknown-linux-musl*
@@ -174,7 +177,7 @@ jobs:
     if: needs.meta.outputs.should_release == 'true'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -207,7 +210,7 @@ jobs:
           Write-Host "Packaged $zipPath ($zipSizeMb MB; aera.exe $exeSizeMb MB)"
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: dist/Aera-${{ needs.meta.outputs.version }}-windows-*.zip
@@ -219,7 +222,7 @@ jobs:
     if: needs.meta.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux system libraries
         run: |
@@ -359,7 +362,7 @@ jobs:
           ls -lh "$bin" "$archive" "$deb"
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: |
@@ -383,31 +386,31 @@ jobs:
         run: rm -rf dist && mkdir -p dist
 
       - name: Download macOS arm64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-macos-arm64
           path: dist
 
       - name: Download macOS x86_64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-macos-x86_64
           path: dist
 
       - name: Download Linux remote daemon artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-remote-linux
           path: dist
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-windows
           path: dist
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-linux
           path: dist
@@ -442,7 +445,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}

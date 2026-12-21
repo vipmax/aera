@@ -19,7 +19,7 @@ jobs:
     name: macOS
     runs-on: [self-hosted, macOS, ARM64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure local Cargo target dir
         run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE%/*}/_cargo_target" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
@@ -38,7 +38,7 @@ jobs:
     name: Windows
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -68,14 +68,14 @@ jobs:
           }
       - name: Upload Windows test binary
         if: github.ref_name == 'windows' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aera-windows-x86_64
           path: dist/windows-test/aera.exe
           if-no-files-found: error
       - name: Upload GPUI D3D11 shaders
         if: github.ref_name == 'windows' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gpui-d3d11-shaders
           path: dist/gpui-d3d11-shaders/*.cso
@@ -85,7 +85,7 @@ jobs:
     name: Linux
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux system libraries
         run: |
           sudo apt-get update
@@ -126,7 +126,7 @@ jobs:
           ls -lh dist/linux-test/aera
       - name: Upload Linux test binary
         if: github.ref_name == 'linux' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aera-linux-x86_64
           path: dist/linux-test/aera
