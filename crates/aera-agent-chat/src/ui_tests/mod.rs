@@ -1,10 +1,12 @@
 mod acp_auth;
+mod elicitation;
 mod inline_quotes_chat;
 mod inline_quotes_external;
 mod input_selection;
 mod mermaid;
+mod permissions;
 mod prompt_input;
-mod queue_permissions;
+mod queue;
 mod row_cache;
 mod scrolling_layout;
 mod turn_diff_images;
