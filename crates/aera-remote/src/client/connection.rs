@@ -2232,7 +2232,7 @@ impl RemoteHostClient {
             }
 
             if forced_reconnect {
-                attempt = 0;
+                attempt = 1;
                 let _ = self.state_tx.send(ConnectionState::Reconnecting {
                     attempt: 1,
                     next_retry_ms: 0,

@@ -1444,8 +1444,8 @@ async fn e2e_remote_watcher_debounce_and_offline_reconnect_coalescing() {
         tmp.path(),
         "e2e-watch",
         ClientOptions {
-            initial_backoff: Duration::from_millis(700),
-            max_backoff: Duration::from_millis(700),
+            initial_backoff: Duration::from_millis(400),
+            max_backoff: Duration::from_millis(400),
             ..ClientOptions::default()
         },
     );
@@ -1458,7 +1458,7 @@ async fn e2e_remote_watcher_debounce_and_offline_reconnect_coalescing() {
     let (handle, ev_rx) = client.watch_start(&repo_str).await.expect("watch_start");
 
     // Give notify watcher a moment to arm, then burst 3 file writes inside debounce window
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
     std::fs::write(repo.join("a.txt"), "one\n").expect("write a");
     std::fs::write(repo.join("b.txt"), "two\n").expect("write b");
     std::fs::write(repo.join("a.txt"), "three\n").expect("write a2");
@@ -1489,16 +1489,16 @@ async fn e2e_remote_watcher_debounce_and_offline_reconnect_coalescing() {
     // Drain any trailing event before killing proxy
     while ev_rx.try_recv().is_ok() {}
 
-    // Kill proxy so client enters Reconnecting (700ms backoff), then edit files while daemon has 0 watch subscribers.
+    // Kill proxy so client enters Reconnecting (400ms backoff), then edit files while daemon has 0 watch subscribers.
     let proxy_pid = client.current_proxy_pid().expect("proxy pid");
     kill_pid(proxy_pid);
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     std::fs::write(repo.join("offline_a.txt"), "offline1\n").expect("offline a");
     std::fs::write(repo.join("offline_b.txt"), "offline2\n").expect("offline b");
 
-    // Wait for daemon notify debounce (~120ms) to mark offline_dirty strictly before 700ms backoff wakes up.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait for daemon notify debounce (~120ms) to mark offline_dirty strictly before 400ms backoff wakes up.
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     client
         .wait_connected(Duration::from_secs(5))
@@ -2283,8 +2283,13 @@ async fn e2e_blackholed_heartbeat_publishes_reconnecting_immediately_on_force_re
     let mut saw_degraded = false;
     let mut saw_reconnecting = false;
     while tokio::time::Instant::now() < deadline {
-        if state_rx.changed().await.is_err() {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
             break;
+        }
+        match tokio::time::timeout(rem, state_rx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => break,
         }
         match &*state_rx.borrow() {
             ConnectionState::Degraded { .. } => {

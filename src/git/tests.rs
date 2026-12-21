@@ -766,7 +766,7 @@ fn turn_diff_batch_check_rejects_invalid_shas_and_reads_large_blobs_across_chunk
     run(&["init"]);
 
     // Create 120 blobs (~5 KiB of stdin > 4 KiB chunk budget), with several > 64 KiB payloads.
-    let mut shas = Vec::with_capacity(120);
+    let mut names = String::new();
     let mut expected_sizes = Vec::with_capacity(120);
     for i in 0..120usize {
         let name = format!("f_{i}.txt");
@@ -777,9 +777,31 @@ fn turn_diff_batch_check_rejects_invalid_shas_and_reads_large_blobs_across_chunk
         };
         expected_sizes.push(body.len());
         std::fs::write(repo.join(&name), &body).expect("write");
-        let sha = run(&["hash-object", "-w", "--", &name]);
-        shas.push(sha);
+        names.push_str(&name);
+        names.push('\n');
     }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["hash-object", "-w", "--stdin-paths"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn git hash-object");
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(names.as_bytes()).expect("write paths");
+    }
+    let out = child.wait_with_output().expect("wait git hash-object");
+    assert!(out.status.success(), "git hash-object --stdin-paths failed");
+    let shas: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(shas.len(), 120);
 
     assert!(batch_check_objects_exist(
         &repo,
