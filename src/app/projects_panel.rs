@@ -2645,10 +2645,8 @@ impl AeraApp {
         let status_label = item.status.badge_label();
         let target = item.target.clone();
         let target_for_menu = item.target.clone();
-        let target_for_pin = item.target.clone();
         let title_for_menu = item.title.clone();
         let pin_key_for_menu = item.pin_key.clone();
-        let pin_key_for_btn = item.pin_key.clone();
         let is_pinned = item.is_pinned;
         let kind_for_open = Arc::clone(project_kind);
         let kind_for_menu = Arc::clone(project_kind);
@@ -2662,21 +2660,6 @@ impl AeraApp {
         } else {
             ("project-agent-row", row_id)
         };
-        let row_group_name: &'static str = if from_pinned_section {
-            "pinned-agent-row"
-        } else {
-            "project-agent-row"
-        };
-        let pin_btn_id = if from_pinned_section {
-            ("pinned-agent-pin", row_id)
-        } else {
-            ("project-agent-pin", row_id)
-        };
-        let pin_tooltip = if is_pinned {
-            "Unpin session"
-        } else {
-            "Pin session"
-        };
         let pinned_project_label = pinned_project_name.cloned();
 
         div()
@@ -2688,7 +2671,6 @@ impl AeraApp {
                     format!("project-agent-row-{row_id}")
                 }
             })
-            .group(row_group_name)
             .w_full()
             .pl(px(8.0))
             .pr(px(6.0))
@@ -2984,46 +2966,6 @@ impl AeraApp {
                             ),
                     )
                 },
-            )
-            .child(
-                div()
-                    .id(pin_btn_id)
-                    .debug_selector(move || {
-                        if from_pinned_section {
-                            format!("pinned-agent-pin-{row_id}")
-                        } else {
-                            format!("project-agent-pin-{row_id}")
-                        }
-                    })
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .flex_shrink_0()
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(if is_pinned { 0.65 } else { 0.0 })
-                    .group_hover(row_group_name, |s| s.opacity(1.0))
-                    .hover(|s| s.bg(theme.button_hover_bg()))
-                    .tooltip(move |_, cx| {
-                        IconTooltip::new(SharedString::from(pin_tooltip), theme, cx)
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_pin_project_session(&target_for_pin, &pin_key_for_btn, cx);
-                    }))
-                    .child(crate::icons::render_icon(
-                        Icon::Pin,
-                        11.5,
-                        if is_pinned {
-                            theme.accent
-                        } else {
-                            theme.gutter_foreground
-                        },
-                    )),
             )
     }
 

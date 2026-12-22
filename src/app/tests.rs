@@ -2396,16 +2396,34 @@ fn projects_panel_renders_pinned_section_above_projects_and_toggles_pin(
     assert!(cx.debug_bounds("projects-pinned-header").is_some());
     assert!(cx.debug_bounds("pinned-agent-row-0").is_none());
 
-    // Clicking again expands Pinned, and clicking the pin button unpins the session.
+    // Clicking again expands Pinned, and unpinning via context menu removes the session.
     cx.simulate_click(pinned_header.center(), Modifiers::default());
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
-    let unpin_btn = cx
-        .debug_bounds("pinned-agent-pin-0")
-        .expect("unpin button bounds");
-    cx.simulate_click(unpin_btn.center(), Modifiers::default());
+    assert!(cx.debug_bounds("pinned-agent-pin-0").is_none());
+    let pinned_row_0 = cx
+        .debug_bounds("pinned-agent-row-0")
+        .expect("pinned row bounds after expand");
+    cx.simulate_mouse_down(
+        pinned_row_0.center(),
+        gpui::MouseButton::Right,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        pinned_row_0.center(),
+        gpui::MouseButton::Right,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let unpin_item = cx
+        .debug_bounds("project-ctx-toggle-pin-session")
+        .expect("unpin menu item bounds");
+    cx.simulate_click(unpin_item.center(), Modifiers::default());
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
