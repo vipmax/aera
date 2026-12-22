@@ -337,6 +337,21 @@ impl Database {
         self.save_app_state("recent_project_mru", &json)
     }
 
+    /// Loads ordered pinned session IDs from `app_state`.
+    pub fn load_pinned_sessions(&self) -> Result<Vec<String>> {
+        let Some(raw) = self.load_app_state("pinned_sessions")? else {
+            return Ok(Vec::new());
+        };
+        Ok(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default())
+    }
+
+    /// Replaces the ordered pinned session IDs in `app_state`.
+    pub fn save_pinned_sessions(&mut self, ids: &[String]) -> Result<()> {
+        let json = serde_json::to_string(ids)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.save_app_state("pinned_sessions", &json)
+    }
+
     /// Loads the last opened project path, if any.
     pub fn load_current_project(&self) -> Result<Option<String>> {
         self.load_app_state("current_project")
@@ -797,6 +812,7 @@ pub struct StartupSnapshot {
     pub agent_settings: BTreeMap<String, String>,
     pub recent_projects: Vec<String>,
     pub recent_project_mru: Vec<String>,
+    pub pinned_sessions: Vec<String>,
     pub current_project: Option<String>,
     pub remote_hosts: Vec<RemoteHostRecord>,
     pub remote_projects: Vec<RemoteProjectRecord>,
@@ -842,6 +858,7 @@ enum DbCmd {
     },
     SaveRecentProjects(Vec<String>),
     SaveRecentProjectMru(Vec<String>),
+    SavePinnedSessions(Vec<String>),
     SaveCurrentProject(String),
     SaveWindowBounds(SavedWindowBounds),
     UpsertRemoteHost(RemoteHostRecord),
@@ -1128,6 +1145,11 @@ impl AppDatabase {
                                         db.load_recent_project_mru(),
                                     )
                                     .unwrap_or_default(),
+                                    pinned_sessions: log_db_err(
+                                        "load_pinned_sessions",
+                                        db.load_pinned_sessions(),
+                                    )
+                                    .unwrap_or_default(),
                                     current_project: log_db_err(
                                         "load_current_project",
                                         db.load_current_project(),
@@ -1169,6 +1191,9 @@ impl AppDatabase {
                                     "save_recent_project_mru",
                                     db.save_recent_project_mru(&keys),
                                 );
+                            }
+                            DbCmd::SavePinnedSessions(ids) => {
+                                log_db_err("save_pinned_sessions", db.save_pinned_sessions(&ids));
                             }
                             DbCmd::SaveCurrentProject(path) => {
                                 log_db_err("save_current_project", db.save_current_project(&path));
@@ -1253,6 +1278,10 @@ impl AppDatabase {
 
     pub fn save_recent_project_mru(&self, keys: Vec<String>) {
         let _ = self.enqueue(DbCmd::SaveRecentProjectMru(keys));
+    }
+
+    pub fn save_pinned_sessions(&self, ids: Vec<String>) {
+        let _ = self.enqueue(DbCmd::SavePinnedSessions(ids));
     }
 
     pub fn save_current_project(&self, path: String) {
@@ -2436,6 +2465,7 @@ mod tests {
             "remote://agy~/flow".to_string(),
             "/tmp/one".to_string(),
         ]);
+        db.save_pinned_sessions(vec!["sess-b".to_string(), "sess-a".to_string()]);
         db.save_current_project("/tmp/one".to_string());
         db.save_window_bounds(SavedWindowBounds {
             x: 10.0,
@@ -2460,6 +2490,7 @@ mod tests {
             snap.recent_project_mru,
             vec!["remote://agy~/flow", "/tmp/one"]
         );
+        assert_eq!(snap.pinned_sessions, vec!["sess-b", "sess-a"]);
         assert_eq!(snap.current_project.as_deref(), Some("/tmp/one"));
         assert!(snap.window_bounds.is_some());
     }

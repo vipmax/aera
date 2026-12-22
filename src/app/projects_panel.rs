@@ -37,6 +37,9 @@ pub(crate) enum ProjectContextMenuTarget {
     Session {
         target: ProjectAgentTarget,
         current_title: SharedString,
+        pin_key: SharedString,
+        is_pinned: bool,
+        in_pinned: bool,
     },
 }
 
@@ -66,6 +69,7 @@ pub(crate) struct ProjectsTreeCacheKey {
 pub(crate) struct ProjectsTreeCache {
     pub(crate) key: ProjectsTreeCacheKey,
     pub(crate) total_projects: usize,
+    pub(crate) pinned: Vec<PinnedAgentEntry>,
     pub(crate) groups: Vec<ProjectTreeGroup>,
     pub(crate) subtitle_minute_bucket: i64,
 }
@@ -74,6 +78,8 @@ pub(crate) struct ProjectsPanelState {
     pub(crate) search_open: bool,
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) collapsed_projects: HashSet<String>,
+    pub(crate) pinned_sessions: Vec<String>,
+    pub(crate) pinned_collapsed: bool,
     pub(crate) saved_limits: HashMap<String, usize>,
     pub(crate) saved_sessions_cache: Vec<SavedAgentSession>,
     pub(crate) saved_sessions_loaded: bool,
@@ -86,17 +92,31 @@ pub(crate) struct ProjectsPanelState {
     pub(crate) tree_cache: Option<ProjectsTreeCache>,
     pub(crate) context_menu: Option<ProjectSessionContextMenu>,
     pub(crate) renaming_target: Option<ProjectSessionRenameTarget>,
+    pub(crate) renaming_in_pinned: bool,
     pub(crate) rename_input: Entity<TextInput>,
     pub(crate) rename_focus_sub: Option<gpui::Subscription>,
     pub(crate) scroll_handle: gpui::ScrollHandle,
 }
 
 impl ProjectsPanelState {
-    pub(crate) fn new(search_input: Entity<TextInput>, rename_input: Entity<TextInput>) -> Self {
+    pub(crate) fn new(
+        search_input: Entity<TextInput>,
+        rename_input: Entity<TextInput>,
+        pinned_sessions: Vec<String>,
+    ) -> Self {
+        let mut deduped = Vec::with_capacity(pinned_sessions.len());
+        for id in pinned_sessions {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|existing: &String| existing == trimmed) {
+                deduped.push(trimmed.to_string());
+            }
+        }
         Self {
             search_open: false,
             search_input,
             collapsed_projects: HashSet::new(),
+            pinned_sessions: deduped,
+            pinned_collapsed: false,
             saved_limits: HashMap::new(),
             saved_sessions_cache: Vec::new(),
             saved_sessions_loaded: false,
@@ -109,6 +129,7 @@ impl ProjectsPanelState {
             tree_cache: None,
             context_menu: None,
             renaming_target: None,
+            renaming_in_pinned: false,
             rename_input,
             rename_focus_sub: None,
             scroll_handle: gpui::ScrollHandle::new(),
@@ -175,6 +196,8 @@ pub(crate) enum ProjectAgentTarget {
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectAgentItem {
     pub(crate) dedup_key: String,
+    pub(crate) pin_key: SharedString,
+    pub(crate) is_pinned: bool,
     pub(crate) agent_name: SharedString,
     pub(crate) profile: Option<SharedString>,
     pub(crate) role_name: Option<SharedString>,
@@ -189,6 +212,19 @@ pub(crate) struct ProjectAgentItem {
     pub(crate) subtitle_prefix: SharedString,
     pub(crate) subtitle: SharedString,
     pub(crate) target: ProjectAgentTarget,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PinnedAgentEntry {
+    pub(crate) project_name: SharedString,
+    pub(crate) project_kind: Arc<ProjectNodeKind>,
+    pub(crate) item: ProjectAgentItem,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssembledProjectsTree {
+    pub(crate) pinned: Vec<PinnedAgentEntry>,
+    pub(crate) groups: Vec<ProjectTreeGroup>,
 }
 
 fn build_subtitle_prefix(
@@ -229,7 +265,15 @@ fn format_agent_subtitle(prefix: &SharedString, last_turn_at: i64, now: i64) -> 
     SharedString::from(s)
 }
 
-fn refresh_group_subtitles(groups: &mut [ProjectTreeGroup], now: i64) {
+fn refresh_tree_subtitles(
+    pinned: &mut [PinnedAgentEntry],
+    groups: &mut [ProjectTreeGroup],
+    now: i64,
+) {
+    for entry in pinned {
+        entry.item.subtitle =
+            format_agent_subtitle(&entry.item.subtitle_prefix, entry.item.last_turn_at, now);
+    }
     for group in groups {
         for item in &mut group.agents {
             item.subtitle = format_agent_subtitle(&item.subtitle_prefix, item.last_turn_at, now);
@@ -429,7 +473,7 @@ fn saved_seed_matches_query(entry: &SavedSessionSeed<'_>, query_lower: &str) -> 
     }
 }
 
-fn saved_seed_into_item(entry: SavedSessionSeed<'_>) -> ProjectAgentItem {
+fn saved_seed_into_item(entry: &SavedSessionSeed<'_>, is_pinned: bool) -> ProjectAgentItem {
     let saved = entry.saved;
     let title: SharedString = clean_saved_session_title_str(&saved.title).map_or_else(
         || {
@@ -439,7 +483,7 @@ fn saved_seed_into_item(entry: SavedSessionSeed<'_>) -> ProjectAgentItem {
         |t| SharedString::from(t.to_string()),
     );
     let profile = normalize_profile(&saved.profile).map(SharedString::from);
-    let worktree_branch = entry.worktree_branch.map(SharedString::from);
+    let worktree_branch = entry.worktree_branch.clone().map(SharedString::from);
     let subtitle_prefix = build_subtitle_prefix(
         &saved.agent_name,
         profile.as_deref(),
@@ -448,13 +492,15 @@ fn saved_seed_into_item(entry: SavedSessionSeed<'_>) -> ProjectAgentItem {
     let subtitle = subtitle_prefix.clone();
     ProjectAgentItem {
         dedup_key: format!("saved:{}", saved.id),
+        pin_key: SharedString::from(saved.id.clone()),
+        is_pinned,
         agent_name: SharedString::from(saved.agent_name.clone()),
         profile,
         role_name: saved.role_name.clone().map(SharedString::from),
         title,
         status: ProjectAgentStatus::Saved,
         is_remote: saved.remote_host_id.is_some(),
-        host_label: entry.host_label.map(SharedString::from),
+        host_label: entry.host_label.clone().map(SharedString::from),
         worktree_branch,
         last_turn_at: saved.updated_at,
         sort_at: saved.updated_at,
@@ -482,22 +528,78 @@ fn sort_project_agents(items: &mut [ProjectAgentItem]) {
     });
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn assemble_projects_tree<'a>(
+pub(crate) fn assemble_projects_tree(
+    projects: Vec<ProjectTreeSeed>,
+    running_sessions: Vec<RunningSessionSeed>,
+    remote_live_sessions: Vec<RemoteLiveSeed>,
+    saved_sessions: Vec<SavedSessionSeed<'_>>,
+    collapsed_projects: &HashSet<String>,
+    saved_limits: &HashMap<String, usize>,
+    query_lower: &str,
+) -> Vec<ProjectTreeGroup> {
+    assemble_projects_tree_with_pinned(
+        projects,
+        running_sessions,
+        remote_live_sessions,
+        saved_sessions,
+        collapsed_projects,
+        saved_limits,
+        &[],
+        query_lower,
+    )
+    .groups
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_projects_tree_with_pinned<'a>(
     projects: Vec<ProjectTreeSeed>,
     running_sessions: Vec<RunningSessionSeed>,
     remote_live_sessions: Vec<RemoteLiveSeed>,
     saved_sessions: Vec<SavedSessionSeed<'a>>,
     collapsed_projects: &HashSet<String>,
     saved_limits: &HashMap<String, usize>,
+    pinned_sessions: &[String],
     query_lower: &str,
-) -> Vec<ProjectTreeGroup> {
-    let mut live_by_project: HashMap<String, Vec<ProjectAgentItem>> = HashMap::new();
+) -> AssembledProjectsTree {
+    let pin_order: HashMap<&str, usize> = pinned_sessions
+        .iter()
+        .enumerate()
+        .map(|(ix, key)| (key.as_str(), ix))
+        .collect();
+
+    let mut live_by_project: HashMap<String, Vec<(Option<usize>, ProjectAgentItem)>> =
+        HashMap::new();
     let mut saved_by_project: HashMap<String, Vec<SavedSessionSeed<'a>>> = HashMap::new();
     let mut live_persistent_ids: HashSet<String> =
         HashSet::with_capacity(running_sessions.len() * 2 + remote_live_sessions.len());
 
     for sess in running_sessions {
+        let dedup_key = format!("running:{}", sess.id);
+        let pin_rank = if pin_order.is_empty() {
+            None
+        } else {
+            sess.persistent_id
+                .as_deref()
+                .and_then(|pid| pin_order.get(pid).copied())
+                .or_else(|| {
+                    (!sess.model_session_id.is_empty())
+                        .then(|| pin_order.get(sess.model_session_id.as_str()).copied())
+                        .flatten()
+                })
+                .or_else(|| pin_order.get(dedup_key.as_str()).copied())
+        };
+        let pin_key = SharedString::from(
+            sess.persistent_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!sess.model_session_id.is_empty()).then_some(sess.model_session_id.as_str())
+                })
+                .map_or_else(|| dedup_key.clone(), str::to_string),
+        );
+
         if let Some(ref pid) = sess.persistent_id {
             live_persistent_ids.insert(pid.clone());
         }
@@ -511,7 +613,9 @@ pub(crate) fn assemble_projects_tree<'a>(
         );
         let subtitle = subtitle_prefix.clone();
         let item = ProjectAgentItem {
-            dedup_key: format!("running:{}", sess.id),
+            dedup_key,
+            pin_key,
+            is_pinned: pin_rank.is_some(),
             agent_name: SharedString::from(sess.agent_name),
             profile: sess.profile.map(SharedString::from),
             role_name: sess.role_name.map(SharedString::from),
@@ -530,7 +634,7 @@ pub(crate) fn assemble_projects_tree<'a>(
         live_by_project
             .entry(sess.project_key)
             .or_default()
-            .push(item);
+            .push((pin_rank, item));
     }
 
     for remote in remote_live_sessions {
@@ -538,11 +642,15 @@ pub(crate) fn assemble_projects_tree<'a>(
             continue;
         }
         let dedup_key = format!("remote:{}:{}", remote.info.host_id, remote.info.session_id);
+        let pin_rank = pin_order.get(remote.info.session_id.as_str()).copied();
+        let pin_key = SharedString::from(remote.info.session_id.clone());
         let subtitle_prefix =
             build_subtitle_prefix(&remote.agent_name, remote.profile.as_deref(), None);
         let subtitle = subtitle_prefix.clone();
         let item = ProjectAgentItem {
             dedup_key,
+            pin_key,
+            is_pinned: pin_rank.is_some(),
             agent_name: SharedString::from(remote.agent_name),
             profile: remote.profile.map(SharedString::from),
             role_name: remote.role_name.map(SharedString::from),
@@ -561,7 +669,7 @@ pub(crate) fn assemble_projects_tree<'a>(
         live_by_project
             .entry(remote.project_key)
             .or_default()
-            .push(item);
+            .push((pin_rank, item));
     }
 
     let mut seen_saved_ids: HashSet<&'a str> = HashSet::with_capacity(saved_sessions.len());
@@ -574,6 +682,7 @@ pub(crate) fn assemble_projects_tree<'a>(
         saved_by_project.entry(project_key).or_default().push(entry);
     }
 
+    let mut pinned_entries: Vec<(usize, PinnedAgentEntry)> = Vec::with_capacity(pin_order.len());
     let mut group_entries = Vec::with_capacity(projects.len());
     for project in projects {
         let mut live_items = live_by_project.remove(&project.key).unwrap_or_default();
@@ -581,16 +690,48 @@ pub(crate) fn assemble_projects_tree<'a>(
 
         let project_matches = project.matches_query(query_lower);
         if !query_lower.is_empty() && !project_matches {
-            live_items.retain(|item| item.matches_query(query_lower));
+            live_items.retain(|(_, item)| item.matches_query(query_lower));
             saved_entries.retain(|entry| saved_seed_matches_query(entry, query_lower));
             if live_items.is_empty() && saved_entries.is_empty() {
                 continue;
             }
         }
 
+        let project_name = SharedString::from(project.name);
+        let project_kind = Arc::new(project.kind);
+
+        // Collect pinned sessions before collapsing or truncating the project's list so pinned
+        // chats stay accessible even when their parent project is collapsed or has many sessions.
+        if !pin_order.is_empty() {
+            for (pin_rank, item) in &live_items {
+                if let Some(rank) = *pin_rank {
+                    pinned_entries.push((
+                        rank,
+                        PinnedAgentEntry {
+                            project_name: project_name.clone(),
+                            project_kind: Arc::clone(&project_kind),
+                            item: item.clone(),
+                        },
+                    ));
+                }
+            }
+            for entry in &saved_entries {
+                if let Some(&rank) = pin_order.get(entry.saved.id.as_str()) {
+                    pinned_entries.push((
+                        rank,
+                        PinnedAgentEntry {
+                            project_name: project_name.clone(),
+                            project_kind: Arc::clone(&project_kind),
+                            item: saved_seed_into_item(entry, true),
+                        },
+                    ));
+                }
+            }
+        }
+
         let project_last_turn_at = live_items
             .iter()
-            .map(|item| item.last_turn_at)
+            .map(|(_, item)| item.last_turn_at)
             .chain(saved_entries.iter().map(|entry| entry.saved.updated_at))
             .max()
             .unwrap_or(0);
@@ -620,8 +761,11 @@ pub(crate) fn assemble_projects_tree<'a>(
             }
 
             let mut agents = Vec::with_capacity(live_items.len() + saved_entries.len());
-            agents.extend(live_items);
-            agents.extend(saved_entries.into_iter().map(saved_seed_into_item));
+            agents.extend(live_items.into_iter().map(|(_, item)| item));
+            agents.extend(saved_entries.iter().map(|entry| {
+                let is_pinned = pin_order.contains_key(entry.saved.id.as_str());
+                saved_seed_into_item(entry, is_pinned)
+            }));
             sort_project_agents(&mut agents);
             (agents, remaining_saved_count)
         };
@@ -630,10 +774,10 @@ pub(crate) fn assemble_projects_tree<'a>(
             project_last_turn_at,
             ProjectTreeGroup {
                 key: project.key,
-                name: SharedString::from(project.name),
+                name: project_name,
                 subtitle: SharedString::from(project.subtitle),
                 is_current: project.is_current,
-                kind: Arc::new(project.kind),
+                kind: project_kind,
                 collapsed,
                 agents,
                 remaining_saved_count,
@@ -641,13 +785,17 @@ pub(crate) fn assemble_projects_tree<'a>(
         ));
     }
 
+    pinned_entries.sort_by_key(|(rank, _)| *rank);
+    let pinned = pinned_entries.into_iter().map(|(_, entry)| entry).collect();
+
     group_entries.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| cmp_icase(a.1.name.as_ref(), b.1.name.as_ref()))
             .then_with(|| a.1.key.cmp(&b.1.key))
     });
 
-    group_entries.into_iter().map(|(_, g)| g).collect()
+    let groups = group_entries.into_iter().map(|(_, g)| g).collect();
+    AssembledProjectsTree { pinned, groups }
 }
 
 impl AeraApp {
@@ -870,11 +1018,15 @@ impl AeraApp {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_project_session_context_menu(
         &mut self,
         project_kind: Arc<ProjectNodeKind>,
         target: ProjectAgentTarget,
         current_title: SharedString,
+        pin_key: SharedString,
+        is_pinned: bool,
+        from_pinned_section: bool,
         position: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -886,10 +1038,159 @@ impl AeraApp {
             target: ProjectContextMenuTarget::Session {
                 target,
                 current_title,
+                pin_key,
+                is_pinned,
+                in_pinned: from_pinned_section,
             },
             position,
         });
         window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn persist_pinned_sessions(&self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let persistent: Vec<String> = self
+            .projects_panel
+            .pinned_sessions
+            .iter()
+            .filter(|k| !k.starts_with("running:"))
+            .cloned()
+            .collect();
+        db.save_pinned_sessions(persistent);
+    }
+
+    fn toggle_pinned_section_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.pinned_collapsed = !self.projects_panel.pinned_collapsed;
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn promote_ephemeral_pinned_sessions(&mut self, cx: &App) {
+        if !self
+            .projects_panel
+            .pinned_sessions
+            .iter()
+            .any(|k| k.starts_with("running:"))
+        {
+            return;
+        }
+        let store = self.agent_store.read(cx);
+        let mut changed = false;
+        let mut dedup: HashSet<String> =
+            HashSet::with_capacity(self.projects_panel.pinned_sessions.len());
+        let mut updated = Vec::with_capacity(self.projects_panel.pinned_sessions.len());
+        for key in &self.projects_panel.pinned_sessions {
+            let resolved = if let Some(raw_id) = key.strip_prefix("running:")
+                && let Ok(sid) = raw_id.parse::<usize>()
+                && let Some(sess) = store.get(sid)
+            {
+                let promoted = sess
+                    .persistent_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let model_sid = sess.chat.read(cx).model.session_id.0.as_ref();
+                        (!model_sid.is_empty()).then(|| model_sid.to_string())
+                    });
+                if let Some(pid) = promoted {
+                    changed = true;
+                    pid
+                } else {
+                    key.clone()
+                }
+            } else {
+                key.clone()
+            };
+            if dedup.insert(resolved.clone()) {
+                updated.push(resolved);
+            } else {
+                changed = true;
+            }
+        }
+        if changed {
+            self.projects_panel.pinned_sessions = updated;
+            self.persist_pinned_sessions();
+            self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn toggle_pin_project_session(
+        &mut self,
+        target: &ProjectAgentTarget,
+        pin_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.context_menu = None;
+        let mut aliases: Vec<String> = Vec::with_capacity(4);
+        if !pin_key.is_empty() {
+            aliases.push(pin_key.to_string());
+        }
+        let canonical = match target {
+            ProjectAgentTarget::Running(sid) => {
+                let running_key = format!("running:{sid}");
+                let store = self.agent_store.read(cx);
+                let mut preferred = None;
+                if let Some(sess) = store.get(*sid) {
+                    if let Some(pid) = sess.persistent_id.as_deref().filter(|s| !s.is_empty()) {
+                        preferred = Some(pid.to_string());
+                        if !aliases.iter().any(|a| a == pid) {
+                            aliases.push(pid.to_string());
+                        }
+                    }
+                    let model_sid = sess.chat.read(cx).model.session_id.0.as_ref();
+                    if !model_sid.is_empty() {
+                        if preferred.is_none() {
+                            preferred = Some(model_sid.to_string());
+                        }
+                        if !aliases.iter().any(|a| a == model_sid) {
+                            aliases.push(model_sid.to_string());
+                        }
+                    }
+                }
+                if !aliases.iter().any(|a| a == &running_key) {
+                    aliases.push(running_key.clone());
+                }
+                preferred.unwrap_or_else(|| {
+                    if pin_key.is_empty() {
+                        running_key
+                    } else {
+                        pin_key.to_string()
+                    }
+                })
+            }
+            ProjectAgentTarget::RemoteLive(info) => {
+                if !aliases.iter().any(|a| a == &info.session_id) {
+                    aliases.push(info.session_id.clone());
+                }
+                info.session_id.clone()
+            }
+            ProjectAgentTarget::Saved(saved) => {
+                if !aliases.iter().any(|a| a == &saved.id) {
+                    aliases.push(saved.id.clone());
+                }
+                saved.id.clone()
+            }
+        };
+
+        let was_pinned = self
+            .projects_panel
+            .pinned_sessions
+            .iter()
+            .any(|existing| aliases.iter().any(|alias| alias == existing));
+        if was_pinned {
+            self.projects_panel
+                .pinned_sessions
+                .retain(|existing| !aliases.iter().any(|alias| alias == existing));
+        } else if !canonical.is_empty() {
+            self.projects_panel.pinned_sessions.push(canonical);
+            self.projects_panel.pinned_collapsed = false;
+        }
+        self.persist_pinned_sessions();
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
         cx.notify();
     }
 
@@ -935,7 +1236,10 @@ impl AeraApp {
         }
     }
 
-    fn is_project_session_renaming(&self, target: &ProjectAgentTarget) -> bool {
+    fn is_project_session_renaming(&self, target: &ProjectAgentTarget, in_pinned: bool) -> bool {
+        if self.projects_panel.renaming_in_pinned != in_pinned {
+            return false;
+        }
         match (&self.projects_panel.renaming_target, target) {
             (Some(ProjectSessionRenameTarget::Running(a)), ProjectAgentTarget::Running(b)) => {
                 a == b
@@ -976,6 +1280,7 @@ impl AeraApp {
         &mut self,
         target: ProjectAgentTarget,
         initial_title: &str,
+        in_pinned: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -997,6 +1302,7 @@ impl AeraApp {
             input.select_all_text(cx);
         });
         self.projects_panel.renaming_target = Some(rename_target);
+        self.projects_panel.renaming_in_pinned = in_pinned;
         let focus = self.projects_panel.rename_input.focus_handle(cx);
         self.projects_panel.rename_focus_sub =
             Some(cx.on_focus_out(&focus, window, |this, _, _, cx| {
@@ -1071,6 +1377,14 @@ impl AeraApp {
         self.projects_panel
             .saved_sessions_cache
             .retain(|s| s.id != saved_id);
+        let prev_pinned_len = self.projects_panel.pinned_sessions.len();
+        self.projects_panel
+            .pinned_sessions
+            .retain(|id| id != saved_id);
+        if self.projects_panel.pinned_sessions.len() != prev_pinned_len {
+            self.persist_pinned_sessions();
+            self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        }
         self.projects_panel.saved_cache_revision =
             self.projects_panel.saved_cache_revision.wrapping_add(1);
         self.projects_panel.last_observed_saved_revision =
@@ -1239,6 +1553,7 @@ impl AeraApp {
     }
 
     pub(super) fn prepare_projects_panel_for_render(&mut self, cx: &mut Context<Self>) {
+        self.promote_ephemeral_pinned_sessions(cx);
         let saved_rev = self.agent_store.read(cx).saved_sessions_revision();
         if saved_rev != self.projects_panel.last_observed_saved_revision {
             self.projects_panel.last_observed_saved_revision = saved_rev;
@@ -1252,25 +1567,27 @@ impl AeraApp {
             && cache.key == key
         {
             if cache.subtitle_minute_bucket != minute_bucket {
-                refresh_group_subtitles(&mut cache.groups, now);
+                refresh_tree_subtitles(&mut cache.pinned, &mut cache.groups, now);
                 cache.subtitle_minute_bucket = minute_bucket;
             }
             return;
         }
-        let (total_projects, groups) = self.build_projects_tree_with_count(cx);
+        let (total_projects, assembled) = self.build_projects_tree_with_count(cx);
         self.projects_panel.tree_cache = Some(ProjectsTreeCache {
             key,
             total_projects,
-            groups,
+            pinned: assembled.pinned,
+            groups: assembled.groups,
             subtitle_minute_bucket: minute_bucket,
         });
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn build_projects_tree(&self, cx: &App) -> Vec<ProjectTreeGroup> {
-        self.build_projects_tree_with_count(cx).1
+        self.build_projects_tree_with_count(cx).1.groups
     }
 
-    fn build_projects_tree_with_count(&self, cx: &App) -> (usize, Vec<ProjectTreeGroup>) {
+    fn build_projects_tree_with_count(&self, cx: &App) -> (usize, AssembledProjectsTree) {
         let query_lower = if self.projects_panel.search_open {
             self.projects_panel
                 .search_input
@@ -1577,17 +1894,18 @@ impl AeraApp {
             });
         }
 
-        let mut groups = assemble_projects_tree(
+        let mut assembled = assemble_projects_tree_with_pinned(
             projects,
             running_sessions,
             remote_live_sessions,
             saved_seeds,
             &self.projects_panel.collapsed_projects,
             &self.projects_panel.saved_limits,
+            &self.projects_panel.pinned_sessions,
             &query_lower,
         );
-        refresh_group_subtitles(&mut groups, now);
-        (total_projects, groups)
+        refresh_tree_subtitles(&mut assembled.pinned, &mut assembled.groups, now);
+        (total_projects, assembled)
     }
 
     pub(super) fn render_projects_header_extra(
@@ -1753,13 +2071,14 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let fallback_groups;
-        let groups: &[ProjectTreeGroup] = if let Some(ref cache) = self.projects_panel.tree_cache {
-            &cache.groups
-        } else {
-            fallback_groups = self.build_projects_tree(cx);
-            &fallback_groups
-        };
+        let fallback_assembled;
+        let (pinned, groups): (&[PinnedAgentEntry], &[ProjectTreeGroup]) =
+            if let Some(ref cache) = self.projects_panel.tree_cache {
+                (&cache.pinned, &cache.groups)
+            } else {
+                fallback_assembled = self.build_projects_tree_with_count(cx).1;
+                (&fallback_assembled.pinned, &fallback_assembled.groups)
+            };
         let search_bar = self.render_projects_search_bar(panel_id, cx);
         let is_query_empty = !self.projects_panel.search_open
             || self
@@ -1770,7 +2089,7 @@ impl AeraApp {
                 .trim()
                 .is_empty();
 
-        let body = if groups.is_empty() {
+        let body = if groups.is_empty() && pinned.is_empty() {
             let msg = if is_query_empty {
                 "No projects yet"
             } else {
@@ -1832,6 +2151,16 @@ impl AeraApp {
                 })
                 .flatten()
             });
+            let pinned_section = (!pinned.is_empty()).then(|| {
+                self.render_pinned_section(
+                    panel_id,
+                    pinned,
+                    !groups.is_empty(),
+                    is_query_empty,
+                    &active_agent_sessions,
+                    cx,
+                )
+            });
             let mut group_elements = Vec::with_capacity(groups.len());
             for (ix, group) in groups.iter().enumerate() {
                 group_elements.push(self.render_project_group(
@@ -1858,6 +2187,7 @@ impl AeraApp {
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
+                        .when_some(pinned_section, gpui::ParentElement::child)
                         .children(group_elements),
                 )
                 .child(OverlayScrollbar::scroll(
@@ -1876,6 +2206,130 @@ impl AeraApp {
             .bg(theme.panel_bg())
             .when_some(search_bar, gpui::ParentElement::child)
             .child(body)
+    }
+
+    fn render_pinned_section(
+        &self,
+        panel_id: PanelId,
+        pinned: &[PinnedAgentEntry],
+        has_projects_below: bool,
+        is_query_empty: bool,
+        active_agent_sessions: &[Option<usize>; 3],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let collapsed = is_query_empty && self.projects_panel.pinned_collapsed;
+        let chevron = if collapsed {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        };
+
+        let header = div()
+            .id(("projects-pinned-header", panel_id.index()))
+            .debug_selector(|| "projects-pinned-header".to_string())
+            .group("projects-pinned-header")
+            .w_full()
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.bg(theme.button_hover_bg().alpha(0.6)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_pinned_section_collapsed(cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::icons::render_icon(
+                                Icon::Pin,
+                                12.5,
+                                theme.accent.alpha(0.9),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground.alpha(0.92))
+                            .child("Pinned"),
+                    )
+                    .child(
+                        div()
+                            .text_size(aera_ui::rem_px(10.0))
+                            .text_color(theme.gutter_foreground)
+                            .child(pinned.len().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(0.7)
+                    .group_hover("projects-pinned-header", |s| s.opacity(1.0))
+                    .child(crate::icons::render_icon(
+                        chevron,
+                        11.0,
+                        theme.gutter_foreground,
+                    )),
+            );
+
+        let rows = (!collapsed).then(|| {
+            let mut items = Vec::with_capacity(pinned.len());
+            let row_base = panel_id.index() * 10_000;
+            for (ix, entry) in pinned.iter().enumerate() {
+                items.push(self.render_project_agent_row(
+                    row_base + ix,
+                    &entry.project_kind,
+                    &entry.item,
+                    Some(&entry.project_name),
+                    true,
+                    active_agent_sessions,
+                    cx,
+                ));
+            }
+            div().flex().flex_col().gap(px(1.5)).children(items)
+        });
+
+        div()
+            .id(("projects-pinned-section", panel_id.index()))
+            .debug_selector(|| "projects-pinned-section".to_string())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(header)
+            .when_some(rows, gpui::ParentElement::child)
+            .when(has_projects_below, |section| {
+                section.child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .mt(px(4.0))
+                        .mb(px(2.0))
+                        .bg(theme.header_border.alpha(0.7)),
+                )
+            })
     }
 
     fn render_project_group(
@@ -2085,6 +2539,8 @@ impl AeraApp {
                         row_id_base * 1000 + a_ix,
                         &group.kind,
                         item,
+                        None,
+                        false,
                         active_agent_sessions,
                         cx,
                     ));
@@ -2150,6 +2606,7 @@ impl AeraApp {
 
     fn render_project_status_indicator(
         row_id: usize,
+        in_pinned: bool,
         status: ProjectAgentStatus,
         dot_color: gpui::Rgba,
         theme: &'static Theme,
@@ -2159,8 +2616,13 @@ impl AeraApp {
             mode: StatusDotMode::from_status(status),
         };
         if let Some(tip) = status.status_tooltip() {
+            let dot_id = if in_pinned {
+                ("pinned-agent-status-dot", row_id)
+            } else {
+                ("project-agent-status-dot", row_id)
+            };
             div()
-                .id(("project-agent-status-dot", row_id))
+                .id(dot_id)
                 .flex_shrink_0()
                 .tooltip(move |_, cx| IconTooltip::new(SharedString::from(tip), theme, cx))
                 .child(dot)
@@ -2170,11 +2632,14 @@ impl AeraApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_project_agent_row(
         &self,
         row_id: usize,
         project_kind: &Arc<ProjectNodeKind>,
         item: &ProjectAgentItem,
+        pinned_project_name: Option<&SharedString>,
+        from_pinned_section: bool,
         active_agent_sessions: &[Option<usize>; 3],
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -2183,18 +2648,50 @@ impl AeraApp {
         let status_label = item.status.badge_label();
         let target = item.target.clone();
         let target_for_menu = item.target.clone();
+        let target_for_pin = item.target.clone();
         let title_for_menu = item.title.clone();
+        let pin_key_for_menu = item.pin_key.clone();
+        let pin_key_for_btn = item.pin_key.clone();
+        let is_pinned = item.is_pinned;
         let kind_for_open = Arc::clone(project_kind);
         let kind_for_menu = Arc::clone(project_kind);
-        let is_renaming = self.is_project_session_renaming(&item.target);
+        let is_renaming = self.is_project_session_renaming(&item.target, from_pinned_section);
         let is_active_in_agent_panel = match item.target {
             ProjectAgentTarget::Running(sid) => active_agent_sessions.contains(&Some(sid)),
             _ => false,
         };
+        let row_id_pair = if from_pinned_section {
+            ("pinned-agent-row", row_id)
+        } else {
+            ("project-agent-row", row_id)
+        };
+        let row_group_name: &'static str = if from_pinned_section {
+            "pinned-agent-row"
+        } else {
+            "project-agent-row"
+        };
+        let pin_btn_id = if from_pinned_section {
+            ("pinned-agent-pin", row_id)
+        } else {
+            ("project-agent-pin", row_id)
+        };
+        let pin_tooltip = if is_pinned {
+            "Unpin session"
+        } else {
+            "Pin session"
+        };
+        let pinned_project_label = pinned_project_name.cloned();
 
         div()
-            .id(("project-agent-row", row_id))
-            .debug_selector(move || format!("project-agent-row-{row_id}"))
+            .id(row_id_pair)
+            .debug_selector(move || {
+                if from_pinned_section {
+                    format!("pinned-agent-row-{row_id}")
+                } else {
+                    format!("project-agent-row-{row_id}")
+                }
+            })
+            .group(row_group_name)
             .w_full()
             .pl(px(8.0))
             .pr(px(6.0))
@@ -2204,6 +2701,13 @@ impl AeraApp {
                 theme.row_selected_bg()
             } else {
                 gpui::transparent_black().into()
+            })
+            .hover(move |s| {
+                if is_active_in_agent_panel {
+                    s
+                } else {
+                    s.bg(theme.button_hover_bg().alpha(0.55))
+                }
             })
             .flex()
             .items_center()
@@ -2225,6 +2729,9 @@ impl AeraApp {
                         Arc::clone(&kind_for_menu),
                         target_for_menu.clone(),
                         title_for_menu.clone(),
+                        pin_key_for_menu.clone(),
+                        is_pinned,
+                        from_pinned_section,
                         ev.position,
                         window,
                         cx,
@@ -2232,7 +2739,13 @@ impl AeraApp {
                 }),
             )
             .child(if item.status.is_live() {
-                Self::render_project_status_indicator(row_id, item.status, dot_color, theme)
+                Self::render_project_status_indicator(
+                    row_id,
+                    from_pinned_section,
+                    item.status,
+                    dot_color,
+                    theme,
+                )
             } else {
                 div()
                     .w(px(STATUS_INDICATOR_SIZE))
@@ -2248,9 +2761,20 @@ impl AeraApp {
                     .flex_col()
                     .gap(px(1.0))
                     .child(if is_renaming {
+                        let rename_id = if from_pinned_section {
+                            ("pinned-session-rename", row_id)
+                        } else {
+                            ("project-session-rename", row_id)
+                        };
                         div()
-                            .id(("project-session-rename", row_id))
-                            .debug_selector(move || format!("project-session-rename-{row_id}"))
+                            .id(rename_id)
+                            .debug_selector(move || {
+                                if from_pinned_section {
+                                    format!("pinned-session-rename-{row_id}")
+                                } else {
+                                    format!("project-session-rename-{row_id}")
+                                }
+                            })
                             .w_full()
                             .px(px(4.0))
                             .py(px(1.0))
@@ -2320,6 +2844,27 @@ impl AeraApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
+                                    .when_some(pinned_project_label, |row, proj_name| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w(px(110.0))
+                                                .text_size(aera_ui::rem_px(10.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.foreground.alpha(0.72))
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .child(proj_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(aera_ui::rem_px(10.0))
+                                                .text_color(theme.gutter_foreground)
+                                                .child("·"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -2357,6 +2902,43 @@ impl AeraApp {
                                 )
                             })
                             .into_any_element()
+                    } else if let Some(proj_name) = pinned_project_label {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(110.0))
+                                    .text_size(aera_ui::rem_px(10.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.foreground.alpha(0.72))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(proj_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(aera_ui::rem_px(10.0))
+                                    .text_color(theme.gutter_foreground)
+                                    .child("·"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(aera_ui::rem_px(10.0))
+                                    .text_color(theme.gutter_foreground)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(item.subtitle.clone()),
+                            )
+                            .into_any_element()
                     } else {
                         div()
                             .text_size(aera_ui::rem_px(10.0))
@@ -2386,7 +2968,9 @@ impl AeraApp {
                 )
             })
             .when(
-                status_label.is_none() && item.is_remote && !project_kind.is_remote(),
+                status_label.is_none()
+                    && item.is_remote
+                    && (from_pinned_section || !project_kind.is_remote()),
                 |row| {
                     row.child(
                         div()
@@ -2404,6 +2988,46 @@ impl AeraApp {
                             ),
                     )
                 },
+            )
+            .child(
+                div()
+                    .id(pin_btn_id)
+                    .debug_selector(move || {
+                        if from_pinned_section {
+                            format!("pinned-agent-pin-{row_id}")
+                        } else {
+                            format!("project-agent-pin-{row_id}")
+                        }
+                    })
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex_shrink_0()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(if is_pinned { 0.65 } else { 0.0 })
+                    .group_hover(row_group_name, |s| s.opacity(1.0))
+                    .hover(|s| s.bg(theme.button_hover_bg()))
+                    .tooltip(move |_, cx| {
+                        IconTooltip::new(SharedString::from(pin_tooltip), theme, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pin_project_session(&target_for_pin, &pin_key_for_btn, cx);
+                    }))
+                    .child(crate::icons::render_icon(
+                        Icon::Pin,
+                        11.5,
+                        if is_pinned {
+                            theme.accent
+                        } else {
+                            theme.gutter_foreground
+                        },
+                    )),
             )
     }
 
@@ -2501,75 +3125,161 @@ impl AeraApp {
             ProjectContextMenuTarget::Session {
                 target: session_target,
                 current_title: rename_title,
-            } => match session_target {
-                ProjectAgentTarget::Running(session_id) => {
-                    let session_id = *session_id;
-                    let (copy_id, remote_kill) = {
-                        let store = self.agent_store.read(cx);
-                        let sess = store.get(session_id)?;
-                        let model_sid = sess.chat.read(cx).model.session_id.0.as_ref();
-                        let remote_sid = sess
-                            .persistent_id
-                            .clone()
-                            .or_else(|| (!model_sid.is_empty()).then(|| model_sid.to_string()));
-                        let copy_id = remote_sid
-                            .clone()
-                            .unwrap_or_else(|| sess.short_id.to_string());
-                        let remote_kill = sess.remote_host_id.clone().zip(remote_sid);
-                        (copy_id, remote_kill)
-                    };
-                    let open_kind = project_kind;
-                    let rename_title = rename_title.clone();
-                    card = card
-                        .child(menu_item(
-                            "project-ctx-open-session",
-                            "Open Session",
-                            theme.foreground,
-                            Box::new(move |this, window, cx| {
-                                this.open_project_agent_session(
-                                    &open_kind,
-                                    ProjectAgentTarget::Running(session_id),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(menu_item(
-                            "project-ctx-rename-session",
-                            "Rename Session",
-                            theme.foreground,
-                            Box::new(move |this, window, cx| {
-                                this.begin_project_session_rename(
-                                    ProjectAgentTarget::Running(session_id),
-                                    &rename_title,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(menu_item(
-                            "project-ctx-copy-session-id",
-                            "Copy Session ID",
-                            theme.foreground,
-                            Box::new(move |this, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
-                                this.close_project_session_context_menu(cx);
-                            }),
-                        ))
-                        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
-                        .child(menu_item(
-                            "project-ctx-close-session",
-                            "Close Session",
-                            danger_color,
-                            Box::new(move |this, _, cx| {
-                                this.close_project_session_context_menu(cx);
-                                this.agent_store.update(cx, |store, cx| {
-                                    store.close_session(session_id, cx);
-                                });
-                            }),
-                        ))
-                        .when_some(remote_kill, |c, (host_id, remote_sid)| {
-                            c.child(menu_item(
+                pin_key,
+                is_pinned,
+                in_pinned,
+            } => {
+                let pin_label = if *is_pinned {
+                    "Unpin Session"
+                } else {
+                    "Pin Session"
+                };
+                let pin_target = session_target.clone();
+                let pin_key = pin_key.clone();
+                let in_pinned = *in_pinned;
+                let pin_menu_item = menu_item(
+                    "project-ctx-toggle-pin-session",
+                    pin_label,
+                    theme.foreground,
+                    Box::new(move |this, _, cx| {
+                        this.toggle_pin_project_session(&pin_target, &pin_key, cx);
+                    }),
+                );
+                match session_target {
+                    ProjectAgentTarget::Running(session_id) => {
+                        let session_id = *session_id;
+                        let (copy_id, remote_kill) = {
+                            let store = self.agent_store.read(cx);
+                            let sess = store.get(session_id)?;
+                            let model_sid = sess.chat.read(cx).model.session_id.0.as_ref();
+                            let remote_sid = sess
+                                .persistent_id
+                                .clone()
+                                .or_else(|| (!model_sid.is_empty()).then(|| model_sid.to_string()));
+                            let copy_id = remote_sid
+                                .clone()
+                                .unwrap_or_else(|| sess.short_id.to_string());
+                            let remote_kill = sess.remote_host_id.clone().zip(remote_sid);
+                            (copy_id, remote_kill)
+                        };
+                        let open_kind = project_kind;
+                        let rename_title = rename_title.clone();
+                        card = card
+                            .child(menu_item(
+                                "project-ctx-open-session",
+                                "Open Session",
+                                theme.foreground,
+                                Box::new(move |this, window, cx| {
+                                    this.open_project_agent_session(
+                                        &open_kind,
+                                        ProjectAgentTarget::Running(session_id),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(pin_menu_item)
+                            .child(menu_item(
+                                "project-ctx-rename-session",
+                                "Rename Session",
+                                theme.foreground,
+                                Box::new(move |this, window, cx| {
+                                    this.begin_project_session_rename(
+                                        ProjectAgentTarget::Running(session_id),
+                                        &rename_title,
+                                        in_pinned,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(menu_item(
+                                "project-ctx-copy-session-id",
+                                "Copy Session ID",
+                                theme.foreground,
+                                Box::new(move |this, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_id.clone(),
+                                    ));
+                                    this.close_project_session_context_menu(cx);
+                                }),
+                            ))
+                            .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                            .child(menu_item(
+                                "project-ctx-close-session",
+                                "Close Session",
+                                danger_color,
+                                Box::new(move |this, _, cx| {
+                                    this.close_project_session_context_menu(cx);
+                                    this.agent_store.update(cx, |store, cx| {
+                                        store.close_session(session_id, cx);
+                                    });
+                                }),
+                            ))
+                            .when_some(remote_kill, |c, (host_id, remote_sid)| {
+                                c.child(menu_item(
+                                    "project-ctx-stop-remote-session",
+                                    "Stop Remote Agent",
+                                    danger_color,
+                                    Box::new(move |this, _, cx| {
+                                        this.close_project_session_context_menu(cx);
+                                        this.agent_store.update(cx, |store, cx| {
+                                            store.kill_remote_session(&host_id, &remote_sid, cx);
+                                        });
+                                    }),
+                                ))
+                            });
+                    }
+                    ProjectAgentTarget::RemoteLive(info) => {
+                        let info_for_open = info.clone();
+                        let info_for_rename = info.clone();
+                        let open_kind = project_kind;
+                        let copy_id = info.session_id.clone();
+                        let host_id = info.host_id.clone();
+                        let remote_sid = info.session_id.clone();
+                        let rename_title = rename_title.clone();
+                        card = card
+                            .child(menu_item(
+                                "project-ctx-attach-remote-session",
+                                "Attach Session",
+                                theme.foreground,
+                                Box::new(move |this, window, cx| {
+                                    this.open_project_agent_session(
+                                        &open_kind,
+                                        ProjectAgentTarget::RemoteLive(info_for_open.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(pin_menu_item)
+                            .child(menu_item(
+                                "project-ctx-rename-session",
+                                "Rename Session",
+                                theme.foreground,
+                                Box::new(move |this, window, cx| {
+                                    this.begin_project_session_rename(
+                                        ProjectAgentTarget::RemoteLive(info_for_rename.clone()),
+                                        &rename_title,
+                                        in_pinned,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(menu_item(
+                                "project-ctx-copy-session-id",
+                                "Copy Session ID",
+                                theme.foreground,
+                                Box::new(move |this, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_id.clone(),
+                                    ));
+                                    this.close_project_session_context_menu(cx);
+                                }),
+                            ))
+                            .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                            .child(menu_item(
                                 "project-ctx-stop-remote-session",
                                 "Stop Remote Agent",
                                 danger_color,
@@ -2579,121 +3289,68 @@ impl AeraApp {
                                         store.kill_remote_session(&host_id, &remote_sid, cx);
                                     });
                                 }),
+                            ));
+                    }
+                    ProjectAgentTarget::Saved(saved) => {
+                        let saved_for_open = saved.clone();
+                        let saved_for_rename = saved.clone();
+                        let open_kind = project_kind;
+                        let copy_id = saved.id.clone();
+                        let delete_id = saved.id.clone();
+                        let rename_title = rename_title.clone();
+                        card = card
+                            .child(menu_item(
+                                "project-ctx-open-session",
+                                "Open Session",
+                                theme.foreground,
+                                Box::new(move |this, window, cx| {
+                                    this.open_project_agent_session(
+                                        &open_kind,
+                                        ProjectAgentTarget::Saved(saved_for_open.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }),
                             ))
-                        });
+                            .child(pin_menu_item)
+                            .child(menu_item(
+                                "project-ctx-rename-session",
+                                "Rename Session",
+                                theme.foreground,
+                                Box::new(move |this, window, cx| {
+                                    this.begin_project_session_rename(
+                                        ProjectAgentTarget::Saved(saved_for_rename.clone()),
+                                        &rename_title,
+                                        in_pinned,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(menu_item(
+                                "project-ctx-copy-session-id",
+                                "Copy Session ID",
+                                theme.foreground,
+                                Box::new(move |this, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_id.clone(),
+                                    ));
+                                    this.close_project_session_context_menu(cx);
+                                }),
+                            ))
+                            .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                            .child(menu_item(
+                                "project-ctx-delete-saved-session",
+                                "Delete Session",
+                                danger_color,
+                                Box::new(move |this, _, cx| {
+                                    this.close_project_session_context_menu(cx);
+                                    this.delete_saved_project_session(&delete_id, cx);
+                                }),
+                            ));
+                    }
                 }
-                ProjectAgentTarget::RemoteLive(info) => {
-                    let info_for_open = info.clone();
-                    let info_for_rename = info.clone();
-                    let open_kind = project_kind;
-                    let copy_id = info.session_id.clone();
-                    let host_id = info.host_id.clone();
-                    let remote_sid = info.session_id.clone();
-                    let rename_title = rename_title.clone();
-                    card = card
-                        .child(menu_item(
-                            "project-ctx-attach-remote-session",
-                            "Attach Session",
-                            theme.foreground,
-                            Box::new(move |this, window, cx| {
-                                this.open_project_agent_session(
-                                    &open_kind,
-                                    ProjectAgentTarget::RemoteLive(info_for_open.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(menu_item(
-                            "project-ctx-rename-session",
-                            "Rename Session",
-                            theme.foreground,
-                            Box::new(move |this, window, cx| {
-                                this.begin_project_session_rename(
-                                    ProjectAgentTarget::RemoteLive(info_for_rename.clone()),
-                                    &rename_title,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(menu_item(
-                            "project-ctx-copy-session-id",
-                            "Copy Session ID",
-                            theme.foreground,
-                            Box::new(move |this, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
-                                this.close_project_session_context_menu(cx);
-                            }),
-                        ))
-                        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
-                        .child(menu_item(
-                            "project-ctx-stop-remote-session",
-                            "Stop Remote Agent",
-                            danger_color,
-                            Box::new(move |this, _, cx| {
-                                this.close_project_session_context_menu(cx);
-                                this.agent_store.update(cx, |store, cx| {
-                                    store.kill_remote_session(&host_id, &remote_sid, cx);
-                                });
-                            }),
-                        ));
-                }
-                ProjectAgentTarget::Saved(saved) => {
-                    let saved_for_open = saved.clone();
-                    let saved_for_rename = saved.clone();
-                    let open_kind = project_kind;
-                    let copy_id = saved.id.clone();
-                    let delete_id = saved.id.clone();
-                    let rename_title = rename_title.clone();
-                    card = card
-                        .child(menu_item(
-                            "project-ctx-open-session",
-                            "Open Session",
-                            theme.foreground,
-                            Box::new(move |this, window, cx| {
-                                this.open_project_agent_session(
-                                    &open_kind,
-                                    ProjectAgentTarget::Saved(saved_for_open.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(menu_item(
-                            "project-ctx-rename-session",
-                            "Rename Session",
-                            theme.foreground,
-                            Box::new(move |this, window, cx| {
-                                this.begin_project_session_rename(
-                                    ProjectAgentTarget::Saved(saved_for_rename.clone()),
-                                    &rename_title,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(menu_item(
-                            "project-ctx-copy-session-id",
-                            "Copy Session ID",
-                            theme.foreground,
-                            Box::new(move |this, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
-                                this.close_project_session_context_menu(cx);
-                            }),
-                        ))
-                        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
-                        .child(menu_item(
-                            "project-ctx-delete-saved-session",
-                            "Delete Session",
-                            danger_color,
-                            Box::new(move |this, _, cx| {
-                                this.close_project_session_context_menu(cx);
-                                this.delete_saved_project_session(&delete_id, cx);
-                            }),
-                        ));
-                }
-            },
+            }
         }
 
         Some(
@@ -3260,6 +3917,91 @@ mod tests {
             Some("Live session")
         );
         assert_eq!(ProjectAgentStatus::Saved.status_tooltip(), None);
+    }
+
+    #[test]
+    fn pinned_sessions_collect_across_projects_survive_collapse_cap_and_filter() {
+        let proj_a = "/tmp/repo-alpha";
+        let proj_b = "/tmp/repo-beta";
+
+        let running = vec![RunningSessionSeed {
+            id: 7,
+            persistent_id: Some("a-live".to_string()),
+            model_session_id: "a-live".to_string(),
+            project_key: proj_a.to_string(),
+            worktree_branch: None,
+            agent_name: "Claude".to_string(),
+            profile: None,
+            role_name: None,
+            title: "Alpha live work".to_string(),
+            status: ProjectAgentStatus::Streaming,
+            is_remote: false,
+            host_label: None,
+            last_turn_at: 900,
+            sort_at: 900,
+            activity_seq: 3,
+        }];
+        // Project B has 7 saved sessions; `b-old` is the oldest (outside the 5-session cap).
+        let saved = vec![
+            sample_saved_record("a-live", proj_a, "Duplicate saved row", 900),
+            sample_saved_record("b-old", proj_b, "Beta oldest pinned", 100),
+            sample_saved_record("b-2", proj_b, "Beta 2", 200),
+            sample_saved_record("b-3", proj_b, "Beta 3", 300),
+            sample_saved_record("b-4", proj_b, "Beta 4", 400),
+            sample_saved_record("b-5", proj_b, "Beta 5", 500),
+            sample_saved_record("b-6", proj_b, "Beta 6", 600),
+            sample_saved_record("b-7", proj_b, "Beta 7", 700),
+        ];
+
+        // Collapse project A and pin in explicit order: b-old first, then a-live.
+        let mut collapsed = HashSet::new();
+        collapsed.insert(proj_a.to_string());
+        let pinned_ids = vec!["b-old".to_string(), "a-live".to_string()];
+
+        let assembled = assemble_projects_tree_with_pinned(
+            vec![
+                sample_project(proj_a, "alpha", true),
+                sample_project(proj_b, "beta", false),
+            ],
+            running,
+            Vec::new(),
+            saved_seeds(&saved),
+            &collapsed,
+            &HashMap::new(),
+            &pinned_ids,
+            "",
+        );
+
+        // Pinned keeps exact pin order, includes collapsed project A (live, deduped) and
+        // past-the-cap session `b-old` from project B.
+        assert_eq!(assembled.pinned.len(), 2);
+        assert_eq!(assembled.pinned[0].project_name.as_ref(), "beta");
+        assert_eq!(assembled.pinned[0].item.pin_key, "b-old");
+        assert!(assembled.pinned[0].item.is_pinned);
+        assert_eq!(assembled.pinned[1].project_name.as_ref(), "alpha");
+        assert_eq!(assembled.pinned[1].item.pin_key, "a-live");
+        assert_eq!(
+            assembled.pinned[1].item.status,
+            ProjectAgentStatus::Streaming
+        );
+        assert!(assembled.pinned[1].item.is_pinned);
+
+        // Filtering by project name narrows pinned entries to that project.
+        let filtered_by_proj = assemble_projects_tree_with_pinned(
+            vec![
+                sample_project(proj_a, "alpha", true),
+                sample_project(proj_b, "beta", false),
+            ],
+            Vec::new(),
+            Vec::new(),
+            saved_seeds(&saved),
+            &collapsed,
+            &HashMap::new(),
+            &pinned_ids,
+            "beta",
+        );
+        assert_eq!(filtered_by_proj.pinned.len(), 1);
+        assert_eq!(filtered_by_proj.pinned[0].item.pin_key, "b-old");
     }
 
     #[test]

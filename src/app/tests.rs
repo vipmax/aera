@@ -2278,6 +2278,148 @@ fn periodic_update_poll_retries_after_startup_failure_and_picks_up_new_release(
 }
 
 #[gpui::test]
+fn projects_panel_renders_pinned_section_above_projects_and_toggles_pin(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_agent_chat::SavedAgentSession;
+    use gpui::Modifiers;
+
+    cx.update(init);
+
+    let root = std::env::temp_dir().join(format!(
+        "aera-app-pinned-sessions-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let alpha_dir = root.join("alpha");
+    let beta_dir = root.join("beta");
+    std::fs::create_dir_all(&alpha_dir).expect("alpha dir");
+    std::fs::create_dir_all(&beta_dir).expect("beta dir");
+    let alpha_path = alpha_dir.to_string_lossy().to_string();
+    let beta_path = beta_dir.to_string_lossy().to_string();
+
+    let saved_alpha = SavedAgentSession {
+        id: "sess-alpha".to_string(),
+        agent_id: "claude".to_string(),
+        agent_name: "Claude".to_string(),
+        profile: "Default".to_string(),
+        cwd: alpha_path.clone(),
+        title: "Alpha pinned task".to_string(),
+        message_count: 2,
+        prompt_count: 1,
+        items_json: String::new(),
+        created_at: 100,
+        updated_at: 200,
+        remote_host_id: None,
+        last_seq: 1,
+        role_id: None,
+        role_name: None,
+        custom_title: None,
+    };
+    let saved_beta = SavedAgentSession {
+        id: "sess-beta".to_string(),
+        agent_id: "claude".to_string(),
+        agent_name: "Claude".to_string(),
+        profile: "Default".to_string(),
+        cwd: beta_path.clone(),
+        title: "Beta pinned task".to_string(),
+        message_count: 2,
+        prompt_count: 1,
+        items_json: String::new(),
+        created_at: 100,
+        updated_at: 300,
+        remote_host_id: None,
+        last_seq: 1,
+        role_id: None,
+        role_name: None,
+        custom_title: None,
+    };
+
+    let (app, cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(alpha_dir.clone(), window, cx));
+    cx.run_until_parked();
+
+    app.update(cx, |app, cx| {
+        app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+        app.project_popover.recent_projects = vec![alpha_path.clone(), beta_path.clone()];
+        app.projects_panel.saved_sessions_cache = vec![saved_alpha, saved_beta];
+        app.projects_panel.saved_sessions_loaded = true;
+        app.projects_panel.saved_cache_revision += 1;
+        // Collapse both projects — pinned sessions must still render in Pinned above them.
+        app.projects_panel.collapsed_projects.insert(alpha_path);
+        app.projects_panel.collapsed_projects.insert(beta_path);
+        app.projects_panel.pinned_sessions =
+            vec!["sess-alpha".to_string(), "sess-beta".to_string()];
+        app.projects_panel.ui_revision += 1;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+
+    let pinned_header = cx
+        .debug_bounds("projects-pinned-header")
+        .expect("pinned header bounds");
+    let pinned_row_0 = cx
+        .debug_bounds("pinned-agent-row-0")
+        .expect("first pinned row");
+    let pinned_row_1 = cx
+        .debug_bounds("pinned-agent-row-1")
+        .expect("second pinned row");
+    let first_project_row = cx
+        .debug_bounds("project-tree-row-0")
+        .expect("first project folder row");
+
+    assert!(
+        pinned_header.origin.y < pinned_row_0.origin.y,
+        "pinned header must sit above pinned chats"
+    );
+    assert!(
+        pinned_row_0.origin.y < pinned_row_1.origin.y,
+        "pinned chats must preserve pin order"
+    );
+    assert!(
+        pinned_row_1.bottom() < first_project_row.origin.y,
+        "pinned section must sit above project folders"
+    );
+
+    // Clicking the Pinned header collapses its rows while keeping the header visible.
+    cx.simulate_click(pinned_header.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("projects-pinned-header").is_some());
+    assert!(cx.debug_bounds("pinned-agent-row-0").is_none());
+
+    // Clicking again expands Pinned, and clicking the pin button unpins the session.
+    cx.simulate_click(pinned_header.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let unpin_btn = cx
+        .debug_bounds("pinned-agent-pin-0")
+        .expect("unpin button bounds");
+    cx.simulate_click(unpin_btn.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.projects_panel.pinned_sessions, vec!["sess-beta"]);
+    });
+    assert!(cx.debug_bounds("pinned-agent-row-0").is_some());
+    assert!(cx.debug_bounds("pinned-agent-row-1").is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
 fn apply_repo_snapshot_preserves_collapsed_files_scroll_and_selection(
     cx: &mut gpui::TestAppContext,
 ) {

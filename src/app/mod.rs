@@ -547,6 +547,7 @@ impl AeraApp {
     ) -> Self {
         let initial_settings = startup.agent_settings;
         let mut recent_projects = startup.recent_projects;
+        let pinned_sessions = startup.pinned_sessions;
         let remote_hosts = startup.remote_hosts;
         let remote_projects = startup.remote_projects;
         let remote_registry = Arc::new(crate::remote_acp::SharedRemoteHosts::default());
@@ -1239,7 +1240,11 @@ impl AeraApp {
                 reload_in_flight: false,
                 reload_pending: false,
             },
-            projects_panel: ProjectsPanelState::new(projects_search_input, projects_rename_input),
+            projects_panel: ProjectsPanelState::new(
+                projects_search_input,
+                projects_rename_input,
+                pinned_sessions,
+            ),
             repo_watcher,
             watcher_task,
             #[cfg(test)]
@@ -1551,6 +1556,7 @@ impl AeraApp {
                     .detach();
                     rename_input
                 },
+                Vec::new(),
             ),
             repo_watcher: None,
             watcher_task: None,
