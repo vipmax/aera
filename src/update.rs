@@ -1359,12 +1359,10 @@ pub fn spawn_relaunch_helper(target_app: &Path) -> Result<(), String> {
             .map(Path::to_path_buf);
         let backup_exe = work_dir
             .as_deref()
-            .map(|dir| windows_backup_path(dir, &target_exe, pid))
-            .unwrap_or_default();
+            .map_or_default(|dir| windows_backup_path(dir, &target_exe, pid));
         let legacy_backup = work_dir
             .as_deref()
-            .map(|dir| dir.join("aera.exe.old"))
-            .unwrap_or_default();
+            .map_or_default(|dir| dir.join("aera.exe.old"));
 
         // Pass paths via environment variables (cleared before launching the updated app)
         // and hide the console via CREATE_NO_WINDOW instead of `-WindowStyle Hidden`.
