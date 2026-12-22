@@ -450,6 +450,8 @@ pub struct AeraApp {
     pub(crate) update_state: crate::update::UpdateState,
     pub(crate) update_badge_dismissed: bool,
     pub(crate) update_generation: u64,
+    pub(crate) update_poll_task: Option<gpui::Task<()>>,
+    pub(crate) update_restart_in_flight: bool,
     pub(crate) toolbar_window_drag_armed: bool,
 }
 
@@ -1300,8 +1302,16 @@ impl AeraApp {
             update_state: crate::update::UpdateState::Idle,
             update_badge_dismissed: false,
             update_generation: 0,
+            update_poll_task: None,
+            update_restart_in_flight: false,
             toolbar_window_drag_armed: false,
         };
+        #[cfg(target_os = "windows")]
+        cx.background_executor()
+            .spawn(async {
+                crate::update::cleanup_stale_update_artifacts();
+            })
+            .detach();
         if let Some(remote_key) = startup_remote_key {
             app.restore_startup_remote_project_if_any(Some(&remote_key), cx);
         } else if app.repo_root.is_some() {
@@ -1552,6 +1562,8 @@ impl AeraApp {
             update_state: crate::update::UpdateState::Idle,
             update_badge_dismissed: false,
             update_generation: 0,
+            update_poll_task: None,
+            update_restart_in_flight: false,
             toolbar_window_drag_armed: false,
         };
         let mut app = app;

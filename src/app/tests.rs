@@ -2193,6 +2193,91 @@ fn updates_ui_badge_and_settings_card_reflect_update_states(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
+fn periodic_update_poll_retries_after_startup_failure_and_picks_up_new_release(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, init};
+    use crate::update::UpdateState;
+    use gpui::http_client::{AsyncBody, FakeHttpClient, Response};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    cx.update(init);
+
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let count_for_http = Arc::clone(&request_count);
+    cx.update(|cx| {
+        cx.set_http_client(FakeHttpClient::create(move |_req| {
+            let attempt = count_for_http.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let body = if attempt == 0 {
+                    // First periodic check: still up-to-date.
+                    br#"{"tag_name":"v0.0.1","html_url":"https://github.com/vipmax/aera/releases/tag/v0.0.1","draft":false,"prerelease":false,"assets":[]}"#.as_slice()
+                } else {
+                    // Subsequent check: new release published while app remained open.
+                    br#"{"tag_name":"v9.9.9","html_url":"https://github.com/vipmax/aera/releases/tag/v9.9.9","draft":false,"prerelease":false,"assets":[]}"#.as_slice()
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .body(AsyncBody::from(body.to_vec()))
+                    .expect("build fake release response"))
+            }
+        }));
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-periodic-update-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    cx.run_until_parked();
+
+    // Start periodic polling while state is still Idle (simulating a failed silent startup check).
+    app.update(cx, |app, cx| {
+        app.update_poll_task = Some(AeraApp::spawn_periodic_update_poll(
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            cx,
+        ));
+    });
+
+    // After the short startup-retry delay (5s), the poll runs because state was Idle.
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.update_state, UpdateState::UpToDate);
+    });
+
+    // No extra check happens before the full 30s poll interval elapses.
+    cx.executor().advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+
+    // At 30s, the periodic check picks up the newly published v9.9.9 release on the fly.
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    app.read_with(cx, |app, _| {
+        let UpdateState::Available(update) = &app.update_state else {
+            panic!(
+                "expected UpdateState::Available, got {:?}",
+                app.update_state
+            );
+        };
+        assert_eq!(update.version.as_ref(), "9.9.9");
+        assert!(!app.update_badge_dismissed);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn apply_repo_snapshot_preserves_collapsed_files_scroll_and_selection(
     cx: &mut gpui::TestAppContext,
 ) {

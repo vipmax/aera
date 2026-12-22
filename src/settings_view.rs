@@ -1310,7 +1310,7 @@ impl AeraApp {
                             div()
                                 .text_size(aera_ui::rem_px(10.5))
                                 .text_color(theme.gutter_foreground)
-                                .child("No matching DMG or SHA256SUMS.txt asset in this release; open Release Notes to download manually."),
+                                .child("No matching installer or SHA256SUMS.txt asset in this release; open Release Notes to download manually."),
                         )
                     }),
             )

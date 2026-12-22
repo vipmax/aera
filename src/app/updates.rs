@@ -1,9 +1,14 @@
+use std::time::Duration;
+
 use super::{AeraApp, Context, Window};
 use crate::update::{
     AvailableUpdate, CURRENT_VERSION, UpdateCheckResult, UpdateState, check_for_update,
     download_dmg_bytes_with_progress, fetch_expected_sha256, spawn_relaunch_helper,
     verify_and_install_dmg,
 };
+
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_mins(30);
+const UPDATE_STARTUP_RETRY_DELAY: Duration = Duration::from_mins(5);
 
 fn progress_fraction(downloaded: u64, total: Option<u64>) -> Option<f32> {
     let total = total.filter(|&t| t > 0)?;
@@ -19,6 +24,52 @@ fn progress_fraction(downloaded: u64, total: Option<u64>) -> Option<f32> {
 impl AeraApp {
     pub(crate) fn spawn_startup_update_check(&mut self, cx: &mut Context<Self>) {
         self.start_update_check(true, cx);
+        self.update_poll_task = Some(Self::spawn_periodic_update_poll(
+            UPDATE_STARTUP_RETRY_DELAY,
+            UPDATE_POLL_INTERVAL,
+            cx,
+        ));
+    }
+
+    pub(crate) fn spawn_periodic_update_poll(
+        startup_retry_delay: Duration,
+        poll_interval: Duration,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<()> {
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let initial_wait = startup_retry_delay.min(poll_interval);
+            background.timer(initial_wait).await;
+
+            let Ok(needs_quick_retry) =
+                this.read_with(cx, |app, _| matches!(app.update_state, UpdateState::Idle))
+            else {
+                return;
+            };
+
+            if !needs_quick_retry
+                && let Some(remaining) = poll_interval.checked_sub(initial_wait)
+                && !remaining.is_zero()
+            {
+                background.timer(remaining).await;
+            }
+            if this
+                .update(cx, |app, cx| app.start_update_check(true, cx))
+                .is_err()
+            {
+                return;
+            }
+
+            loop {
+                background.timer(poll_interval).await;
+                if this
+                    .update(cx, |app, cx| app.start_update_check(true, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
     }
 
     pub(crate) fn check_for_updates_manually(&mut self, cx: &mut Context<Self>) {
@@ -68,6 +119,19 @@ impl AeraApp {
                         let unchanged_version = app
                             .current_available_update()
                             .is_some_and(|prev| prev.version == update.version);
+                        // Don't erase an active install error for the same version on a silent background poll.
+                        if silent_on_error
+                            && unchanged_version
+                            && matches!(
+                                app.update_state,
+                                UpdateState::Failed {
+                                    update: Some(_),
+                                    ..
+                                }
+                            )
+                        {
+                            return;
+                        }
                         if !unchanged_version || !silent_on_error {
                             app.update_badge_dismissed = false;
                         }
@@ -211,7 +275,7 @@ impl AeraApp {
                     }
                     app.update_state = UpdateState::Installing {
                         update: update.clone(),
-                        stage: "Verifying & installing Aera.app...".into(),
+                        stage: "Verifying & installing update...".into(),
                         progress: Some(1.0),
                         downloaded_bytes: dmg_size,
                         total_bytes: Some(dmg_size),
@@ -248,20 +312,35 @@ impl AeraApp {
     }
 
     pub(crate) fn restart_to_apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_restart_in_flight {
+            return;
+        }
         let UpdateState::ReadyToRestart { update, target_app } = &self.update_state else {
             return;
         };
+        self.update_restart_in_flight = true;
         let update = update.clone();
         let target_app = target_app.clone();
-        if let Err(err) = spawn_relaunch_helper(&target_app) {
-            self.update_state = UpdateState::Failed {
-                message: err.into(),
-                update: Some(update),
-            };
-            cx.notify();
-            return;
-        }
-        cx.quit();
+        let background = cx.background_executor().clone();
+        // Spawn the relaunch helper off the UI thread so Windows `CreateProcessW` cannot pump
+        // the Win32 message loop and re-enter GPUI while `AppCell` is mutably borrowed.
+        cx.spawn(async move |this, cx| {
+            let result = background
+                .spawn(async move { spawn_relaunch_helper(&target_app) })
+                .await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(()) => cx.quit(),
+                Err(err) => {
+                    app.update_restart_in_flight = false;
+                    app.update_state = UpdateState::Failed {
+                        message: err.into(),
+                        update: Some(update),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn dismiss_available_update(&mut self, cx: &mut Context<Self>) {
