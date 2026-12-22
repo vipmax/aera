@@ -12,6 +12,148 @@ dev:
 profile:
     @just _run-app profiling
 
+# Run all workspace checks (format, clippy -D warnings, and tests) using a shared target cache.
+check *args:
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    @just test {{args}}
+
+# Prune stale build hashes, incremental caches, and orphaned .rcgu.o files in target/ (supports Cargo's build/<crate>/<hash> layout).
+clean-stale days="3":
+    #!/usr/bin/env python3
+    import os, pathlib, shutil, sys, time
+
+    target = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    if not target.exists():
+        print(f"No target directory at {target}")
+        sys.exit(0)
+
+    days = float("{{days}}")
+    cutoff = time.time() - days * 86400.0
+
+    def dir_size(root: pathlib.Path) -> int:
+        seen = set()
+        total = 0
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                total += st.st_blocks * 512
+        return total
+
+    def newest_mtime(root: pathlib.Path) -> float:
+        try:
+            mt = root.stat().st_mtime
+        except OSError:
+            return 0.0
+        for dp, _, fns in os.walk(root):
+            for fn in fns:
+                try:
+                    t = os.lstat(os.path.join(dp, fn)).st_mtime
+                    if t > mt:
+                        mt = t
+                except OSError:
+                    pass
+        return mt
+
+    def profile_dirs(base: pathlib.Path):
+        for child in base.iterdir():
+            if not child.is_dir() or child.name in ("tmp", "doc") or child.name.startswith("."):
+                continue
+            if (child / "build").is_dir() or (child / "incremental").is_dir():
+                yield child
+            else:
+                # Target triple directory (e.g. x86_64-pc-windows-gnu/debug)
+                for sub in child.iterdir():
+                    if sub.is_dir() and ((sub / "build").is_dir() or (sub / "incremental").is_dir()):
+                        yield sub
+
+    before = dir_size(target)
+    removed_dirs = 0
+    removed_rcgu = 0
+
+    for pdir in list(profile_dirs(target)):
+        inc_dir = pdir / "incremental"
+        inc_inodes = set()
+        if inc_dir.is_dir():
+            for entry in list(inc_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                if newest_mtime(entry) < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed_dirs += 1
+                else:
+                    for dp, _, fns in os.walk(entry):
+                        for fn in fns:
+                            try:
+                                st = os.lstat(os.path.join(dp, fn))
+                                inc_inodes.add((st.st_dev, st.st_ino))
+                            except OSError:
+                                pass
+
+        build_dir = pdir / "build"
+        if build_dir.is_dir():
+            for crate_dir in list(build_dir.iterdir()):
+                if not crate_dir.is_dir():
+                    continue
+                for hash_dir in list(crate_dir.iterdir()):
+                    if not hash_dir.is_dir():
+                        continue
+                    # Legacy layout (build/<crate>-<hash>) has no nested hash dirs; check for out/ or fingerprint/
+                    if not ((hash_dir / "out").is_dir() or (hash_dir / "fingerprint").is_dir()):
+                        continue
+                    if newest_mtime(hash_dir) < cutoff:
+                        shutil.rmtree(hash_dir, ignore_errors=True)
+                        removed_dirs += 1
+                        continue
+                    out_dir = hash_dir / "out"
+                    if out_dir.is_dir():
+                        out_entries = list(out_dir.iterdir())
+                        latest_artifact_mt = 0.0
+                        for f in out_entries:
+                            if f.name.endswith(".rcgu.o"):
+                                continue
+                            try:
+                                t = f.lstat().st_mtime
+                                if t > latest_artifact_mt:
+                                    latest_artifact_mt = t
+                            except OSError:
+                                pass
+                        for f in out_entries:
+                            if not f.name.endswith(".rcgu.o"):
+                                continue
+                            try:
+                                st = f.lstat()
+                            except OSError:
+                                continue
+                            is_stale_session = latest_artifact_mt > 0.0 and st.st_mtime < (latest_artifact_mt - 5.0)
+                            if is_stale_session and (st.st_dev, st.st_ino) not in inc_inodes:
+                                try:
+                                    f.unlink()
+                                    removed_rcgu += 1
+                                except OSError:
+                                    pass
+                try:
+                    if not any(crate_dir.iterdir()):
+                        crate_dir.rmdir()
+                except OSError:
+                    pass
+
+    after = dir_size(target)
+    reclaimed = max(0, before - after)
+    print(
+        f"Cleaned {removed_dirs} stale dirs and {removed_rcgu} orphaned .rcgu.o files "
+        f"(older than {days:g}d): {before / 1024**3:.2f} GiB -> {after / 1024**3:.2f} GiB "
+        f"(freed {reclaimed / 1024**3:.2f} GiB)"
+    )
+
 # Run all workspace tests quickly (uses cargo-nextest if installed, otherwise skips empty doctests).
 test *args:
     #!/usr/bin/env zsh
@@ -286,7 +428,7 @@ check-windows:
         printf 'Missing llvm-windres (set RC=/path/to/llvm-windres or install llvm).\n' >&2
         exit 1
     fi
-    RC="$rc_bin" RUSTFLAGS="-D warnings" cargo-zigbuild clippy --workspace --all-targets --target x86_64-pc-windows-gnu --locked
+    RC="$rc_bin" cargo-zigbuild clippy --workspace --all-targets --target x86_64-pc-windows-gnu --locked -- -D warnings
 
 # Attach Instruments (xctrace) to a running aera process and record a trace.
 trace duration="20s" template="Time Profiler":

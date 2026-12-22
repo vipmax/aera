@@ -50,19 +50,25 @@ Guidance for coding agents working in the `aera` workspace.
 
 ## Build, Lint, and Test Commands
 
-CI runs with `RUSTFLAGS="-D warnings"`. Always verify changes across the full workspace before finishing:
+CI runs with `RUSTFLAGS="-D warnings"`. Locally, pass `-D warnings` via `cargo clippy -- -D warnings` instead of setting `RUSTFLAGS` so `build`, `clippy`, and `test` share a single dependency cache in `target/`. Prefer workspace-wide `just test` (with optional test-name filters) over `cargo test -p <crate>` to avoid duplicating feature-unification hashes and incremental caches per sub-crate.
+
+Always verify changes across the full workspace before finishing:
 
 ```sh
 cargo fmt --all -- --check
-RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked
-RUSTFLAGS="-D warnings" cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+just test
 ```
+
+(`just test` uses `cargo nextest` when installed, or `cargo test --workspace --locked --lib --bins --tests` otherwise.)
 
 Useful local commands:
 
 ```sh
+just dev                                              # Fast incremental dev build (optimized deps, no debuginfo)
+just profile                                          # Release build with line-tables-only for Instruments tracing
+just clean-stale                                      # Prune stale target/ build hashes, incremental caches, and leaked .rcgu.o
 cargo run --release                                   # Run the app
-just dev                                              # Run with profiling symbols + RUST_BACKTRACE=1
 cargo run -p aera-agent-chat --example standalone     # Run standalone agent chat example
 just package                                          # Build dist/Aera.app and dist/Aera-*.dmg
 ```
