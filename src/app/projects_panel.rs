@@ -96,6 +96,7 @@ pub(crate) struct ProjectsPanelState {
     pub(crate) rename_input: Entity<TextInput>,
     pub(crate) rename_focus_sub: Option<gpui::Subscription>,
     pub(crate) scroll_handle: gpui::ScrollHandle,
+    pub(crate) suppress_hover_on_scroll: bool,
 }
 
 impl ProjectsPanelState {
@@ -133,6 +134,7 @@ impl ProjectsPanelState {
             rename_input,
             rename_focus_sub: None,
             scroll_handle: gpui::ScrollHandle::new(),
+            suppress_hover_on_scroll: false,
         }
     }
 }
@@ -2151,6 +2153,7 @@ impl AeraApp {
                 })
                 .flatten()
             });
+            let suppress_hover = self.projects_panel.suppress_hover_on_scroll;
             let pinned_section = (!pinned.is_empty()).then(|| {
                 self.render_pinned_section(
                     panel_id,
@@ -2158,6 +2161,7 @@ impl AeraApp {
                     !groups.is_empty(),
                     is_query_empty,
                     &active_agent_sessions,
+                    suppress_hover,
                     cx,
                 )
             });
@@ -2168,6 +2172,7 @@ impl AeraApp {
                     ix,
                     group,
                     &active_agent_sessions,
+                    suppress_hover,
                     cx,
                 ));
             }
@@ -2179,9 +2184,22 @@ impl AeraApp {
                 .child(
                     div()
                         .id(("projects-tree-scroll", panel_id.index()))
+                        .debug_selector(|| "projects-tree-scroll".to_string())
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.projects_panel.scroll_handle)
+                        .on_scroll(cx.listener(|this, _, _, cx| {
+                            if !this.projects_panel.suppress_hover_on_scroll {
+                                this.projects_panel.suppress_hover_on_scroll = true;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(|this, _, _, cx| {
+                            if this.projects_panel.suppress_hover_on_scroll {
+                                this.projects_panel.suppress_hover_on_scroll = false;
+                                cx.notify();
+                            }
+                        }))
                         .px_1p5()
                         .py_1p5()
                         .flex()
@@ -2208,6 +2226,7 @@ impl AeraApp {
             .child(body)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_pinned_section(
         &self,
         panel_id: PanelId,
@@ -2215,6 +2234,7 @@ impl AeraApp {
         has_projects_below: bool,
         is_query_empty: bool,
         active_agent_sessions: &[Option<usize>; 3],
+        suppress_hover: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme;
@@ -2237,7 +2257,9 @@ impl AeraApp {
             .items_center()
             .justify_between()
             .gap(px(6.0))
-            .hover(|s| s.bg(theme.button_hover_bg().alpha(0.6)))
+            .when(!suppress_hover, |el| {
+                el.hover(|s| s.bg(theme.button_hover_bg().alpha(0.6)))
+            })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_pinned_section_collapsed(cx);
             }))
@@ -2285,7 +2307,9 @@ impl AeraApp {
                     .items_center()
                     .justify_center()
                     .opacity(0.7)
-                    .group_hover("projects-pinned-header", |s| s.opacity(1.0))
+                    .when(!suppress_hover, |el| {
+                        el.group_hover("projects-pinned-header", |s| s.opacity(1.0))
+                    })
                     .child(crate::icons::render_icon(
                         chevron,
                         11.0,
@@ -2304,6 +2328,7 @@ impl AeraApp {
                     Some(&entry.project_name),
                     true,
                     active_agent_sessions,
+                    suppress_hover,
                     cx,
                 ));
             }
@@ -2331,12 +2356,14 @@ impl AeraApp {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_project_group(
         &self,
         panel_id: PanelId,
         group_ix: usize,
         group: &ProjectTreeGroup,
         active_agent_sessions: &[Option<usize>; 3],
+        suppress_hover: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme;
@@ -2404,7 +2431,9 @@ impl AeraApp {
                             .items_center()
                             .justify_center()
                             .opacity(0.75)
-                            .group_hover("project-tree-row", |s| s.opacity(1.0))
+                            .when(!suppress_hover, |el| {
+                                el.group_hover("project-tree-row", |s| s.opacity(1.0))
+                            })
                             .child(crate::icons::render_icon(
                                 folder_icon,
                                 14.0,
@@ -2503,8 +2532,10 @@ impl AeraApp {
                             .items_center()
                             .justify_center()
                             .opacity(0.0)
-                            .group_hover("project-tree-row", |s| s.opacity(1.0))
-                            .hover(|s| s.bg(theme.button_hover_bg()))
+                            .when(!suppress_hover, |el| {
+                                el.group_hover("project-tree-row", |s| s.opacity(1.0))
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -2540,6 +2571,7 @@ impl AeraApp {
                         None,
                         false,
                         active_agent_sessions,
+                        suppress_hover,
                         cx,
                     ));
                 }
@@ -2638,6 +2670,7 @@ impl AeraApp {
         pinned_project_name: Option<&SharedString>,
         from_pinned_section: bool,
         active_agent_sessions: &[Option<usize>; 3],
+        suppress_hover: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme;
@@ -2681,12 +2714,8 @@ impl AeraApp {
             } else {
                 gpui::transparent_black().into()
             })
-            .hover(move |s| {
-                if is_active_in_agent_panel {
-                    s
-                } else {
-                    s.bg(theme.button_hover_bg().alpha(0.55))
-                }
+            .when(!suppress_hover && !is_active_in_agent_panel, |el| {
+                el.hover(move |s| s.bg(theme.button_hover_bg().alpha(0.55)))
             })
             .flex()
             .items_center()
@@ -4018,5 +4047,65 @@ mod tests {
             draws.get() > baseline_visible,
             "visible pulsing dot must advance via the shared 12 fps pulse clock"
         );
+    }
+
+    #[gpui::test]
+    fn projects_panel_suppresses_hover_on_scroll_until_pointer_moves(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::{AeraApp, PanelContent, PanelId, init};
+        use gpui::{Modifiers, MouseMoveEvent, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+
+        cx.update(init);
+
+        let root = std::env::temp_dir().join(format!(
+            "aera-projects-scroll-hover-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let root_str = root.to_string_lossy().to_string();
+
+        let (app, cx) =
+            cx.add_window_view(|window, cx| AeraApp::new_for_test(root.clone(), window, cx));
+        cx.run_until_parked();
+
+        app.update(cx, |app, cx| {
+            app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+            app.project_popover.recent_projects = vec![root_str.clone()];
+            app.projects_panel.ui_revision += 1;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        });
+
+        let cursor = cx
+            .debug_bounds("projects-tree-scroll")
+            .expect("projects-tree-scroll bounds")
+            .center();
+
+        cx.simulate_event(ScrollEvent {
+            position: cursor,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(app.read_with(cx, |a, _| a.projects_panel.suppress_hover_on_scroll));
+
+        cx.simulate_event(MouseMoveEvent {
+            position: point(cursor.x + px(4.0), cursor.y),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!app.read_with(cx, |a, _| a.projects_panel.suppress_hover_on_scroll));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
