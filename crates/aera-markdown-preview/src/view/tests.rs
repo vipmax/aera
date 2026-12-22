@@ -1566,3 +1566,248 @@ fn inline_quote_code_block_lines_and_context_menu_escape(cx: &mut TestAppContext
         assert_eq!(view.read_with(cx, |v, _| v.search_query().to_string()), "");
     }
 }
+
+const TINY_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[gpui::test]
+fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_background(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Mutex;
+
+    use gpui::http_client::{AsyncBody, FakeHttpClient, Response};
+
+    cx.update(init);
+
+    let cache_dir = std::env::temp_dir().join(format!(
+        "aera_md_shared_img_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let png_v1 = minimal_rgba_png(1600, 900);
+    let png_v2 = minimal_rgba_png(800, 450);
+    let (v2_gate_tx, v2_gate_rx) = futures::channel::oneshot::channel::<()>();
+    let v2_gate_rx = Arc::new(Mutex::new(Some(v2_gate_rx)));
+    let seen_inm: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_client = seen_inm.clone();
+    cx.update(|cx| {
+        crate::set_image_disk_cache_dir(Some(cache_dir.clone()), cx);
+        cx.set_http_client(FakeHttpClient::create(move |req| {
+            let inm = req
+                .headers()
+                .get("if-none-match")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let call = {
+                let mut guard = seen_for_client.lock().expect("lock");
+                guard.push(inm);
+                guard.len()
+            };
+            let v1 = png_v1.clone();
+            let v2 = png_v2.clone();
+            let v2_rx = if call >= 4 {
+                v2_gate_rx.lock().expect("lock").take()
+            } else {
+                None
+            };
+            async move {
+                match call {
+                    // 1. Initial download (even with long max-age, future opens still revalidate).
+                    1 => Ok(Response::builder()
+                        .status(200)
+                        .header("content-type", "image/png")
+                        .header("cache-control", "public, max-age=31536000")
+                        .header("etag", "\"v1\"")
+                        .body(AsyncBody::from_bytes(v1.into()))
+                        .expect("v1 response")),
+                    // 2. Second view opens: RAM hit immediately + background 304 Not Modified.
+                    2 => Ok(Response::builder()
+                        .status(304)
+                        .header("etag", "\"v1\"")
+                        .body(AsyncBody::empty())
+                        .expect("304 response")),
+                    // 3. Restart (disk hit immediately) + server ignores ETag and returns same bytes:
+                    //    SHA-256 matches so RenderImage is NOT replaced.
+                    3 => Ok(Response::builder()
+                        .status(200)
+                        .header("content-type", "image/png")
+                        .header("etag", "\"v1\"")
+                        .body(AsyncBody::from_bytes(v1.into()))
+                        .expect("same-bytes 200 response")),
+                    // 4. Remote content at the same URL changes: hold on gate so we can verify
+                    //    cached v1 renders immediately while v2 is still downloading.
+                    _ => {
+                        if let Some(rx) = v2_rx {
+                            let _ = rx.await;
+                        }
+                        Ok(Response::builder()
+                            .status(200)
+                            .header("content-type", "image/png")
+                            .header("etag", "\"v2\"")
+                            .body(AsyncBody::from_bytes(v2.into()))
+                            .expect("v2 response"))
+                    }
+                }
+            }
+        }));
+    });
+
+    let url = "https://cdn.example.test/hero.png";
+    let md = format!("# Demo\n\n![hero]({url})\n");
+    let source = MarkdownImageSource::Remote(SharedUri::from(url.to_string()));
+
+    // 1. Constructing MarkdownPreviewView prefetches the image before any draw().
+    let (view1, vcx1) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/README.md"),
+            "README.md".to_string(),
+            None,
+            md.clone(),
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+    vcx1.run_until_parked();
+    let cache_entity = view1.read_with(vcx1, |v, _| v.image_cache.clone());
+    assert_eq!(
+        cache_entity.read_with(vcx1, |c, _| c.loaded_dimensions_for_test(&source)),
+        Some((1600, 900)),
+        "images must decode at full native resolution without downscaling"
+    );
+    let v1_image_id = cache_entity
+        .read_with(vcx1, |c, _| c.loaded_image_id_for_test(&source))
+        .expect("v1 image id");
+
+    // 2. Opening a second view immediately has the cached image in RAM and revalidates in background (304).
+    let (_view2, vcx2) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/README.md"),
+            "README.md".to_string(),
+            None,
+            md.clone(),
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+    assert!(
+        cache_entity.read_with(vcx2, |c, _| c.has_loaded_for_test(&source)),
+        "second view should immediately display the cached RAM image before revalidation finishes"
+    );
+    vcx2.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    vcx2.run_until_parked();
+    assert_eq!(
+        cache_entity.read_with(vcx2, |c, _| c.loaded_image_id_for_test(&source)),
+        Some(v1_image_id),
+        "304 revalidation must keep the existing RenderImage untouched"
+    );
+
+    // 3. Clearing RAM cache simulates an app restart: disk cache loads immediately,
+    //    then background 200 with identical bytes skips re-decode/replacement via SHA-256.
+    cache_entity.update(vcx2, |cache, cx| {
+        cache.clear_for_test(cx);
+    });
+    let (_view3, vcx3) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/README.md"),
+            "README.md".to_string(),
+            None,
+            md.clone(),
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+    vcx3.run_until_parked();
+    assert_eq!(
+        cache_entity.read_with(vcx3, |c, _| c.loaded_dimensions_for_test(&source)),
+        Some((1600, 900))
+    );
+    let disk_image_id = cache_entity
+        .read_with(vcx3, |c, _| c.loaded_image_id_for_test(&source))
+        .expect("disk image id");
+
+    // 4. Opening again when the server has updated the image at the same URL swaps in v2 in the background.
+    let (_view4, vcx4) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/README.md"),
+            "README.md".to_string(),
+            None,
+            md,
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+    // Cached v1 is immediately available and drawable while v2 is still in flight.
+    assert_eq!(
+        cache_entity.read_with(vcx4, |c, _| c.loaded_image_id_for_test(&source)),
+        Some(disk_image_id)
+    );
+    vcx4.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert_eq!(
+        cache_entity.read_with(vcx4, |c, _| c.loaded_dimensions_for_test(&source)),
+        Some((1600, 900))
+    );
+
+    // Release the background response: v2 replaces the cached image and notifies the view.
+    v2_gate_tx.send(()).expect("release v2 response");
+    vcx4.run_until_parked();
+    assert_eq!(
+        cache_entity.read_with(vcx4, |c, _| c.loaded_dimensions_for_test(&source)),
+        Some((800, 450)),
+        "updated bytes at the same URL must replace the cached image"
+    );
+    assert_ne!(
+        cache_entity.read_with(vcx4, |c, _| c.loaded_image_id_for_test(&source)),
+        Some(disk_image_id)
+    );
+
+    let recorded = seen_inm.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            None,
+            Some("\"v1\"".to_string()),
+            Some("\"v1\"".to_string()),
+            Some("\"v1\"".to_string()),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[gpui::test]
+fn data_uri_images_decode_and_cache(cx: &mut TestAppContext) {
+    cx.update(init);
+    let data_uri = format!("data:image/png;base64,{TINY_PNG_BASE64}");
+    let md = format!("![dot]({data_uri})\n");
+    let source = MarkdownImageSource::DataUri(SharedString::from(data_uri));
+
+    let (view, vcx) = cx.add_window_view(|_, cx| {
+        MarkdownPreviewView::new(
+            PathBuf::from("/tmp/DATA.md"),
+            "DATA.md".to_string(),
+            None,
+            md,
+            Arc::new(MarkdownPreviewTheme::default()),
+            cx,
+        )
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let cache_entity = view.read_with(vcx, |v, _| v.image_cache.clone());
+    assert!(
+        cache_entity.read_with(vcx, |c, _| c.has_loaded_for_test(&source)),
+        "base64 data URI image should decode into the shared cache"
+    );
+}

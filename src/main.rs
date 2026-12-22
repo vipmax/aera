@@ -196,7 +196,14 @@ fn main() {
         set_macos_dock_icon();
 
         app::init(cx);
-        cx.set_http_client(Arc::new(http_client::AeraHttpClient::new()));
+        aera_markdown_preview::set_image_disk_cache_dir(storage::default_image_cache_dir(), cx);
+        let http_client = Arc::new(http_client::AeraHttpClient::new());
+        cx.set_http_client(http_client.clone());
+        cx.background_executor()
+            .spawn(async move {
+                http_client.warmup();
+            })
+            .detach();
 
         let db = storage::default_db_path().and_then(|p| storage::AppDatabase::open(&p).ok());
         let startup = db

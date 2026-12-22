@@ -13,11 +13,13 @@ use gpui::{
     Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, ImageSource, InspectorElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
-    Pixels, Point, Render, RenderImage, Resource, RetainAllImageCache, ScrollEvent, ScrollHandle,
-    SharedString, SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled,
-    StyledText, Task, UnderlineStyle, Window, actions, anchored, deferred, div, font, point,
+    Pixels, Point, Render, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString,
+    SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, StyledText, Task,
+    UnderlineStyle, Window, actions, anchored, deferred, div, font, point,
     prelude::FluentBuilder as _, px, size, svg,
 };
+
+use crate::image_cache::{MarkdownImageCache, MarkdownImageSource};
 
 use crate::parser::{
     MdAlertKind, MdAlignment, MdBlock, MdImage, MdListItem, ParsedDocument, RichText,
@@ -172,7 +174,7 @@ pub struct MarkdownPreviewView {
     pending_mermaid_retain: bool,
     scroll_handle: ScrollHandle,
     outer_scroll_filter: mermaid::HorizontalScrollFilter,
-    image_cache: Entity<RetainAllImageCache>,
+    image_cache: Entity<MarkdownImageCache>,
     text_blocks: TextBlockRegistry,
     heading_bounds: HeadingBoundsRegistry,
     code_cache: RefCell<HashMap<usize, CachedCodeBlock>>,
@@ -227,7 +229,8 @@ impl MarkdownPreviewView {
             this.mermaid_cache.clear(cx);
         })
         .detach();
-        Self {
+        let image_cache = MarkdownImageCache::global(cx);
+        let this = Self {
             focus_handle: cx.focus_handle(),
             search_focus_handle: cx.focus_handle(),
             file_path,
@@ -245,7 +248,7 @@ impl MarkdownPreviewView {
             pending_mermaid_retain: false,
             scroll_handle: ScrollHandle::new(),
             outer_scroll_filter: mermaid::HorizontalScrollFilter::default(),
-            image_cache: RetainAllImageCache::new(cx),
+            image_cache,
             text_blocks: Rc::new(RefCell::new(Vec::new())),
             heading_bounds: Rc::new(RefCell::new(HashMap::new())),
             code_cache: RefCell::new(HashMap::new()),
@@ -264,7 +267,9 @@ impl MarkdownPreviewView {
             search_query: String::new(),
             search_matches: Vec::new(),
             current_match: None,
-        }
+        };
+        this.prefetch_document_images(cx);
+        this
     }
 
     #[must_use]
@@ -452,6 +457,7 @@ impl MarkdownPreviewView {
                 cx.emit(MarkdownPreviewEvent::InlineQuoteSlotsRemoved(removed_ids));
             }
         }
+        self.prefetch_document_images(cx);
         self.recompute_search(false);
         cx.notify();
     }
@@ -661,16 +667,27 @@ impl MarkdownPreviewView {
     }
 
     pub fn resolve_image_source(&self, url: &str) -> Option<ImageSource> {
-        self.resolve_image_resource(url).map(ImageSource::Resource)
+        match self.resolve_markdown_image(url)? {
+            MarkdownImageSource::Remote(uri) => Some(ImageSource::Resource(Resource::Uri(uri))),
+            MarkdownImageSource::Local(path) => Some(ImageSource::Resource(Resource::Path(path))),
+            MarkdownImageSource::DataUri(_) => None,
+        }
     }
 
-    fn resolve_image_resource(&self, url: &str) -> Option<Resource> {
+    fn resolve_markdown_image(&self, url: &str) -> Option<MarkdownImageSource> {
         let trimmed = url.trim();
-        if trimmed.is_empty() || trimmed.starts_with("data:") {
+        if trimmed.is_empty() {
             return None;
         }
+        if trimmed.starts_with("data:") {
+            return Some(MarkdownImageSource::DataUri(SharedString::from(
+                trimmed.to_string(),
+            )));
+        }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return Some(Resource::Uri(SharedUri::from(trimmed.to_string())));
+            return Some(MarkdownImageSource::Remote(SharedUri::from(
+                trimmed.to_string(),
+            )));
         }
 
         let decoded = percent_decode(trimmed.strip_prefix("file://").unwrap_or(trimmed));
@@ -708,7 +725,30 @@ impl MarkdownPreviewView {
         let normalized = normalize_path(&resolved);
         normalized
             .exists()
-            .then(|| Resource::Path(Arc::from(normalized.as_path())))
+            .then(|| MarkdownImageSource::Local(Arc::from(normalized.as_path())))
+    }
+
+    fn prefetch_document_images(&self, cx: &mut App) {
+        let mut urls = Vec::new();
+        collect_document_image_urls(&self.document.blocks, &mut urls);
+        collect_document_image_urls(&self.document.footnotes, &mut urls);
+        if urls.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let sources: Vec<MarkdownImageSource> = urls
+            .into_iter()
+            .filter_map(|url| self.resolve_markdown_image(url))
+            .filter(|source| seen.insert(source.cache_key()))
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        self.image_cache.update(cx, |cache, cx| {
+            for source in &sources {
+                cache.prefetch(source, cx);
+            }
+        });
     }
 
     fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
@@ -2054,7 +2094,7 @@ impl MarkdownPreviewView {
             .items_start()
             .gap(px(10.0));
         for (idx, image) in images.iter().enumerate() {
-            if let Some(resource) = self.resolve_image_resource(&image.url) {
+            if let Some(source) = self.resolve_markdown_image(&image.url) {
                 let caption = if !image.title.is_empty() {
                     Some(image.title.clone())
                 } else if !image.alt.is_empty() {
@@ -2065,7 +2105,13 @@ impl MarkdownPreviewView {
                 let has_caption = caption.is_some();
                 let placeholder_color = theme.fg_dim;
                 let fallback_fg = theme.fg_muted;
-                let fallback_label = if image.alt.is_empty() {
+                let fallback_label = if image.url.trim_start().starts_with("data:") {
+                    if image.alt.is_empty() {
+                        "Failed to load embedded image".to_string()
+                    } else {
+                        format!("Failed to load \"{}\"", image.alt)
+                    }
+                } else if image.alt.is_empty() {
                     format!("Failed to load image: {}", image.url)
                 } else {
                     format!("Failed to load \"{}\" ({})", image.alt, image.url)
@@ -2087,7 +2133,7 @@ impl MarkdownPreviewView {
                                         "md-image",
                                         block_id.wrapping_mul(1024).wrapping_add(idx),
                                     )),
-                                    resource,
+                                    source,
                                     image_cache: self.image_cache.clone(),
                                     max_doc_width,
                                     max_height: 460.0,
@@ -2466,7 +2512,6 @@ impl Render for MarkdownPreviewView {
             .map(|anchor| self.render_context_menu(anchor, cx));
 
         div()
-            .image_cache(self.image_cache.clone())
             .id("markdown-preview-root")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -2554,6 +2599,33 @@ impl Render for MarkdownPreviewView {
 }
 
 const IMAGE_LOADING_DELAY: Duration = Duration::from_millis(200);
+
+fn collect_document_image_urls<'a>(blocks: &'a [MdBlock], out: &mut Vec<&'a str>) {
+    for block in blocks {
+        match block {
+            MdBlock::Images { images, .. } => {
+                for image in images {
+                    out.push(image.url.as_str());
+                }
+            }
+            MdBlock::List { items, .. } => {
+                for item in items {
+                    collect_document_image_urls(&item.blocks, out);
+                }
+            }
+            MdBlock::BlockQuote { blocks, .. } | MdBlock::FootnoteDefinition { blocks, .. } => {
+                collect_document_image_urls(blocks, out);
+            }
+            MdBlock::Heading { .. }
+            | MdBlock::Paragraph { .. }
+            | MdBlock::CodeBlock { .. }
+            | MdBlock::Table { .. }
+            | MdBlock::ThematicBreak
+            | MdBlock::MetadataBlock { .. }
+            | MdBlock::HtmlBlock { .. } => {}
+        }
+    }
+}
 
 mod image_element;
 mod links;

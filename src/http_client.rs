@@ -1,17 +1,16 @@
 //! HTTP client implementation for GPUI asset & image loading.
 //!
 //! Bridges GPUI's `HttpClient` trait onto `reqwest` running on a shared Tokio
-//! runtime via `async_channel`, ensuring a default `User-Agent` header is sent
-//! (required by hosts like Imgur that rate-limit requests without one).
+//! runtime, with HTTP/2 keep-alive, streaming response bodies, request
+//! cancellation on drop, and a default `User-Agent` header (required by hosts
+//! like Imgur that rate-limit requests without one).
 
 use std::fmt;
-use std::pin::Pin;
 use std::sync::OnceLock;
-use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::anyhow;
-use futures::{AsyncRead, AsyncReadExt as _, FutureExt as _, Stream as _, future::BoxFuture};
+use futures::{AsyncReadExt as _, FutureExt as _, TryStreamExt as _, future::BoxFuture};
 use gpui::http_client::{
     AsyncBody, HttpClient, Inner, RedirectPolicy, RequestTimeout, Response, Url,
     http::{self, HeaderValue},
@@ -21,36 +20,37 @@ const DEFAULT_USER_AGENT: &str = "aera/0.1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct ClientPair {
-    follow_redirects: reqwest::Client,
-    no_redirect: reqwest::Client,
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
-impl ClientPair {
-    fn build(user_agent: &str) -> Result<Self, String> {
-        let base_builder = |redirect_policy: reqwest::redirect::Policy| {
-            reqwest::Client::builder()
-                .use_rustls_tls()
-                .user_agent(user_agent)
-                .connect_timeout(CONNECT_TIMEOUT)
-                .tcp_keepalive(Duration::from_secs(30))
-                .pool_idle_timeout(Duration::from_secs(30))
-                .redirect(redirect_policy)
-                .build()
-                .map_err(|err| format!("failed to build reqwest client: {err}"))
-        };
-
-        Ok(Self {
-            follow_redirects: base_builder(reqwest::redirect::Policy::limited(10))?,
-            no_redirect: base_builder(reqwest::redirect::Policy::none())?,
-        })
-    }
+fn build_reqwest_client(
+    user_agent: &str,
+    redirect_policy: reqwest::redirect::Policy,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .user_agent(user_agent)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|err| format!("failed to build reqwest client: {err}"))
 }
 
 /// Reqwest-backed [`HttpClient`] registered on GPUI's `App`.
 pub struct AeraHttpClient {
     user_agent: HeaderValue,
-    clients: OnceLock<Result<ClientPair, String>>,
+    follow_redirects: OnceLock<Result<reqwest::Client, String>>,
+    no_redirect: OnceLock<Result<reqwest::Client, String>>,
 }
 
 impl fmt::Debug for AeraHttpClient {
@@ -65,26 +65,41 @@ impl AeraHttpClient {
     pub fn new() -> Self {
         Self {
             user_agent: HeaderValue::from_static(DEFAULT_USER_AGENT),
-            clients: OnceLock::new(),
+            follow_redirects: OnceLock::new(),
+            no_redirect: OnceLock::new(),
         }
     }
 
-    fn client_for(&self, policy: Option<&RedirectPolicy>) -> anyhow::Result<reqwest::Client> {
-        let pair = self
-            .clients
-            .get_or_init(|| ClientPair::build(DEFAULT_USER_AGENT))
-            .as_ref()
-            .map_err(|err| anyhow!("{err}"))?;
+    /// Initializes the shared Tokio runtime and default redirect-following
+    /// `reqwest::Client` ahead of the first request so cold TLS/runtime setup
+    /// does not add latency to the first image or asset load.
+    pub fn warmup(&self) {
+        let _ = aera_agent_chat::acp_registry::tokio_runtime();
+        let _ = self.client_for(None);
+    }
 
+    fn client_for(&self, policy: Option<&RedirectPolicy>) -> anyhow::Result<reqwest::Client> {
         let follow = match policy {
             Some(RedirectPolicy::NoFollow | RedirectPolicy::FollowLimit(0)) => false,
             Some(RedirectPolicy::FollowLimit(_) | RedirectPolicy::FollowAll) | None => true,
         };
-        Ok(if follow {
-            pair.follow_redirects.clone()
+        let slot = if follow {
+            &self.follow_redirects
         } else {
-            pair.no_redirect.clone()
-        })
+            &self.no_redirect
+        };
+        let client = slot
+            .get_or_init(|| {
+                let redirect_policy = if follow {
+                    reqwest::redirect::Policy::limited(10)
+                } else {
+                    reqwest::redirect::Policy::none()
+                };
+                build_reqwest_client(DEFAULT_USER_AGENT, redirect_policy)
+            })
+            .as_ref()
+            .map_err(|err| anyhow!("{err}"))?;
+        Ok(client.clone())
     }
 }
 
@@ -123,15 +138,34 @@ impl HttpClient for AeraHttpClient {
 
             let rt =
                 aera_agent_chat::acp_registry::tokio_runtime().map_err(|err| anyhow!("{err}"))?;
-            let (tx, rx) = async_channel::bounded(1);
-            rt.spawn(async move {
-                let result = execute_request(request_builder).await;
-                let _ = tx.send(result).await;
-            });
+            let join_handle = rt.spawn(async move { request_builder.send().await });
+            let _abort_on_drop = AbortOnDrop(join_handle.abort_handle());
 
-            rx.recv()
+            let mut response = join_handle
                 .await
-                .map_err(|_| anyhow!("HTTP worker task exited before sending response"))?
+                .map_err(|err| anyhow!("HTTP worker task failed: {err}"))??;
+
+            let status = response.status().as_u16();
+            let version = response.version();
+            let headers = std::mem::take(response.headers_mut());
+            let empty_body = response.content_length() == Some(0);
+
+            let mut builder = http::Response::builder().status(status).version(version);
+            if let Some(resp_headers) = builder.headers_mut() {
+                *resp_headers = headers;
+            }
+
+            if empty_body {
+                return builder.body(AsyncBody::empty()).map_err(|err| anyhow!(err));
+            }
+
+            let stream_reader = response
+                .bytes_stream()
+                .map_err(std::io::Error::other)
+                .into_async_read();
+            builder
+                .body(AsyncBody::from_reader(stream_reader))
+                .map_err(|err| anyhow!(err))
         }
         .boxed()
     }
@@ -147,96 +181,6 @@ async fn read_async_body(body: AsyncBody) -> anyhow::Result<Option<Vec<u8>>> {
             Ok(Some(buf))
         }
     }
-}
-
-struct ChannelBodyReader {
-    rx: Pin<Box<async_channel::Receiver<std::io::Result<Vec<u8>>>>>,
-    current: Vec<u8>,
-    offset: usize,
-}
-
-impl AsyncRead for ChannelBodyReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut [u8],
-    ) -> Poll<std::io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        loop {
-            if self.offset < self.current.len() {
-                let remaining = &self.current[self.offset..];
-                let n = remaining.len().min(buf.len());
-                buf[..n].copy_from_slice(&remaining[..n]);
-                self.offset += n;
-                if self.offset == self.current.len() {
-                    self.current.clear();
-                    self.offset = 0;
-                }
-                return Poll::Ready(Ok(n));
-            }
-
-            match self.rx.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    self.current = chunk;
-                    self.offset = 0;
-                }
-                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(err)),
-                Poll::Ready(None) => return Poll::Ready(Ok(0)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-async fn execute_request(
-    request_builder: reqwest::RequestBuilder,
-) -> anyhow::Result<Response<AsyncBody>> {
-    let mut response = request_builder.send().await?;
-    let status = response.status().as_u16();
-    let version = response.version();
-    let headers = response.headers().clone();
-    let empty_body = response.content_length() == Some(0);
-
-    let mut builder = http::Response::builder().status(status).version(version);
-    if let Some(resp_headers) = builder.headers_mut() {
-        *resp_headers = headers;
-    }
-
-    if empty_body {
-        return builder.body(AsyncBody::empty()).map_err(|err| anyhow!(err));
-    }
-
-    let (tx, rx) = async_channel::bounded::<std::io::Result<Vec<u8>>>(8);
-    tokio::spawn(async move {
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if tx.send(Ok(chunk.to_vec())).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    let _ = tx.send(Err(std::io::Error::other(err))).await;
-                    break;
-                }
-            }
-        }
-    });
-
-    builder
-        .body(AsyncBody::from_reader(ChannelBodyReader {
-            rx: Box::pin(rx),
-            current: Vec::new(),
-            offset: 0,
-        }))
-        .map_err(|err| anyhow!(err))
 }
 
 #[cfg(test)]

@@ -2,10 +2,13 @@
 //! syntax-highlighted code blocks, tables, images, anchor navigation,
 //! cross-block text selection, and in-document search.
 
+mod image_cache;
 mod parser;
 mod selection;
 mod theme;
 mod view;
+
+pub use image_cache::{MarkdownImageCache, set_image_disk_cache_dir};
 
 pub use parser::{
     MdAlertKind, MdAlignment, MdBlock, MdLink, MdListItem, ParsedDocument, RichText, StyledSpan,

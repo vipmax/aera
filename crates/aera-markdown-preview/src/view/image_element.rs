@@ -43,8 +43,8 @@ pub(super) struct MarkdownImageLayoutState {
 
 pub(super) struct MarkdownImageElement {
     pub(super) id: ElementId,
-    pub(super) resource: Resource,
-    pub(super) image_cache: Entity<RetainAllImageCache>,
+    pub(super) source: MarkdownImageSource,
+    pub(super) image_cache: Entity<MarkdownImageCache>,
     pub(super) max_doc_width: f32,
     pub(super) max_height: f32,
     pub(super) has_caption: bool,
@@ -71,9 +71,10 @@ impl Element for MarkdownImageElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let load_result = self
-            .image_cache
-            .update(cx, |cache, cx| cache.load(&self.resource, window, cx));
+        let view_id = window.current_view();
+        let load_result = self.image_cache.update(cx, |cache, cx| {
+            cache.load_for_view(&self.source, view_id, cx)
+        });
 
         window.with_optional_element_state(global_id, |state, window| {
             let mut state = state.map(|s| {

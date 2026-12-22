@@ -36,6 +36,17 @@ pub fn default_db_path() -> Option<PathBuf> {
     Some(home.join("aera").join("aera.db"))
 }
 
+/// Default directory for cached remote Markdown preview images (`~/aera/cache/images`).
+///
+/// Returns `None` under `cfg(test)` so tests never read or mutate user data.
+pub fn default_image_cache_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let home = aera_ui::home_dir()?;
+    Some(home.join("aera").join("cache").join("images"))
+}
+
 /// Thin wrapper around a SQLite connection managing the `aera` schema.
 #[derive(Debug)]
 pub struct Database {
