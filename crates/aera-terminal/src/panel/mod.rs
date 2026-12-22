@@ -8,8 +8,8 @@ use aera_ui::{SubmitPrompt, TextInput};
 use gpui::{
     AnyElement, AppContext as _, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollEvent, Styled, Svg, Window, div,
-    prelude::FluentBuilder as _, px, svg,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollEvent, SharedString, Styled, Svg,
+    Window, div, prelude::FluentBuilder as _, px, svg,
 };
 
 const ICON_TERMINAL: &[u8] = include_bytes!("../../assets/icons/terminal.svg");
@@ -827,6 +827,9 @@ impl TerminalPanel {
         let active_id = self.active_tab_id;
         let can_close = true;
         let renaming_id = self.renaming_tab_id;
+        let icon_scale = aera_ui::icon_scale();
+        let close_slot_min = px(11.0 * icon_scale + 3.0);
+        let action_btn_min = px(13.0 * icon_scale + 6.0);
 
         let mut tabs_row = div()
             .flex_1()
@@ -834,13 +837,14 @@ impl TerminalPanel {
             .h_full()
             .flex()
             .items_center()
-            .gap(px(3.0))
+            .gap(aera_ui::rem_px(3.0))
             .overflow_hidden();
 
         for tab in &self.tabs {
             let tab_id = tab.id;
             let is_active = tab_id == active_id;
             let is_renaming = renaming_id == Some(tab_id);
+            let tab_group = SharedString::from(format!("term-tab-{tab_id}"));
 
             let dot_color = if tab.is_running() {
                 theme.gutter_foreground
@@ -858,10 +862,10 @@ impl TerminalPanel {
             let label_el = if is_renaming {
                 div()
                     .id(("term-rename", tab_id))
-                    .w(px(110.0))
-                    .max_w(px(140.0))
-                    .text_size(aera_ui::rem_px(11.0))
-                    .line_height(aera_ui::rem_px(14.0))
+                    .w(aera_ui::rem_px(110.0))
+                    .max_w(aera_ui::rem_px(140.0))
+                    .text_size(aera_ui::rem_px(12.5))
+                    .line_height(aera_ui::rem_px(16.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -886,8 +890,9 @@ impl TerminalPanel {
             } else {
                 div()
                     .min_w_0()
-                    .text_size(aera_ui::rem_px(11.0))
-                    .line_height(aera_ui::rem_px(14.0))
+                    .mb(aera_ui::rem_px(2.0))
+                    .text_size(aera_ui::rem_px(12.5))
+                    .line_height(aera_ui::rem_px(16.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_active {
                         theme.foreground
@@ -901,12 +906,12 @@ impl TerminalPanel {
 
             let mut pill = div()
                 .id(("term-tab", tab_id))
-                .group("term-tab")
+                .group(tab_group.clone())
                 .min_h(aera_ui::rem_px(22.0))
-                .max_w(px(150.0))
-                .pl(px(8.0))
-                .pr(px(4.0))
-                .rounded(px(5.0))
+                .max_w(aera_ui::rem_px(150.0))
+                .pl(aera_ui::rem_px(8.0))
+                .pr(aera_ui::rem_px(4.0))
+                .rounded(aera_ui::rem_px(5.0))
                 .when(is_renaming, |el| el.bg(theme.foreground.alpha(0.12)))
                 .when(is_active && !is_renaming, |el| {
                     el.bg(theme.foreground.alpha(0.08))
@@ -923,7 +928,7 @@ impl TerminalPanel {
                 .cursor(CursorStyle::PointingHand)
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(aera_ui::rem_px(4.0))
                 .flex_shrink_0()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -964,37 +969,39 @@ impl TerminalPanel {
                 )
                 .child(label_el);
 
+            let close_group = SharedString::from(format!("term-tab-close-{tab_id}"));
             let close_or_dot = div()
                 .relative()
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(px(7.0))
+                .w(aera_ui::rem_px(14.0))
+                .h(aera_ui::rem_px(14.0))
+                .min_w(close_slot_min)
+                .min_h(close_slot_min)
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(3.0))
+                        .w(aera_ui::rem_px(6.0))
+                        .h(aera_ui::rem_px(6.0))
+                        .rounded_full()
                         .bg(dot_color)
                         .when(can_close, |el| {
-                            el.group_hover("term-tab", |s| s.opacity(0.0))
+                            el.group_hover(tab_group.clone(), |s| s.opacity(0.0))
                         }),
                 )
                 .when(can_close, |el| {
                     el.child(
                         div()
                             .id(("term-tab-close", tab_id))
+                            .group(close_group.clone())
                             .absolute()
                             .inset_0()
                             .opacity(0.0)
-                            .group_hover("term-tab", |s| s.opacity(1.0))
-                            .rounded(px(7.0))
+                            .group_hover(tab_group, |s| s.opacity(1.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(theme.gutter_foreground.alpha(0.35)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -1002,7 +1009,12 @@ impl TerminalPanel {
                                     this.close_tab(tab_id, cx);
                                 }),
                             )
-                            .child(icon_svg(ICON_CLOSE, 9.0, theme.foreground.alpha(0.8))),
+                            .child(
+                                icon_svg(ICON_CLOSE, 11.0, theme.foreground.alpha(0.7))
+                                    .group_hover(close_group, move |s| {
+                                        s.text_color(theme.foreground)
+                                    }),
+                            ),
                     )
                 });
 
@@ -1016,7 +1028,7 @@ impl TerminalPanel {
                 .id("term-tabs-spacer")
                 .flex_1()
                 .h_full()
-                .min_w(px(16.0))
+                .min_w(aera_ui::rem_px(16.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -1052,15 +1064,17 @@ impl TerminalPanel {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(aera_ui::rem_px(2.0))
                     .flex_shrink_0()
                     .when(!has_command_override, |el| {
                         el.child(
                             div()
                                 .id("term-mode-toggle")
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(5.0))
+                                .w(aera_ui::rem_px(22.0))
+                                .h(aera_ui::rem_px(22.0))
+                                .min_w(action_btn_min)
+                                .min_h(action_btn_min)
+                                .rounded(aera_ui::rem_px(5.0))
                                 .hover(|s| s.bg(theme.foreground.alpha(0.08)))
                                 .cursor(CursorStyle::PointingHand)
                                 .flex()
@@ -1080,9 +1094,11 @@ impl TerminalPanel {
                         el.child(
                             div()
                                 .id("term-restart")
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(5.0))
+                                .w(aera_ui::rem_px(22.0))
+                                .h(aera_ui::rem_px(22.0))
+                                .min_w(action_btn_min)
+                                .min_h(action_btn_min)
+                                .rounded(aera_ui::rem_px(5.0))
                                 .hover(|s| s.bg(theme.foreground.alpha(0.08)))
                                 .cursor(CursorStyle::PointingHand)
                                 .flex()
@@ -1100,9 +1116,11 @@ impl TerminalPanel {
                     .child(
                         div()
                             .id("term-new-tab")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
+                            .w(aera_ui::rem_px(22.0))
+                            .h(aera_ui::rem_px(22.0))
+                            .min_w(action_btn_min)
+                            .min_h(action_btn_min)
+                            .rounded(aera_ui::rem_px(5.0))
                             .hover(|s| s.bg(theme.foreground.alpha(0.08)))
                             .cursor(CursorStyle::PointingHand)
                             .flex()
@@ -1146,7 +1164,7 @@ impl Render for TerminalPanel {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(10.0))
+                .gap(aera_ui::rem_px(10.0))
                 .child(icon_svg(ICON_TERMINAL, 28.0, theme.gutter_foreground))
                 .child(
                     div()
@@ -1158,9 +1176,9 @@ impl Render for TerminalPanel {
                 .child(
                     div()
                         .id("term-empty-new")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
+                        .px(aera_ui::rem_px(12.0))
+                        .py(aera_ui::rem_px(6.0))
+                        .rounded(aera_ui::rem_px(6.0))
                         .bg(theme.accent.alpha(0.2))
                         .hover(|s| s.bg(theme.accent.alpha(0.3)))
                         .cursor(CursorStyle::PointingHand)
