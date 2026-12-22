@@ -797,8 +797,8 @@ impl AeraApp {
             theme,
             cx.listener(|this, _, window, cx| this.toggle_settings_popup(Some(window), cx)),
         )
-        .icon_size(14.5)
-        .frame(22.0, 22.0, 5.0)
+        .icon_size(16.5)
+        .frame(24.0, 24.0, 6.0)
         .tooltip(
             format!("Settings ({})", aera_ui::shortcut_label!(",")),
             theme,

@@ -21,6 +21,7 @@ pub enum Icon {
     Copy,
     Eye,
     Folder,
+    FolderFilled,
     FolderOpen,
     GitBranch,
     GitGraph,
@@ -66,6 +67,7 @@ impl Icon {
             Self::Copy => include_bytes!("../assets/icons/copy.svg"),
             Self::Eye => include_bytes!("../assets/icons/eye.svg"),
             Self::Folder => include_bytes!("../assets/icons/folder.svg"),
+            Self::FolderFilled => include_bytes!("../assets/icons/folder_filled.svg"),
             Self::FolderOpen => include_bytes!("../assets/icons/folder_open.svg"),
             Self::GitBranch => include_bytes!("../assets/icons/git_branch.svg"),
             Self::GitGraph => include_bytes!("../assets/icons/git_graph.svg"),
@@ -115,7 +117,7 @@ pub fn render_icon_fixed(icon: Icon, size: f32, color: Rgba) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 39] = [
+    const ALL: [Icon; 40] = [
         Icon::Changes,
         Icon::Files,
         Icon::History,
@@ -133,6 +135,7 @@ mod tests {
         Icon::Copy,
         Icon::Eye,
         Icon::Folder,
+        Icon::FolderFilled,
         Icon::FolderOpen,
         Icon::GitBranch,
         Icon::GitGraph,

@@ -104,8 +104,8 @@ impl AeraApp {
             theme,
             cx.listener(move |this, _, window, cx| this.toggle_panel(id, window, cx)),
         )
-        .icon_size(15.0)
-        .frame(22.0, 22.0, 5.0)
+        .icon_size(16.5)
+        .frame(24.0, 24.0, 6.0)
     }
 
     pub(super) fn render_toolbar(
@@ -327,8 +327,8 @@ impl AeraApp {
                                         }),
                                     )
                                     .child(crate::icons::render_icon(
-                                        Icon::Files,
-                                        13.0,
+                                        Icon::FolderFilled,
+                                        16.5,
                                         theme.gutter_active_foreground,
                                     ))
                                     .child(
@@ -372,7 +372,7 @@ impl AeraApp {
                                 )
                                 .child(crate::icons::render_icon(
                                     Icon::GitBranch,
-                                    13.0,
+                                    16.5,
                                     theme.gutter_active_foreground,
                                 ))
                                 .child(
