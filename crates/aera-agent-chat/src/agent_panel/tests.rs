@@ -3095,3 +3095,237 @@ fn cmd_n_cycles_through_open_sessions_and_wraps(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id1));
 }
+
+#[gpui::test]
+fn composer_draft_persists_across_quit_and_restore_with_text_images_and_zero_msg_sessions(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    cx.update(crate::init);
+
+    let saved_store: Arc<Mutex<Vec<SavedAgentSession>>> = Arc::new(Mutex::new(Vec::new()));
+    let save_calls = Arc::new(AtomicUsize::new(0));
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        let for_load = Arc::clone(&saved_store);
+        let for_load_items = Arc::clone(&saved_store);
+        let for_save = Arc::clone(&saved_store);
+        let for_delete = Arc::clone(&saved_store);
+        let save_counter = Arc::clone(&save_calls);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| for_load.lock().expect("load").clone()),
+                load_items: Arc::new(move |id| {
+                    for_load_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.items_json.clone())
+                }),
+                load_tool_blob: Arc::new(|_| None),
+                search_snippets: Arc::new(|_, _| Vec::new()),
+                save: Arc::new(move |payload| {
+                    save_counter.fetch_add(1, Ordering::Relaxed);
+                    let record = payload.into_saved_session();
+                    let mut guard = for_save.lock().expect("save");
+                    guard.retain(|x| x.id != record.id);
+                    guard.insert(0, record);
+                }),
+                rename: Arc::new(|_, _| {}),
+                delete: Arc::new(move |id| {
+                    for_delete.lock().expect("delete").retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        s
+    });
+    let (_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let png_bytes: Vec<u8> = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([10, 200, 30, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode png");
+        buf
+    };
+
+    // 1. Existing session: type a draft with text + inline image + zoom, then quit immediately
+    //    (without waiting for the debounce timer) -> `persist_pending_sessions` flushes it.
+    let (existing_id, existing_pid, zoomed_val) = window.update(|window, cx| {
+        let id = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
+        let chat = store.read(cx).get(id).expect("sess").chat.clone();
+        chat.update(cx, |chat, cx| {
+            chat.input_state
+                .update(cx, |input, cx| input.set_value("initial prompt", cx));
+            chat.submit_input(cx);
+            chat.cancel_turn(cx);
+        });
+        let pid = store
+            .read(cx)
+            .get(id)
+            .and_then(|s| s.persistent_id.clone())
+            .expect("persistent_id");
+
+        let zoom = chat.update(cx, |chat, cx| {
+            chat.input_state.update(cx, |input, cx| {
+                input.insert_text_at_cursor("before image ", cx);
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::Png,
+                    window,
+                    cx,
+                );
+                input.insert_text_at_cursor(" after image\nline 2", cx);
+                let img_id = input.images()[0].id;
+                input.zoom_image_by(img_id, 1.5, 0.0, cx);
+                input.image_zoom(img_id)
+            })
+        });
+        store.update(cx, AgentSessionStore::persist_pending_sessions);
+        store.update(cx, |s, cx| s.close_session(id, cx));
+        (id, pid, zoom)
+    });
+    let _ = existing_id;
+
+    // 2. Restore the saved session -> text, inline image, and zoom are all restored intact,
+    //    and closing without edits must NOT trigger a redundant re-save.
+    let saves_after_quit = save_calls.load(Ordering::Relaxed);
+    window.update(|window, cx| {
+        let saved = saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .find(|s| s.id == existing_pid)
+            .cloned()
+            .expect("saved existing session");
+        let restored_id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored")
+            .chat
+            .clone();
+        chat.read_with(cx, |chat, cx| {
+            let input = chat.input_state.read(cx);
+            assert_eq!(input.value(), "before image \u{FFFC} after image\nline 2");
+            assert_eq!(input.images().len(), 1);
+            assert_eq!(input.images()[0].bytes.as_ref(), png_bytes.as_slice());
+            assert!((input.images()[0].zoom - zoomed_val).abs() < 0.01);
+        });
+        store.update(cx, |s, cx| s.close_session(restored_id, cx));
+    });
+    assert_eq!(
+        save_calls.load(Ordering::Relaxed),
+        saves_after_quit,
+        "restoring a draft and closing without edits must not re-persist"
+    );
+
+    // 3. Reopen, clear the draft, wait for debounce -> cleared draft is persisted and stays empty.
+    window.update(|window, cx| {
+        let saved = saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .find(|s| s.id == existing_pid)
+            .cloned()
+            .expect("saved existing session");
+        let restored_id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored")
+            .chat
+            .clone();
+        chat.update(cx, |chat, cx| {
+            chat.input_state
+                .update(cx, |input, cx| input.set_value("", cx));
+        });
+        store.update(cx, |s, cx| s.close_session(restored_id, cx));
+    });
+    window.update(|window, cx| {
+        let saved = saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .find(|s| s.id == existing_pid)
+            .cloned()
+            .expect("saved existing session");
+        let restored_id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored")
+            .chat
+            .clone();
+        chat.read_with(cx, |chat, cx| {
+            assert_eq!(chat.input_state.read(cx).value(), "");
+            assert!(chat.input_state.read(cx).images().is_empty());
+        });
+        store.update(cx, |s, cx| s.close_session(restored_id, cx));
+    });
+
+    // 4. Brand-new 0-message session with a draft: survives quit/restore, and clearing the
+    //    draft deletes the empty draft-only saved record.
+    let draft_only_pid = window.update(|window, cx| {
+        let id = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
+        let pid = store
+            .read(cx)
+            .get(id)
+            .and_then(|s| s.persistent_id.clone())
+            .expect("pid");
+        let chat = store.read(cx).get(id).expect("sess").chat.clone();
+        chat.update(cx, |chat, cx| {
+            chat.model.items.clear();
+            chat.input_state.update(cx, |input, cx| {
+                input.set_value("unsent brand new prompt", cx);
+            });
+            cx.notify();
+        });
+        store.update(cx, AgentSessionStore::persist_pending_sessions);
+        store.update(cx, |s, cx| s.close_session(id, cx));
+        pid
+    });
+
+    window.update(|window, cx| {
+        let saved = saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .find(|s| s.id == draft_only_pid)
+            .cloned()
+            .expect("0-message draft session must be persisted");
+        assert_eq!(saved.message_count, 0);
+        assert_eq!(saved.title, "unsent brand new prompt");
+
+        let restored_id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored")
+            .chat
+            .clone();
+        chat.read_with(cx, |chat, cx| {
+            assert_eq!(chat.input_state.read(cx).value(), "unsent brand new prompt");
+        });
+
+        // Clearing the draft on a 0-message session removes the empty saved row on close.
+        chat.update(cx, |chat, cx| {
+            chat.input_state
+                .update(cx, |input, cx| input.set_value("", cx));
+        });
+        store.update(cx, |s, cx| s.close_session(restored_id, cx));
+    });
+    assert!(
+        saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .all(|s| s.id != draft_only_pid),
+        "clearing the draft on a 0-message session must delete its empty saved record"
+    );
+}

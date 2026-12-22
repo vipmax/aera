@@ -35,13 +35,16 @@ use smallvec::SmallVec;
 use self::element::{Segment, TextSegmentElement};
 use crate::image_viewer::ImageViewerItem;
 use crate::inline_image::{
-    BoundedInlineImageCache, INLINE_IMAGE_MARKER, INLINE_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_DIM,
-    INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP, InlineImage,
-    NormalizedInlineImage, ZoomPillTimer, build_inline_image_container_with_source,
-    canonical_mime_for_format, compute_inline_zoom_bounds, fit_inline_image_size,
+    BoundedInlineImageCache, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER,
+    INLINE_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_DIM, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE,
+    INLINE_ZOOM_STEP, InlineImage, NormalizedInlineImage, ZoomPillTimer,
+    build_inline_image_container_with_source, canonical_mime_for_format,
+    compute_inline_zoom_bounds, fit_inline_image_size, image_format_from_mime_and_bytes,
     image_spec_from_path, inline_zoom_factor_from_pinch, inline_zoom_factor_from_scroll,
-    normalize_inline_image, render_inline_image_zoom_pill, sanitized_inline_zoom, step_inline_zoom,
+    normalize_inline_image, persisted_inline_zoom, render_inline_image_zoom_pill,
+    sanitized_inline_zoom, step_inline_zoom,
 };
+use crate::model::{PersistedComposerDraft, PersistedDraftImage, PersistedImage, decode_base64};
 use crate::theme::ChatTheme;
 
 actions!(prompt_input, [PastePlainText]);
@@ -188,6 +191,126 @@ impl PromptInput {
     #[inline]
     pub fn zoom_revision(&self) -> u64 {
         self.zoom_revision
+    }
+
+    #[inline]
+    pub const fn draft_revision(&self) -> (u64, u64) {
+        (self.core.content_revision(), self.zoom_revision)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_draft_content(&self) -> bool {
+        !self.core.content.is_empty() || !self.images.is_empty()
+    }
+
+    #[must_use]
+    pub fn to_persisted_draft(&self) -> Option<PersistedComposerDraft> {
+        if !self.has_draft_content() {
+            return None;
+        }
+        let images = self
+            .images
+            .iter()
+            .map(|img| PersistedDraftImage {
+                image: Some(Arc::clone(&img.gpui_image)),
+                data: PersistedImage {
+                    data: String::new(),
+                    mime_type: img.mime_type.to_string(),
+                    hash: None,
+                },
+                size: Some((u32::from(img.width), u32::from(img.height))),
+                zoom: persisted_inline_zoom(img.zoom),
+            })
+            .collect();
+        Some(PersistedComposerDraft {
+            text: self.core.content.to_string(),
+            images,
+        })
+    }
+
+    pub fn restore_persisted_draft(
+        &mut self,
+        draft: &PersistedComposerDraft,
+        cx: &mut Context<Self>,
+    ) {
+        let mut decoded_images: Vec<Option<InlineImage>> = Vec::with_capacity(draft.images.len());
+        let mut next_image_id = self.next_image_id;
+        for persisted in &draft.images {
+            let raw_bytes: Option<Vec<u8>> = persisted
+                .image
+                .as_ref()
+                .map(|img| img.bytes().to_vec())
+                .filter(|b| !b.is_empty())
+                .or_else(|| decode_base64(&persisted.data.data).filter(|b| !b.is_empty()));
+            let Some(bytes) = raw_bytes else {
+                decoded_images.push(None);
+                continue;
+            };
+            let format = image_format_from_mime_and_bytes(&persisted.data.mime_type, &bytes);
+            let mime_type = canonical_mime_for_format(format, &persisted.data.mime_type);
+            let (width, height) = persisted
+                .size
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .or_else(|| {
+                    image::ImageReader::new(std::io::Cursor::new(&bytes))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|reader| reader.into_dimensions().ok())
+                        .map(|(w, h)| (w.max(1), h.max(1)))
+                })
+                .unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
+            let gpui_image = persisted
+                .image
+                .clone()
+                .unwrap_or_else(|| Arc::new(Image::from_bytes(format, bytes.clone())));
+            let id = next_image_id;
+            next_image_id += 1;
+            decoded_images.push(Some(InlineImage {
+                id,
+                bytes: bytes.into(),
+                mime_type,
+                gpui_image,
+                width: u16::try_from(width.max(1)).unwrap_or(u16::MAX),
+                height: u16::try_from(height.max(1)).unwrap_or(u16::MAX),
+                zoom: persisted.zoom.map_or(1.0, sanitized_inline_zoom),
+            }));
+        }
+
+        let mut final_images = Vec::with_capacity(decoded_images.len());
+        let mut final_text = String::with_capacity(draft.text.len());
+        let mut img_ix = 0usize;
+        for ch in draft.text.chars() {
+            if ch == INLINE_IMAGE_MARKER {
+                if let Some(Some(img)) = decoded_images.get_mut(img_ix).map(Option::take) {
+                    final_images.push(img);
+                    final_text.push(ch);
+                }
+                img_ix += 1;
+            } else {
+                final_text.push(ch);
+            }
+        }
+        // If any decoded images had no matching marker in `draft.text`, append them cleanly.
+        for maybe_img in decoded_images.into_iter().skip(img_ix).flatten() {
+            final_images.push(maybe_img);
+            final_text.push(INLINE_IMAGE_MARKER);
+        }
+
+        self.next_image_id = next_image_id;
+        let has_custom_zoom = final_images
+            .iter()
+            .any(|img| (sanitized_inline_zoom(img.zoom) - 1.0).abs() >= 0.005);
+        self.images = final_images;
+        self.prune_unused_cached_images(cx);
+        self.zoom_pill.clear();
+        self.context_menu = None;
+        self.core.reset_value(final_text);
+        if has_custom_zoom {
+            self.zoom_revision = self.zoom_revision.wrapping_add(1);
+        }
+        self.layout_revision = self.layout_revision.wrapping_add(1);
+        cx.notify();
     }
 
     /// Total text-shaping passes executed across all segment caches.

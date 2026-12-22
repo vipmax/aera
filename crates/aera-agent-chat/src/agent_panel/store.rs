@@ -85,6 +85,16 @@ impl SessionSavePayload {
                 persisted.data = crate::model::encode_base64(gpui_img.bytes());
             }
         }
+        if let Some(ref mut draft) = self.session.composer_draft {
+            for draft_img in &mut draft.images {
+                if let Some(ref gpui_img) = draft_img.image
+                    && draft_img.data.data.is_empty()
+                    && !gpui_img.bytes().is_empty()
+                {
+                    draft_img.data.data = crate::model::encode_base64(gpui_img.bytes());
+                }
+            }
+        }
         self.meta.items_json =
             serde_json::to_string(&self.session).unwrap_or_else(|_| "[]".to_string());
         self.meta
@@ -156,6 +166,8 @@ pub struct AgentSession {
     pub last_persisted_tool_count: usize,
     pub last_persisted_revision: u64,
     pub last_persisted_seq: u64,
+    pub last_persisted_draft_revision: (u64, u64),
+    pub last_persisted_has_draft: bool,
     pub chat: Entity<ChatView>,
 }
 
@@ -192,6 +204,15 @@ impl AgentSession {
             if let Some(line) = stripped.lines().map(str::trim).find(|l| !l.is_empty()) {
                 return SharedString::from(line.to_string());
             }
+        }
+        let draft_text = self.chat.read(cx).input_state.read(cx).value();
+        if let Some(line) = draft_text
+            .lines()
+            .map(|l| l.replace(crate::inline_image::INLINE_IMAGE_MARKER, ""))
+            .map(|l| l.trim().to_string())
+            .find(|l| !l.is_empty())
+        {
+            return SharedString::from(line);
         }
         SharedString::from(format!("{} #{}", self.agent_name, self.id))
     }
@@ -1315,6 +1336,8 @@ impl AgentSessionStore {
             metadata_rev,
             chat_sid,
             chat_last_seq,
+            draft_rev,
+            has_draft,
         ) = {
             let view = chat.read(cx);
             let sess = &self.sessions[ix];
@@ -1339,26 +1362,47 @@ impl AgentSessionStore {
                 view.model.metadata_revision,
                 view.model.session_id.0.clone(),
                 view.acp_last_seq(),
+                view.draft_revision(cx),
+                view.has_composer_draft(cx),
             )
         };
 
         if sid_mismatch {
             if msg_count == 0 {
-                let sess = &mut self.sessions[ix];
-                let now = unix_now_secs();
-                let prefix: String = chat_sid.chars().take(8).collect();
-                sess.persistent_id = Some(chat_sid.to_string());
-                sess.short_id = SharedString::from(prefix);
-                sess.created_at = now;
-                sess.updated_at = now;
-                sess.last_seen_msg_count = 0;
-                sess.last_seen_prompt_count = 0;
-                sess.last_persisted_count = 0;
-                sess.last_persisted_tool_count = 0;
-                sess.last_persisted_revision = 0;
-                sess.last_persisted_seq = 0;
-                if chat_last_seq > sess.last_seq {
-                    sess.last_seq = chat_last_seq;
+                let old_draft_pid = {
+                    let sess = &mut self.sessions[ix];
+                    let old_pid = sess
+                        .last_persisted_has_draft
+                        .then(|| sess.persistent_id.clone())
+                        .flatten();
+                    let now = unix_now_secs();
+                    let prefix: String = chat_sid.chars().take(8).collect();
+                    sess.persistent_id = Some(chat_sid.to_string());
+                    sess.short_id = SharedString::from(prefix);
+                    sess.created_at = now;
+                    sess.updated_at = now;
+                    sess.last_seen_msg_count = 0;
+                    sess.last_seen_prompt_count = 0;
+                    sess.last_persisted_count = 0;
+                    sess.last_persisted_tool_count = 0;
+                    sess.last_persisted_revision = 0;
+                    sess.last_persisted_seq = 0;
+                    sess.last_persisted_draft_revision = (0, 0);
+                    sess.last_persisted_has_draft = false;
+                    if chat_last_seq > sess.last_seq {
+                        sess.last_seq = chat_last_seq;
+                    }
+                    old_pid
+                };
+                if let Some(old_pid) = old_draft_pid {
+                    if let Some(cb) = &self.session_persistence {
+                        (cb.delete)(&old_pid);
+                    }
+                    self.saved_sessions.retain(|s| s.id != old_pid);
+                    self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
+                }
+                if has_draft && !is_streaming {
+                    self.schedule_metadata_persist(session_id, cx);
                 }
                 cx.notify();
             }
@@ -1367,6 +1411,7 @@ impl AgentSessionStore {
         }
 
         let mut pid_assigned = false;
+        let had_persisted_draft;
         {
             let sess = &mut self.sessions[ix];
             let needs_acp_sid = (sess.agent.is_some() || sess.remote_host_id.is_some())
@@ -1384,8 +1429,9 @@ impl AgentSessionStore {
             if chat_last_seq > sess.last_seq {
                 sess.last_seq = chat_last_seq;
             }
+            had_persisted_draft = sess.last_persisted_has_draft;
         }
-        if msg_count == 0 {
+        if msg_count == 0 && !has_draft && !had_persisted_draft {
             if pid_assigned {
                 cx.notify();
             }
@@ -1413,20 +1459,26 @@ impl AgentSessionStore {
                 sess.activity_seq = next_seq;
                 activity_bumped = true;
             }
-            let first_save = sess.last_persisted_count == 0;
-            let structural_update = !is_streaming
+            let first_save = msg_count > 0 && sess.last_persisted_count == 0;
+            let structural_update = msg_count > 0
+                && !is_streaming
                 && (msg_count != sess.last_persisted_count
                     || tool_count != sess.last_persisted_tool_count
                     || chat_last_seq > sess.last_persisted_seq);
             let immediate = sess.persistent_id.is_some() && (first_save || structural_update);
+            let draft_changed = draft_rev != sess.last_persisted_draft_revision
+                && (msg_count > 0 || has_draft || sess.last_persisted_has_draft);
             let metadata_only = !immediate
                 && sess.persistent_id.is_some()
                 && !is_streaming
-                && metadata_rev != sess.last_persisted_revision;
+                && ((msg_count > 0 && metadata_rev != sess.last_persisted_revision)
+                    || draft_changed);
             (immediate, metadata_only)
         };
-        if activity_bumped {
-            self.next_activity_seq = self.next_activity_seq.wrapping_add(1);
+        if activity_bumped || pid_assigned {
+            if activity_bumped {
+                self.next_activity_seq = self.next_activity_seq.wrapping_add(1);
+            }
             cx.notify();
         }
 
@@ -1483,6 +1535,7 @@ impl AgentSessionStore {
         let prev_persisted_tool_count = sess.last_persisted_tool_count;
         let prev_persisted_revision = sess.last_persisted_revision;
         let prev_persisted_seq = sess.last_persisted_seq;
+        let prev_persisted_has_draft = sess.last_persisted_has_draft;
         let remote_host_id = sess.remote_host_id.clone();
         let role_id = sess.role_id.clone();
         let role_name = sess.role_name.as_ref().map(ToString::to_string);
@@ -1498,10 +1551,25 @@ impl AgentSessionStore {
             agent_id,
             metadata_rev,
             chat_last_seq,
+            draft_rev,
+            has_draft,
             skip_turn_id,
-        ) = chat_entity.update(cx, |view, _| {
+        ) = chat_entity.update(cx, |view, cx| {
             if self.sessions[ix].has_mismatched_acp_session_id(view) {
-                return (true, 0, 0, 0, None, Vec::new(), String::new(), 0, 0, None);
+                return (
+                    true,
+                    0,
+                    0,
+                    0,
+                    None,
+                    Vec::new(),
+                    String::new(),
+                    0,
+                    0,
+                    (0, 0),
+                    false,
+                    None,
+                );
             }
             let message_count = view
                 .model
@@ -1509,8 +1577,23 @@ impl AgentSessionStore {
                 .iter()
                 .filter(|item| !item.is_loading())
                 .count();
-            if message_count == 0 {
-                return (false, 0, 0, 0, None, Vec::new(), String::new(), 0, 0, None);
+            let draft_rev = view.draft_revision(cx);
+            let has_draft = view.has_composer_draft(cx);
+            if message_count == 0 && !has_draft {
+                return (
+                    false,
+                    0,
+                    0,
+                    0,
+                    None,
+                    Vec::new(),
+                    String::new(),
+                    0,
+                    0,
+                    draft_rev,
+                    false,
+                    None,
+                );
             }
             let skip_turn = view.model.active_streaming_turn_id();
             let prepared_tool_blobs = if has_db {
@@ -1525,7 +1608,7 @@ impl AgentSessionStore {
                 .iter()
                 .filter(|item| item.author == AuthorRole::User && item.is_first_in_turn)
                 .count();
-            let persisted_session = has_db.then(|| view.model.to_persisted_session());
+            let persisted_session = has_db.then(|| view.to_persisted_session(cx));
             (
                 false,
                 message_count,
@@ -1536,14 +1619,30 @@ impl AgentSessionStore {
                 view.avatars.agent_id.clone(),
                 view.model.metadata_revision,
                 view.acp_last_seq(),
+                draft_rev,
+                has_draft,
                 skip_turn,
             )
         });
-        if mismatch || message_count == 0 {
+        if mismatch {
+            return;
+        }
+        if message_count == 0 && !has_draft {
+            self.sessions[ix].last_persisted_draft_revision = draft_rev;
+            if prev_persisted_has_draft {
+                self.sessions[ix].last_persisted_has_draft = false;
+                if let Some(cb) = &self.session_persistence {
+                    (cb.delete)(&persistent_id);
+                }
+                self.saved_sessions.retain(|s| s.id != persistent_id);
+                self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
+            }
             return;
         }
 
-        let has_changes = message_count != prev_persisted_count
+        let first_save = prev_persisted_count == 0 && !prev_persisted_has_draft;
+        let has_changes = first_save
+            || message_count != prev_persisted_count
             || tool_count != prev_persisted_tool_count
             || metadata_rev != prev_persisted_revision
             || chat_last_seq > prev_persisted_seq;
@@ -1580,6 +1679,8 @@ impl AgentSessionStore {
         self.sessions[ix].last_persisted_tool_count = tool_count;
         self.sessions[ix].last_persisted_revision = metadata_rev;
         self.sessions[ix].last_persisted_seq = last_seq;
+        self.sessions[ix].last_persisted_draft_revision = draft_rev;
+        self.sessions[ix].last_persisted_has_draft = has_draft;
         if let (Some(cb), Some(session)) = (&self.session_persistence, persisted_session) {
             (cb.save)(SessionSavePayload {
                 meta: record.clone(),
@@ -1619,11 +1720,18 @@ impl AgentSessionStore {
         }
         let model = &view.model;
         let count = model.items.iter().filter(|item| !item.is_loading()).count();
-        count > 0
-            && (count != sess.last_persisted_count
+        let draft_rev = view.draft_revision(cx);
+        let has_draft = view.has_composer_draft(cx);
+        if count > 0 {
+            count != sess.last_persisted_count
                 || model.counts().1 != sess.last_persisted_tool_count
                 || model.metadata_revision != sess.last_persisted_revision
-                || view.acp_last_seq() > sess.last_persisted_seq)
+                || view.acp_last_seq() > sess.last_persisted_seq
+                || draft_rev != sess.last_persisted_draft_revision
+        } else {
+            (has_draft || sess.last_persisted_has_draft)
+                && draft_rev != sess.last_persisted_draft_revision
+        }
     }
 
     pub fn persist_pending_sessions(&mut self, cx: &mut Context<Self>) {
@@ -2450,6 +2558,7 @@ impl AgentSessionStore {
             can_send: bool,
             notifications_enabled: bool,
             metadata_revision: u64,
+            draft_revision: (u64, u64),
             context_usage: Option<crate::model::ContextUsage>,
             config_options_len: usize,
             selected_model_label: String,
@@ -2471,6 +2580,7 @@ impl AgentSessionStore {
                     can_send: view.can_send(cx),
                     notifications_enabled: view.notifications_enabled,
                     metadata_revision: view.model.metadata_revision,
+                    draft_revision: view.draft_revision(cx),
                     context_usage: view.model.context_usage,
                     config_options_len: view.model.config_options.len(),
                     selected_model_label: view.model.selected_model_label().to_string(),
@@ -2504,12 +2614,14 @@ impl AgentSessionStore {
             let view = chat.read(cx);
             let header_changed = !last_snap.header_matches(view, cx);
             let metadata_changed = last_snap.metadata_revision != view.model.metadata_revision;
-            if !header_changed && !metadata_changed {
+            let draft_changed = last_snap.draft_revision != view.draft_revision(cx);
+            if !header_changed && !metadata_changed && !draft_changed {
                 return;
             }
+            let title_may_have_changed = draft_changed && view.model.non_loading_item_count() == 0;
             last_snap = ChatHeaderSnapshot::capture(view, cx);
             store.on_chat_updated(id, &chat, cx);
-            if header_changed {
+            if header_changed || title_may_have_changed {
                 cx.notify();
             }
         });
@@ -2632,6 +2744,8 @@ impl AgentSessionStore {
             last_persisted_tool_count: 0,
             last_persisted_revision: 0,
             last_persisted_seq: 0,
+            last_persisted_draft_revision: chat.read(cx).draft_revision(cx),
+            last_persisted_has_draft: false,
             chat,
         });
         cx.notify();
@@ -2853,6 +2967,8 @@ impl AgentSessionStore {
             last_persisted_tool_count: 0,
             last_persisted_revision: 0,
             last_persisted_seq: 0,
+            last_persisted_draft_revision: chat.read(cx).draft_revision(cx),
+            last_persisted_has_draft: false,
             chat,
         });
         cx.notify();
@@ -3017,7 +3133,7 @@ impl AgentSessionStore {
                         avatar_size,
                         cx,
                     )
-                    .with_restored_items(&sid, &json)
+                    .with_restored_items(&sid, &json, cx)
             })
         } else {
             let sid = saved.id.clone();
@@ -3052,7 +3168,7 @@ impl AgentSessionStore {
                         avatar_size,
                         cx,
                     )
-                    .with_restored_items(&sid, &json)
+                    .with_restored_items(&sid, &json, cx)
             })
         };
 
@@ -3060,9 +3176,14 @@ impl AgentSessionStore {
             view.rehydrate_expanded_offloaded_tools(cx);
         });
 
-        let (initial_rev, initial_tool_count) = {
-            let model = &chat.read(cx).model;
-            (model.metadata_revision, model.counts().1)
+        let (initial_rev, initial_tool_count, initial_draft_rev, initial_has_draft) = {
+            let view = chat.read(cx);
+            (
+                view.model.metadata_revision,
+                view.model.counts().1,
+                view.draft_revision(cx),
+                view.has_composer_draft(cx),
+            )
         };
         self.attachchat_subscriptions(id, agent_id_for_sub, &chat, cx);
 
@@ -3101,6 +3222,8 @@ impl AgentSessionStore {
             last_persisted_tool_count: initial_tool_count,
             last_persisted_revision: initial_rev,
             last_persisted_seq: saved.last_seq,
+            last_persisted_draft_revision: initial_draft_rev,
+            last_persisted_has_draft: initial_has_draft,
             chat,
         });
         cx.notify();
@@ -3262,6 +3385,8 @@ impl AgentSessionStore {
             last_persisted_tool_count: 0,
             last_persisted_revision: 0,
             last_persisted_seq: 0,
+            last_persisted_draft_revision: chat.read(cx).draft_revision(cx),
+            last_persisted_has_draft: false,
             chat,
         });
         cx.notify();

@@ -1091,6 +1091,32 @@ impl ChatBlockItem {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedComposerDraft {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<PersistedDraftImage>,
+}
+
+impl PersistedComposerDraft {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.images.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedDraftImage {
+    #[serde(skip)]
+    pub image: Option<Arc<gpui::Image>>,
+    pub data: PersistedImage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedChatSession {
     #[serde(default)]
     pub items: Vec<ChatBlockItem>,
@@ -1102,6 +1128,8 @@ pub struct PersistedChatSession {
     pub collapsed_groups: HashMap<i32, Vec<ChatBlockItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_msg_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer_draft: Option<PersistedComposerDraft>,
 }
 
 impl PersistedChatSession {

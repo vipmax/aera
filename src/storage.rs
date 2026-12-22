@@ -1919,6 +1919,65 @@ fn prepare_session_payload_from_session(
         }
     }
 
+    if let Some(ref mut draft) = session.composer_draft {
+        for draft_img in &mut draft.images {
+            let persisted = &mut draft_img.data;
+            if let Some(ref hash) = persisted.hash
+                && !hash.is_empty()
+                && (image_refs.contains(hash.as_str())
+                    || image_exists_stmt.exists(params![hash])?)
+            {
+                if !image_refs.contains(hash.as_str()) {
+                    image_refs.insert(hash.clone());
+                }
+                persisted.data.clear();
+            } else if let Some(raw_bytes) = draft_img
+                .image
+                .as_ref()
+                .map(|im| im.bytes())
+                .filter(|bytes| !bytes.is_empty())
+            {
+                let hash = persisted
+                    .hash
+                    .clone()
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| sha256_hex(raw_bytes));
+                if !seen_image_blobs.contains(hash.as_str()) {
+                    seen_image_blobs.insert(hash.clone());
+                    images.push((
+                        hash.clone(),
+                        persisted.mime_type.clone(),
+                        raw_bytes.to_vec(),
+                    ));
+                }
+                if !image_refs.contains(hash.as_str()) {
+                    image_refs.insert(hash.clone());
+                }
+                persisted.hash = Some(hash);
+                persisted.data.clear();
+            } else if !persisted.data.is_empty()
+                && let Some(raw_bytes) = decode_base64(&persisted.data)
+                && !raw_bytes.is_empty()
+            {
+                let hash = sha256_hex(&raw_bytes);
+                if !seen_image_blobs.contains(hash.as_str()) {
+                    seen_image_blobs.insert(hash.clone());
+                    images.push((hash.clone(), persisted.mime_type.clone(), raw_bytes));
+                }
+                if !image_refs.contains(hash.as_str()) {
+                    image_refs.insert(hash.clone());
+                }
+                persisted.hash = Some(hash);
+                persisted.data.clear();
+            } else if let Some(ref hash) = persisted.hash
+                && !hash.is_empty()
+                && !image_refs.contains(hash.as_str())
+            {
+                image_refs.insert(hash.clone());
+            }
+        }
+    }
+
     let compressed_json = compress_json_gzip(&session)?;
 
     Ok(PreparedSessionPayload {
@@ -1969,6 +2028,33 @@ fn rehydrate_session_images(conn: &Connection, json: String) -> Result<String> {
             if let Some(encoded) = b64 {
                 persisted.data = encoded;
                 modified = true;
+            }
+        }
+    }
+
+    if let Some(ref mut draft) = session.composer_draft {
+        for draft_img in &mut draft.images {
+            let persisted = &mut draft_img.data;
+            if persisted.data.is_empty()
+                && let Some(ref hash) = persisted.hash
+            {
+                let b64 = if let Some(cached) = cache.get(hash) {
+                    cached.clone()
+                } else {
+                    let mut rows = stmt.query(params![hash])?;
+                    let encoded = if let Some(row) = rows.next()? {
+                        let bytes: Vec<u8> = row.get(0)?;
+                        Some(encode_base64(&bytes))
+                    } else {
+                        None
+                    };
+                    cache.insert(hash.clone(), encoded.clone());
+                    encoded
+                };
+                if let Some(encoded) = b64 {
+                    persisted.data = encoded;
+                    modified = true;
+                }
             }
         }
     }
@@ -3248,5 +3334,90 @@ mod tests {
         assert_eq!(loaded.title, "Custom Task Name");
         assert_eq!(loaded.custom_title.as_deref(), Some("Custom Task Name"));
         assert_eq!(loaded.updated_at, 20);
+    }
+
+    #[test]
+    fn deduplicates_rehydrates_and_prunes_composer_draft_images() {
+        use std::sync::Arc;
+
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let raw = b"\x89PNG\r\n\x1a\nDRAFT_IMAGE_BYTES".to_vec();
+        let expected_hash = sha256_hex(&raw);
+        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, raw.clone()));
+        let meta = SavedAgentSession {
+            id: "draft-img-sess".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/draft".to_string(),
+            title: "Draft prompt".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 10,
+            updated_at: 20,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+        };
+        let session = PersistedChatSession {
+            items: Vec::new(),
+            composer_draft: Some(aera_agent_chat::PersistedComposerDraft {
+                text: "look at \u{FFFC}".to_string(),
+                images: vec![aera_agent_chat::PersistedDraftImage {
+                    image: Some(gpui_img),
+                    data: PersistedImage {
+                        data: String::new(),
+                        mime_type: "image/png".to_string(),
+                        hash: None,
+                    },
+                    size: Some((16, 8)),
+                    zoom: Some(1.5),
+                }],
+            }),
+            ..Default::default()
+        };
+
+        db.upsert_agent_session_with_payload(&meta, session)
+            .expect("upsert draft with image");
+
+        // Image blob must be stored once in `agent_session_images` and stripped from gzipped JSON.
+        let blob_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_session_images WHERE hash = ?1",
+                params![&expected_hash],
+                |r| r.get(0),
+            )
+            .expect("blob count");
+        assert_eq!(blob_count, 1);
+
+        let loaded = db
+            .load_agent_session_items("draft-img-sess")
+            .expect("load")
+            .expect("present");
+        let parsed = PersistedChatSession::from_json(&loaded).expect("parse");
+        let draft = parsed.composer_draft.expect("composer_draft present");
+        assert_eq!(draft.text, "look at \u{FFFC}");
+        assert_eq!(draft.images.len(), 1);
+        assert_eq!(draft.images[0].data.data, encode_base64(&raw));
+        assert_eq!(draft.images[0].size, Some((16, 8)));
+        assert_eq!(draft.images[0].zoom, Some(1.5));
+
+        // Clearing the draft prunes the unreferenced image blob cleanly.
+        let cleared = PersistedChatSession::default();
+        db.upsert_agent_session_with_payload(&meta, cleared)
+            .expect("upsert cleared draft");
+        let blob_count_after: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_session_images WHERE hash = ?1",
+                params![&expected_hash],
+                |r| r.get(0),
+            )
+            .expect("blob count after");
+        assert_eq!(blob_count_after, 0);
     }
 }

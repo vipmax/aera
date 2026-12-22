@@ -221,7 +221,7 @@ fn test_acp_auth_top_banner_queues_and_dispatches_after_login(cx: &mut TestAppCo
     .to_string();
 
     let (view, cx) = cx.add_window_view(|window, cx| {
-        let mut v = ChatView::new(window, cx).with_restored_items("prev-sess", &saved_items);
+        let mut v = ChatView::new(window, cx).with_restored_items("prev-sess", &saved_items, cx);
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
         v.acp.cmd_tx = Some(cmd_tx);
@@ -390,7 +390,7 @@ fn test_acp_connected_with_different_session_id_isolates_and_clears_previous_ses
     .expect("serialize saved items");
 
     let (view, cx) = cx.add_window_view(|window, cx| {
-        let mut v = ChatView::new(window, cx).with_restored_items("old-sess", &saved_items);
+        let mut v = ChatView::new(window, cx).with_restored_items("old-sess", &saved_items, cx);
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
         v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
@@ -881,7 +881,7 @@ fn test_acp_resume_session_load_error_populates_banner_without_mutating_items(
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
     let (view, cx) = cx.add_window_view(|window, cx| {
-        let mut v = ChatView::new(window, cx).with_restored_items("saved-sess", &saved_items);
+        let mut v = ChatView::new(window, cx).with_restored_items("saved-sess", &saved_items, cx);
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
         v.acp.pending_replay_clear = true;
@@ -1066,7 +1066,7 @@ fn test_remote_delta_attach_mid_turn_continues_existing_tool_group_and_streaming
     };
 
     let (view, cx) = cx.add_window_view(|window, cx| {
-        ChatView::new_acp(cfg, window, cx).with_restored_items("rsess-1", &saved_items)
+        ChatView::new_acp(cfg, window, cx).with_restored_items("rsess-1", &saved_items, cx)
     });
     cx.run_until_parked();
 

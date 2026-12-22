@@ -878,10 +878,29 @@ impl ChatView {
         self.schedule_live_turn_diff(cx);
     }
 
-    pub fn with_restored_items(mut self, session_id: &str, items_json: &str) -> Self {
+    pub fn draft_revision(&self, cx: &App) -> (u64, u64) {
+        self.input_state.read(cx).draft_revision()
+    }
+
+    pub fn has_composer_draft(&self, cx: &App) -> bool {
+        self.input_state.read(cx).has_draft_content()
+    }
+
+    pub fn to_persisted_session(&self, cx: &App) -> crate::model::PersistedChatSession {
+        let mut session = self.model.to_persisted_session();
+        session.composer_draft = self.input_state.read(cx).to_persisted_draft();
+        session
+    }
+
+    pub fn with_restored_items(
+        mut self,
+        session_id: &str,
+        items_json: &str,
+        cx: &mut Context<Self>,
+    ) -> Self {
         self.model.session_id =
             agent_client_protocol::v1::schema::SessionId::new(session_id.to_string());
-        let op = self.model.restore_items(items_json);
+        let (op, composer_draft) = self.model.restore_session(items_json);
         self.apply_ops(vec![op]);
         if !self.model.items.is_empty() {
             let total = self.model.items.len() + 1;
@@ -890,6 +909,12 @@ impl ChatView {
             self.list_state
                 .set_smooth_scroll_enabled(self.smooth_scroll_enabled);
             self.scroll.is_top_aligned = false;
+        }
+        if let Some(draft) = composer_draft {
+            self.input_state.update(cx, |input, cx| {
+                input.restore_persisted_draft(&draft, cx);
+            });
+            self.remeasure_composer_row();
         }
         self
     }
@@ -1509,11 +1534,19 @@ impl ChatView {
             this.open_prompt_image_viewer(ev, cx);
         });
         let mut last_input_layout_rev = input_state.read(cx).layout_revision();
+        let mut last_input_draft_rev = input_state.read(cx).draft_revision();
         let sub_input = cx.observe(&input_state, move |this, ent, cx| {
-            let rev = ent.read(cx).layout_revision();
-            if rev != last_input_layout_rev {
-                last_input_layout_rev = rev;
-                this.remeasure_composer_row();
+            let input = ent.read(cx);
+            let layout_rev = input.layout_revision();
+            let draft_rev = input.draft_revision();
+            let layout_changed = layout_rev != last_input_layout_rev;
+            let draft_changed = draft_rev != last_input_draft_rev;
+            if layout_changed || draft_changed {
+                last_input_layout_rev = layout_rev;
+                last_input_draft_rev = draft_rev;
+                if layout_changed {
+                    this.remeasure_composer_row();
+                }
                 cx.notify();
             }
         });

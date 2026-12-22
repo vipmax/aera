@@ -118,6 +118,7 @@ impl ChatSessionModel {
             turn_timestamps: self.turn_timestamps.clone(),
             collapsed_groups,
             active_msg_key,
+            composer_draft: None,
         }
     }
 
@@ -142,9 +143,17 @@ impl ChatSessionModel {
     }
 
     pub fn restore_items(&mut self, json: &str) -> ListOp {
+        self.restore_session(json).0
+    }
+
+    pub(crate) fn restore_session(
+        &mut self,
+        json: &str,
+    ) -> (ListOp, Option<super::PersistedComposerDraft>) {
         let Some(mut session) = PersistedChatSession::from_json(json) else {
-            return ListOp::Reset(self.items.len());
+            return (ListOp::Reset(self.items.len()), None);
         };
+        let composer_draft = session.composer_draft.take().filter(|d| !d.is_empty());
         session.items.retain_mut(|item| {
             if item.is_loading() {
                 return false;
@@ -264,7 +273,7 @@ impl ChatSessionModel {
         self.reset_turn_streaming_state();
         self.rebuild_tool_and_group_indices();
         self.resume_trailing_agent_turn_state(session.active_msg_key);
-        ListOp::Reset(self.items.len())
+        (ListOp::Reset(self.items.len()), composer_draft)
     }
 
     fn resume_trailing_agent_turn_state(&mut self, persisted_msg_key: Option<String>) {

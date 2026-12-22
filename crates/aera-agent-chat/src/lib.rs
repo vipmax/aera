@@ -72,11 +72,12 @@ pub use inline_image::{
 };
 pub use model::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue, ImageBlock,
-    OffloadedToolBody, PersistedChatSession, PersistedImage, PlanBlock, PreparedToolBlob,
-    SavedEditedFilesTurn, SavedUserCheckpoint, SessionConfigOption, TextKind, ThoughtBlock,
-    ToolBadge, ToolCallBlock, ToolDiff, ToolDiffHunk, ToolStatus, clean_saved_session_title,
-    clean_saved_session_title_str, compact_and_extract_tool_blob, decode_base64, encode_base64,
-    extract_search_snippet, sha256_hex, snippet_from_text,
+    OffloadedToolBody, PersistedChatSession, PersistedComposerDraft, PersistedDraftImage,
+    PersistedImage, PlanBlock, PreparedToolBlob, SavedEditedFilesTurn, SavedUserCheckpoint,
+    SessionConfigOption, TextKind, ThoughtBlock, ToolBadge, ToolCallBlock, ToolDiff, ToolDiffHunk,
+    ToolStatus, clean_saved_session_title, clean_saved_session_title_str,
+    compact_and_extract_tool_blob, decode_base64, encode_base64, extract_search_snippet,
+    sha256_hex, snippet_from_text,
 };
 pub use quote::{
     MarkdownInlineQuoteRequest, MarkdownQuoteCallbacks, OpenedMarkdownInlineQuote,
