@@ -2237,7 +2237,6 @@ impl AeraApp {
             .items_center()
             .justify_between()
             .gap(px(6.0))
-            .cursor(CursorStyle::PointingHand)
             .hover(|s| s.bg(theme.button_hover_bg().alpha(0.6)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_pinned_section_collapsed(cx);
@@ -2372,7 +2371,6 @@ impl AeraApp {
             .items_center()
             .justify_between()
             .gap(px(6.0))
-            .cursor(CursorStyle::PointingHand)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_project_collapsed(&key_for_toggle, cx);
             }))
@@ -2569,7 +2567,6 @@ impl AeraApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
-                                .cursor(CursorStyle::PointingHand)
                                 .text_size(aera_ui::rem_px(11.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.accent)
@@ -2713,7 +2710,6 @@ impl AeraApp {
             .items_center()
             .justify_between()
             .gap(px(6.0))
-            .cursor(CursorStyle::PointingHand)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if is_renaming {
                     this.commit_project_session_rename(cx);
@@ -3057,7 +3053,6 @@ impl AeraApp {
                     .rounded(px(5.0))
                     .text_size(aera_ui::rem_px(12.0))
                     .text_color(color)
-                    .cursor(CursorStyle::PointingHand)
                     .hover(move |s| s.bg(hover_bg))
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
