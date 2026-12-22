@@ -79,8 +79,6 @@ impl AgentPanel {
             ("Live · Needs approval", true)
         } else if info.status == RemoteSessionLiveStatus::Connecting {
             ("Live · Connecting…", true)
-        } else if info.status == RemoteSessionLiveStatus::Streaming {
-            ("Live · Working…", true)
         } else {
             ("Live", false)
         }

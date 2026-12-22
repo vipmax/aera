@@ -1563,18 +1563,7 @@ impl AgentPanel {
                                                 .text_color(theme.accent)
                                                 .child("Needs approval"),
                                         )
-                                    })
-                                    .when(
-                                        reconnecting_attempt.is_none()
-                                            && !needs_attention
-                                            && connecting_tick.is_none()
-                                            && streaming,
-                                        |d| {
-                                            d.child(
-                                                div().text_color(theme.accent).child("Working…"),
-                                            )
-                                        },
-                                    ),
+                                    }),
                             ),
                     )
             })
@@ -1611,7 +1600,6 @@ impl AgentPanel {
                 let needs_attention = info.status == RemoteSessionLiveStatus::NeedsAttention
                     || info.pending_permissions > 0;
                 let is_connecting = info.status == RemoteSessionLiveStatus::Connecting;
-                let is_streaming = info.status == RemoteSessionLiveStatus::Streaming;
                 let is_busy = info.status.is_busy();
                 let host_label = if info.host_label.is_empty() {
                     info.host_id.clone()
@@ -1747,19 +1735,13 @@ impl AgentPanel {
                                     .when(!needs_attention && is_connecting, |d| {
                                         d.child(div().text_color(theme.accent).child("Connecting…"))
                                     })
-                                    .when(!needs_attention && !is_connecting && is_streaming, |d| {
-                                        d.child(div().text_color(theme.accent).child("Working…"))
-                                    })
-                                    .when(
-                                        !needs_attention && !is_connecting && !is_streaming,
-                                        |d| {
-                                            d.child(
-                                                div()
-                                                    .text_color(theme.success)
-                                                    .child("Live · Click to attach"),
-                                            )
-                                        },
-                                    ),
+                                    .when(!needs_attention && !is_connecting, |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(theme.success)
+                                                .child("Live · Click to attach"),
+                                        )
+                                    }),
                             ),
                     )
             })
