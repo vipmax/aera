@@ -603,7 +603,14 @@ impl Element for MultiBufferElement {
             total_content_h,
             window,
         );
-        self.register_scroll_handler(&prepaint_state.hitbox, max_scroll, max_scroll_x, window);
+        self.register_scroll_handler(
+            &prepaint_state.hitbox,
+            code_viewport_w,
+            viewport_h,
+            max_scroll,
+            max_scroll_x,
+            window,
+        );
         self.register_scrollbar_handlers(bounds, max_scroll, viewport_h, total_content_h, window);
 
         let current_scroll = prepaint_state.current_scroll;

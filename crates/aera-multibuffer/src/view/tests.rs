@@ -115,7 +115,8 @@ fn test_inline_quote_mode_flag_and_slot_insertion(cx: &mut gpui::TestAppContext)
     ));
     let dm = Arc::new(DisplayMap::new_headless(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
 
     let events: Rc<RefCell<Vec<MultiBufferEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let events_sub = events.clone();
@@ -241,9 +242,10 @@ fn test_inline_quote_from_collapsed_cursor_quotes_whole_line(cx: &mut gpui::Test
     ));
     let dm = Arc::new(DisplayMap::new_headless(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx = &mut cx;
 
     let events: Rc<RefCell<Vec<MultiBufferEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let events_sub = events.clone();
@@ -325,9 +327,10 @@ fn test_inline_quote_on_empty_and_whitespace_lines_emits_request(cx: &mut gpui::
     ));
     let dm = Arc::new(DisplayMap::new_headless(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx = &mut cx;
 
     let events: Rc<RefCell<Vec<MultiBufferEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let events_sub = events.clone();
@@ -446,9 +449,10 @@ fn test_set_display_map_preserves_and_remaps_inline_quote_slots(cx: &mut gpui::T
     let dm1 = Arc::new(DisplayMap::new(mb1));
     let theme = Arc::new(MultiBufferTheme::default());
     let slot_h = theme.line_height * 2.0;
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm1, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx = &mut cx;
 
     let removed_events: Rc<RefCell<Vec<Vec<u64>>>> = Rc::new(RefCell::new(Vec::new()));
     let removed_sub = removed_events.clone();
@@ -627,7 +631,8 @@ fn test_markdown_header_preview_button_emits_event(cx: &mut gpui::TestAppContext
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
 
     let events: Rc<RefCell<Vec<MultiBufferEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let events_sub = events.clone();
@@ -718,8 +723,9 @@ fn test_editable_typing_undo_redo_and_deleted_line_guard(cx: &mut gpui::TestAppC
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+    let cx = &mut cx;
 
     let edited_events: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
     let edited_sub = edited_events.clone();
@@ -827,8 +833,9 @@ fn test_editing_clean_file_shows_live_diff_lines_and_undo_restores_clean(
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -924,8 +931,9 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+    let cx = &mut cx;
 
     // Select "alpha" on row 1 via shift-right, copy, paste at end of row 2.
     cx.update(|window, cx| {
@@ -1016,7 +1024,8 @@ fn test_editable_clipboard_cut_copy_paste_and_multiline_selection_replace(
             vec!["alpha ".to_string(), "gamma delta alpha".to_string()]
         );
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text()),
             Some("\nbeta".to_string())
         );
     });
@@ -1106,8 +1115,9 @@ fn test_editable_backspace_delete_word_tab_enter_and_line_joining(cx: &mut gpui:
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+    let cx = &mut cx;
 
     // Tab at start of row 1 inserts 4 spaces; alt-delete deletes "foo"; alt-backspace deletes word backward.
     cx.update(|window, cx| {
@@ -1206,8 +1216,9 @@ fn test_doc_edge_page_nav_delete_to_line_end_and_emacs_bindings(cx: &mut gpui::T
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         let focus = view.read(cx).focus_handle(cx);
@@ -1415,8 +1426,9 @@ fn test_editable_unicode_and_read_only_guard(cx: &mut gpui::TestAppContext) {
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+    let cx = &mut cx;
 
     // Put caret at end of UTF-8 line and backspace multi-byte Cyrillic chars cleanly.
     let end_col = "Привет 🌍 мир".len();
@@ -1453,7 +1465,8 @@ fn test_editable_unicode_and_read_only_guard(cx: &mut gpui::TestAppContext) {
     // Copy still works in read-only mode, while typing/cut/paste/backspace/enter/undo are blocked.
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     assert_eq!(
-        cx.read_from_clipboard().and_then(|c| c.text()),
+        cx.read(|app| app.read_clipboard(gpui::ClipboardKind::Standard))
+            .and_then(|c| c.text()),
         Some("Привет".to_string())
     );
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes(
@@ -1498,8 +1511,9 @@ fn test_editable_cross_excerpt_guard_and_live_search_matches(cx: &mut gpui::Test
 
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+    let cx = &mut cx;
 
     let edited_events: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
     let edited_count = edited_events.clone();
@@ -1589,8 +1603,9 @@ fn test_1m_line_multibuffer_editing_latency_and_correctness(cx: &mut gpui::TestA
     let dm = Arc::new(DisplayMap::new(mb));
     assert!(dm.total_display_lines() >= 1_000_000);
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -1706,7 +1721,8 @@ fn test_gutter_expand_preserves_cursor_quotes_scroll_and_fold_gap_is_non_interac
 
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
 
     let expanded_events: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
     let remapped_events: Rc<RefCell<Vec<RemappedInlineQuoteSlot>>> =
@@ -1950,7 +1966,8 @@ fn test_shift_click_expand_all_and_one_line_hunk_split_hit_test(cx: &mut gpui::T
 
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
 
     // 1-line hunk at display row 2 (Header=0, TopGap=1, row_15=2, BottomGap=3).
     // Simulate mouse move + top-half gutter click -> expands UP by 5 lines (rows 10..=15).
@@ -2060,7 +2077,8 @@ fn test_update_display_map_preserves_scroll_anchor_delta_scroll_x_and_selection(
 
     let dm1 = Arc::new(DisplayMap::new(mb1));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm1, theme, cx));
+    let (view, mut cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm1, theme, cx));
+    let cx = &mut cx;
 
     // Draw once to populate last_viewport_height and max_code_width.
     cx.update(|window, cx| {
@@ -2208,7 +2226,8 @@ fn test_set_display_map_preserves_scroll_and_reset_clears_state(cx: &mut gpui::T
 
     let dm1 = make_dm(false);
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm1, theme, cx));
+    let (view, mut cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm1, theme, cx));
+    let cx = &mut cx;
 
     let removed_events = Rc::new(RefCell::new(Vec::<Vec<u64>>::new()));
     let removed_clone = Rc::clone(&removed_events);
@@ -2382,7 +2401,8 @@ fn test_collapse_and_inline_quote_removal_preserve_scroll_anchor(cx: &mut gpui::
 
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -2566,7 +2586,8 @@ fn test_multi_file_expand_from_gutter_and_collapse_preserve_anchor_scroll_x_and_
 
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
 
     let expanded_events: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
     let remapped_events: Rc<RefCell<Vec<RemappedInlineQuoteSlot>>> =
@@ -2809,7 +2830,8 @@ fn test_blink_task_runs_only_while_focused_with_caret_or_search(app_cx: &mut gpu
     let dm = Arc::new(DisplayMap::new_headless(mb));
     let theme = Arc::new(MultiBufferTheme::default());
 
-    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
     cx.update(|window, _| window.activate_window());
     cx.executor().run_until_parked();
 
@@ -2869,7 +2891,7 @@ fn test_blink_task_runs_only_while_focused_with_caret_or_search(app_cx: &mut gpu
     cx.update(|window, cx| {
         window.focus(&other_focus, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked_with_frame();
     view.read_with(cx, |v, _| {
         assert!(v.blink_task.is_none());
         assert!(v.cursor_visible);
@@ -2932,7 +2954,8 @@ fn test_offscreen_caret_stops_blink_timer_without_extra_renders(app_cx: &mut gpu
     let dm = Arc::new(DisplayMap::new_headless(mb));
     let theme = Arc::new(MultiBufferTheme::default());
 
-    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
     cx.update(|window, _| window.activate_window());
     cx.executor().run_until_parked();
 
@@ -3021,7 +3044,8 @@ fn test_offscreen_redraws_do_not_thrash_blink_task(app_cx: &mut gpui::TestAppCon
     let dm = Arc::new(DisplayMap::new_headless(mb));
     let theme = Arc::new(MultiBufferTheme::default());
 
-    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
     cx.update(|window, _| window.activate_window());
     cx.executor().run_until_parked();
 
@@ -3126,7 +3150,8 @@ fn test_search_bar_blink_lifecycle_and_clip_pause(app_cx: &mut gpui::TestAppCont
     let dm = Arc::new(DisplayMap::new_headless(mb));
     let theme = Arc::new(MultiBufferTheme::default());
 
-    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
     cx.update(|window, _| window.activate_window());
     cx.executor().run_until_parked();
 
@@ -3230,7 +3255,8 @@ fn test_sticky_header_occlusion_pauses_caret_blink(app_cx: &mut gpui::TestAppCon
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
 
-    let (view, cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let (view, mut cx) = app_cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx));
+    let cx = &mut cx;
     cx.update(|window, _| window.activate_window());
     cx.executor().run_until_parked();
 
@@ -3333,13 +3359,14 @@ fn test_inline_quote_slot_does_not_overlap_previous_line_when_viewport_grows(
     let viewport_h = std::rc::Rc::new(std::cell::Cell::new(HEADER_HEIGHT + line_h * 3.0));
     let vp_for_root = std::rc::Rc::clone(&viewport_h);
 
-    let (root, cx) = app_cx.add_window_view(|_, cx| {
+    let (root, mut cx) = app_cx.add_window_view(|_, cx| {
         let view = cx.new(|cx| MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true));
         SizedWrapper {
             view,
             height: vp_for_root,
         }
     });
+    let cx = &mut cx;
     let view = root.read_with(cx, |r, _| r.view.clone());
 
     // Frame 1: embedded multibuffer fits header + 3 lines.
@@ -3445,9 +3472,10 @@ fn inline_quote_works_with_external_search_results_and_remaps_match_rows(
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx = &mut cx;
 
     let requested = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let req_sub = Arc::clone(&requested);

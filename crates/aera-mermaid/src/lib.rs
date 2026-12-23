@@ -50,7 +50,10 @@ mod tests {
     use super::*;
 
     fn svg_renderer() -> SvgRenderer {
-        SvgRenderer::new(Arc::new(()))
+        SvgRenderer::new(
+            Arc::new(()),
+            Arc::new(gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem))),
+        )
     }
 
     #[test]

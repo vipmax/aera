@@ -8,7 +8,8 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let base_composer_ix = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         view.read(cx).model.items.len()
@@ -49,7 +50,7 @@ fn test_message_queue_layout_reorder_edit_and_clear(cx: &mut TestAppContext) {
                 input.insert_image_bytes(
                     png_bytes,
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -191,12 +192,13 @@ fn test_message_queue_pause_on_cancel_and_auto_dispatch(cx: &mut TestAppContext)
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Submit initial turn over ACP channel.
     cx.update(|window, cx| {
@@ -298,12 +300,13 @@ fn test_message_queue_auto_dispatch_focus_restore(cx: &mut TestAppContext) {
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Start turn 1 and queue two prompts.
     cx.update(|window, cx| {
@@ -400,12 +403,13 @@ fn test_queued_prompt_renders_quote_cards_when_unfocused_and_edits_on_focus(
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Start active streaming turn.
     cx.update(|window, cx| {
@@ -538,7 +542,8 @@ fn test_queued_status_and_remove_button_alignment(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         view.update(cx, |v, cx| {

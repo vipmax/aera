@@ -616,7 +616,10 @@ impl ChatView {
                     .hover(move |s| s.bg(hover_bg))
                     .cursor(CursorStyle::PointingHand)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(msg_text.clone()));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(msg_text.clone()),
+                        );
                         this.close_checkpoint_menu(cx);
                     }))
                     .child("Copy Message"),

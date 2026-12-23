@@ -1253,7 +1253,10 @@ impl Render for TerminalPanel {
                             })
                     });
                     if let Some(text) = text {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(text),
+                        );
                     }
                 },
                 |this, sug_idx, _, cx| {
@@ -1449,7 +1452,10 @@ impl Render for TerminalPanel {
                             let path = tab.block_session.current_directory.display().to_string();
                             tab.block_view_state.folder_menu_open = false;
                             tab.block_view_state.folder_submenu = None;
-                            cx.write_to_clipboard(ClipboardItem::new_string(path));
+                            cx.write_clipboard(
+                                gpui::ClipboardKind::Standard,
+                                ClipboardItem::new_string(path),
+                            );
                             cx.notify();
                         }
                         FolderMenuAction::GoToParent => {
@@ -1606,7 +1612,9 @@ impl Render for TerminalPanel {
                     tab.interactive_state.scroll_remainder_px = 0.0;
                 }
                 let line_h = tab.interactive_state.line_height();
-                let delta = ev.delta.pixel_delta(px(line_h));
+                let delta = ev
+                    .delta
+                    .pixel_delta(px(line_h), tab.interactive_state.last_bounds.size);
                 let dy = f32::from(delta.y);
                 if !line_h.is_finite() || line_h <= 0.0 || !dy.is_finite() {
                     return;

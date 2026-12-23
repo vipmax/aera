@@ -1291,7 +1291,10 @@ impl MultiBufferView {
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.selected_text();
         if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(text),
+            );
         }
     }
 

@@ -709,6 +709,10 @@ impl<V: 'static> Element for TerminalBlocksElement<V> {
                     f64::from(pt.x * metrics.line_height * 3.0),
                     f64::from(pt.y * metrics.line_height * 3.0),
                 ),
+                ScrollDelta::Pages(pt) => (
+                    f64::from(pt.x) * code_viewport_w,
+                    f64::from(pt.y) * viewport_h,
+                ),
             };
 
             if !delta_x.is_finite() {

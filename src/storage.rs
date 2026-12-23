@@ -3250,7 +3250,7 @@ mod tests {
         let mut db = Database::open_in_memory().expect("in-memory db");
         let raw = b"\x89PNG\r\n\x1a\nIN_MEM_RECOVERY_BYTES".to_vec();
         let hash = sha256_hex(&raw);
-        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, raw.clone()));
+        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, raw.clone()));
         let meta = SavedAgentSession {
             id: "img-recover-sess".to_string(),
             agent_id: "mock".to_string(),
@@ -3343,7 +3343,7 @@ mod tests {
         let mut db = Database::open_in_memory().expect("in-memory db");
         let raw = b"\x89PNG\r\n\x1a\nDRAFT_IMAGE_BYTES".to_vec();
         let expected_hash = sha256_hex(&raw);
-        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, raw.clone()));
+        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, raw.clone()));
         let meta = SavedAgentSession {
             id: "draft-img-sess".to_string(),
             agent_id: "mock".to_string(),

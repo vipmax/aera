@@ -408,7 +408,9 @@ impl TableScrollEntry {
         if f32::from(self.handle.max_offset().x) <= 0.5 {
             return false;
         }
-        let mut delta = event.delta.pixel_delta(line_height);
+        let mut delta = event
+            .delta
+            .pixel_delta(line_height, gpui::size(line_height, line_height));
         let raw_delta = delta;
         if event.delta.precise() {
             let mut filter = self.filter.borrow_mut();

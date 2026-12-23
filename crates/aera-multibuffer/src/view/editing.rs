@@ -26,7 +26,10 @@ impl MultiBufferView {
         }
         let text = self.selected_text();
         if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(text),
+            );
         }
         if self.is_editing_enabled() {
             let (s, e) = sel.range();
@@ -38,7 +41,10 @@ impl MultiBufferView {
         if !self.is_editing_enabled() {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+        let Some(text) = cx
+            .read_clipboard(gpui::ClipboardKind::Standard)
+            .and_then(|c| c.text())
+        else {
             return;
         };
         if !text.is_empty() {

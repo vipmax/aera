@@ -15,7 +15,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
     cx.update(aera_multibuffer::init);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -45,6 +45,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -174,7 +175,7 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
     cx.update(aera_multibuffer::init);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -204,6 +205,7 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -261,12 +263,13 @@ fn test_standalone_multibuffer_inline_quote_routes_to_active_chat(cx: &mut TestA
     cx.update(aera_multibuffer::init);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (chat_view, cx) = cx.add_window_view(|window, cx| {
+    let (chat_view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let mut mb = MultiBuffer::new();
     let buf = Buffer::new(
@@ -288,9 +291,10 @@ fn test_standalone_multibuffer_inline_quote_routes_to_active_chat(cx: &mut TestA
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
 
-    let (mb_view, cx2) = cx.add_window_view(|_, cx| {
+    let (mb_view, mut cx2) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx2 = &mut cx2;
     let chat_weak = chat_view.downgrade();
     cx2.update(|window, cx| {
         cx.subscribe(&mb_view, move |mb_ent, ev: &MultiBufferEvent, cx| {
@@ -363,12 +367,13 @@ fn test_multibuffer_multiple_inline_quotes_preserve_top_to_bottom_order(cx: &mut
     cx.update(aera_multibuffer::init);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (chat_view, cx) = cx.add_window_view(|window, cx| {
+    let (chat_view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let mut mb = MultiBuffer::new();
     let buf = Buffer::new(
@@ -394,9 +399,10 @@ fn test_multibuffer_multiple_inline_quotes_preserve_top_to_bottom_order(cx: &mut
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
 
-    let (mb_view, cx2) = cx.add_window_view(|_, cx| {
+    let (mb_view, mut cx2) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx2 = &mut cx2;
     let chat_weak = chat_view.downgrade();
     cx2.update(|window, cx| {
         cx.subscribe(&mb_view, move |mb_ent, ev: &MultiBufferEvent, cx| {
@@ -480,7 +486,8 @@ fn test_multibuffer_set_display_map_preserves_and_prunes_chat_drafts(cx: &mut Te
     cx.update(bind_chat_keys);
     cx.update(aera_multibuffer::init);
 
-    let (chat_view, cx) = cx.add_window_view(ChatView::new);
+    let (chat_view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     let mut mb1 = MultiBuffer::new();
     let buf1 = Buffer::new("src/keep.rs", vec!["let keep = 1;".into()], 1, 0, 0);
@@ -495,9 +502,10 @@ fn test_multibuffer_set_display_map_preserves_and_prunes_chat_drafts(cx: &mut Te
     ));
     let dm1 = Arc::new(DisplayMap::new(mb1));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (mb_view, cx2) = cx.add_window_view(|_, cx| {
+    let (mb_view, mut cx2) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm1, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx2 = &mut cx2;
     let chat_weak = chat_view.downgrade();
     cx2.update(|window, cx| {
         cx.subscribe(
@@ -658,7 +666,8 @@ fn test_multibuffer_inline_quote_wrapped_line_does_not_flicker_height(cx: &mut T
     cx.update(bind_chat_keys);
     cx.update(aera_multibuffer::init);
 
-    let (chat_view, cx) = cx.add_window_view(ChatView::new);
+    let (chat_view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     let mut mb = MultiBuffer::new();
     let buf = Buffer::new("src/wrap.rs", vec!["let wrapped = 1;".into()], 1, 0, 0);
@@ -673,9 +682,10 @@ fn test_multibuffer_inline_quote_wrapped_line_does_not_flicker_height(cx: &mut T
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (mb_view, cx2) = cx.add_window_view(|_, cx| {
+    let (mb_view, mut cx2) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx2 = &mut cx2;
     let chat_weak = chat_view.downgrade();
     cx2.update(|window, cx| {
         cx.subscribe(&mb_view, move |mb_ent, ev: &MultiBufferEvent, cx| {
@@ -737,12 +747,13 @@ fn test_multibuffer_cross_file_inline_quote_formats_both_files(cx: &mut TestAppC
     cx.update(aera_multibuffer::init);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (chat_view, cx) = cx.add_window_view(|window, cx| {
+    let (chat_view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let mut mb = MultiBuffer::new();
     let b1 = Buffer::new(
@@ -773,9 +784,10 @@ fn test_multibuffer_cross_file_inline_quote_formats_both_files(cx: &mut TestAppC
     ));
     let dm = Arc::new(DisplayMap::new(mb));
     let theme = Arc::new(MultiBufferTheme::default());
-    let (mb_view, cx2) = cx.add_window_view(|_, cx| {
+    let (mb_view, mut cx2) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(dm, theme, cx).with_inline_quote_enabled(true)
     });
+    let cx2 = &mut cx2;
     let chat_weak = chat_view.downgrade();
     cx2.update(|window, cx| {
         cx.subscribe(&mb_view, move |mb_ent, ev: &MultiBufferEvent, cx| {
@@ -837,12 +849,13 @@ fn test_terminal_inline_quote_sync_detach_escape_and_submit(cx: &mut TestAppCont
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (chat_view, cx) = cx.add_window_view(|window, cx| {
+    let (chat_view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let height_updates = Arc::new(Mutex::new(Vec::<(u64, usize)>::new()));
     let removed_slots = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -1025,12 +1038,13 @@ fn markdown_inline_quote_sync_detach_dismiss_and_submit(cx: &mut TestAppContext)
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (chat_view, cx) = cx.add_window_view(|window, cx| {
+    let (chat_view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let removed_slots: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
     let focus_calls = Arc::new(AtomicUsize::new(0));

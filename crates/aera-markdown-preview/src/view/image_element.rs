@@ -104,7 +104,7 @@ impl Element for MarkdownImageElement {
                                 let now = Instant::now();
                                 if let Some(last) = st.last_frame_time {
                                     let elapsed = now - last;
-                                    let delay = Duration::from(data.delay(st.frame_index));
+                                    let delay = data.frame_duration(st.frame_index);
                                     if elapsed >= delay {
                                         st.frame_index = (st.frame_index + 1) % frame_count;
                                         st.last_frame_time = now

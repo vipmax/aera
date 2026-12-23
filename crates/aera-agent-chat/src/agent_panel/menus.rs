@@ -56,9 +56,10 @@ impl AgentPanel {
                             .cursor(CursorStyle::PointingHand)
                             .child("Copy Session ID")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    short_id.to_string(),
-                                ));
+                                cx.write_clipboard(
+                                    gpui::ClipboardKind::Standard,
+                                    ClipboardItem::new_string(short_id.to_string()),
+                                );
                                 this.dismiss_context_menu(cx);
                             })),
                     )
@@ -145,7 +146,10 @@ impl AgentPanel {
                             .cursor(CursorStyle::PointingHand)
                             .child("Copy Session ID")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(full_id.clone()));
+                                cx.write_clipboard(
+                                    gpui::ClipboardKind::Standard,
+                                    ClipboardItem::new_string(full_id.clone()),
+                                );
                                 this.dismiss_context_menu(cx);
                             })),
                     )

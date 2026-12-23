@@ -6,8 +6,9 @@ use aera_ui::{SubmitPrompt, TextInput};
 use gpui::{
     AppContext as _, ClipboardEntry, ClipboardItem, EntityInputHandler as _, ExternalPaths,
     FileDropEvent, Focusable as _, Image, ImageFormat, Modifiers, MouseButton, PinchEvent, Render,
-    ScrollDelta, ScrollEvent, ScrollSource, Styled as _, TestAppContext, TouchPhase,
-    VisualTestContext, div, point, prelude::ParentElement as _, px, size,
+    ScrollDelta, ScrollEvent, ScrollSource, Styled as _, TestAppContext,
+    TestBackgroundExecutorExt as _, TouchPhase, VisualTestContext, div, point,
+    prelude::ParentElement as _, px, size,
 };
 
 use crate::chat_view::{ChatView, bind_chat_keys};
@@ -46,11 +47,11 @@ fn setup_focused_chat_input(
 ) -> (
     gpui::Entity<ChatView>,
     gpui::Entity<PromptInput>,
-    &mut VisualTestContext,
+    VisualTestContext,
 ) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
     let input = cx.update(|window, cx| {
         let input = view.read(cx).input_state.clone();
         window.focus(&input.focus_handle(cx), cx);
@@ -62,7 +63,8 @@ fn setup_focused_chat_input(
 
 #[gpui::test]
 fn test_prompt_input_keyboard_editing_word_ops_and_unicode_emoji(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
@@ -369,7 +371,8 @@ fn test_prompt_input_keyboard_editing_word_ops_and_unicode_emoji(cx: &mut TestAp
 
 #[gpui::test]
 fn test_prompt_input_newline_submit_and_empty_guard(cx: &mut TestAppContext) {
-    let (view, input, cx) = setup_focused_chat_input(cx);
+    let (view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let initial_len = cx.update(|_, cx| view.read(cx).model.items.len());
 
     // Whitespace-only input must not be considered sendable and Enter must not submit.
@@ -421,18 +424,20 @@ fn test_prompt_input_newline_submit_and_empty_guard(cx: &mut TestAppContext) {
 fn test_prompt_input_clipboard_copy_cut_paste_crlf_and_marker_sanitization(
     cx: &mut TestAppContext,
 ) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(120, 90);
 
     // Paste CRLF + lone CR + stray U+FFFC text while an image is attached.
     cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
-            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::PNG, window, cx);
             inp.core.move_to(0);
         });
-        cx.write_to_clipboard(ClipboardItem::new_string(format!(
-            "one\r\ntwo{INLINE_IMAGE_MARKER}three\rfour"
-        )));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string(format!("one\r\ntwo{INLINE_IMAGE_MARKER}three\rfour")),
+        );
     });
 
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
@@ -465,7 +470,9 @@ fn test_prompt_input_clipboard_copy_cut_paste_crlf_and_marker_sanitization(
     // Select all ("one...four!?" + image) -> Cmd+C copies clean text without U+FFFC.
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-a cmd-c"));
     cx.update(|_, cx| {
-        let clip = cx.read_from_clipboard().and_then(|c| c.text());
+        let clip = cx
+            .read_clipboard(gpui::ClipboardKind::Standard)
+            .and_then(|c| c.text());
         assert_eq!(clip.as_deref(), Some("one\ntwothree\nfour!?"));
     });
 
@@ -491,16 +498,20 @@ fn test_prompt_input_clipboard_copy_cut_paste_crlf_and_marker_sanitization(
 
 #[gpui::test]
 fn test_prompt_input_clipboard_image_paste_and_parts_roundtrip(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(160, 120);
 
     cx.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem {
-            entries: vec![ClipboardEntry::Image(Image::from_bytes(
-                ImageFormat::Png,
-                png_bytes.clone(),
-            ))],
-        });
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                    ImageFormat::PNG,
+                    png_bytes.clone(),
+                ))],
+            },
+        );
     });
 
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
@@ -539,7 +550,8 @@ fn test_prompt_input_clipboard_image_paste_and_parts_roundtrip(cx: &mut TestAppC
 
 #[gpui::test]
 fn test_prompt_input_ime_composition_selection_bounds_and_commit(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
 
     // 1. IME composition on an empty input: selection (4..4) must land at end of "にほんご".
     cx.update(|window, cx| {
@@ -624,14 +636,15 @@ fn test_prompt_input_ime_composition_selection_bounds_and_commit(cx: &mut TestAp
 
 #[gpui::test]
 fn test_prompt_input_undo_redo_with_images_and_typing_bursts(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(100, 80);
 
     // Coalesced word typing + whitespace break + image insert.
     cx.simulate_keystrokes("a b c space");
     cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
-            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
         });
     });
     cx.simulate_keystrokes("d e");
@@ -703,12 +716,13 @@ fn test_prompt_input_undo_redo_with_images_and_typing_bursts(cx: &mut TestAppCon
 fn test_prompt_input_remove_image_preserves_subsequent_cursor_and_selection(
     cx: &mut TestAppContext,
 ) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(180, 120);
 
     let first_bounds = cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
-            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
             inp.insert_text_at_cursor("alpha beta", cx);
             // Select "beta" after the image marker.
             let beta_start = inp.value().find("beta").expect("beta");
@@ -738,14 +752,15 @@ fn test_prompt_input_remove_image_preserves_subsequent_cursor_and_selection(
 
 #[gpui::test]
 fn test_prompt_input_vertical_arrows_cross_inline_images(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(300, 200);
 
     // Case 1: text -> image -> text ("top line\n\u{FFFC}\nbottom line").
     cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
             inp.set_value("top line\n", cx);
-            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::PNG, window, cx);
             inp.insert_text_at_cursor("\nbottom line", cx);
         });
         window.draw(cx).clear(cx);
@@ -800,7 +815,7 @@ fn test_prompt_input_vertical_arrows_cross_inline_images(cx: &mut TestAppContext
     cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
             inp.set_value("", cx);
-            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
             inp.insert_text_at_cursor("bottom", cx);
         });
         window.draw(cx).clear(cx);
@@ -827,14 +842,15 @@ fn test_prompt_input_vertical_arrows_cross_inline_images(cx: &mut TestAppContext
 
 #[gpui::test]
 fn test_prompt_input_sync_from_peer_and_revisions(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(96, 96);
 
     cx.update(|window, cx| {
         let peer = cx.new(|cx| PromptInput::new("Peer", cx));
         peer.update(cx, |p, cx| {
             p.set_value("hello ", cx);
-            p.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            p.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
         });
 
         let (peer_text, peer_imgs) = {
@@ -864,12 +880,13 @@ fn test_prompt_input_sync_from_peer_and_revisions(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn test_prompt_input_mouse_drag_after_image_and_shift_click(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(120, 90);
 
     let (alpha_pt, gamma_pt) = cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
-            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
             inp.insert_text_at_cursor("alpha beta gamma", cx);
         });
         window.draw(cx).clear(cx);
@@ -925,7 +942,8 @@ fn test_prompt_input_mouse_drag_after_image_and_shift_click(cx: &mut TestAppCont
 fn test_prompt_input_shaping_cache_skips_reshaping_on_blink_nav_and_selection(
     cx: &mut TestAppContext,
 ) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
@@ -999,7 +1017,8 @@ fn test_inline_image_and_prompt_cache_budgets() {
 
 #[gpui::test]
 fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
 
     let uniq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1019,12 +1038,17 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
 
     // 1. Pasting non-image ExternalPaths falls through to ClipboardEntry::String fallback.
     cx.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem {
-            entries: vec![
-                ClipboardEntry::ExternalPaths(ExternalPaths(smallvec::smallvec![txt_path.clone()])),
-                ClipboardEntry::String(gpui::ClipboardString::new("fallback text".to_string())),
-            ],
-        });
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem {
+                entries: vec![
+                    ClipboardEntry::ExternalPaths(ExternalPaths(smallvec::smallvec![
+                        txt_path.clone()
+                    ])),
+                    ClipboardEntry::String(gpui::ClipboardString::new("fallback text".to_string())),
+                ],
+            },
+        );
     });
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.run_until_parked();
@@ -1036,11 +1060,14 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
 
     // 2. Pasting ExternalPaths with valid png + missing path + unsupported txt attaches valid png only.
     cx.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem {
-            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
-                smallvec::smallvec![txt_path.clone(), missing_png.clone(), png_path.clone()],
-            ))],
-        });
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem {
+                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                    smallvec::smallvec![txt_path.clone(), missing_png.clone(), png_path.clone()],
+                ))],
+            },
+        );
     });
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.run_until_parked();
@@ -1081,12 +1108,15 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
     // 4. Pasting oversized (> 1568px) clipboard PNG triggers background async downscale.
     let big_png = make_test_png(2000, 1000);
     cx.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem {
-            entries: vec![ClipboardEntry::Image(Image::from_bytes(
-                ImageFormat::Png,
-                big_png,
-            ))],
-        });
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                    ImageFormat::PNG,
+                    big_png,
+                ))],
+            },
+        );
     });
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.run_until_parked();
@@ -1104,12 +1134,13 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
 
 #[gpui::test]
 fn test_prompt_input_zoom_scroll_pinch_reset_width_clamp_and_prune(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(400, 300);
 
     let img_bounds = cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
-            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
         });
         clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
@@ -1162,7 +1193,7 @@ fn test_prompt_input_zoom_scroll_pinch_reset_width_clamp_and_prune(cx: &mut Test
     });
 
     // Advance clock past ZoomPillTimer delay (1s) so auto-hide timer runs cleanly.
-    cx.background_executor
+    cx.background_executor()
         .advance_clock(Duration::from_millis(1200));
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -1171,6 +1202,7 @@ fn test_prompt_input_zoom_scroll_pinch_reset_width_clamp_and_prune(cx: &mut Test
 
     // Narrow window below zoomed image width exercises disp_w > avail_w clamping in render.
     cx.simulate_resize(size(px(260.), px(500.)));
+    cx.run_frame();
     cx.update(|window, cx| {
         clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
@@ -1180,6 +1212,7 @@ fn test_prompt_input_zoom_scroll_pinch_reset_width_clamp_and_prune(cx: &mut Test
 
     // Restore wide window so zoom > 1.0 is permitted, then exercise zoom pill '+', '-', and 'reset' buttons.
     cx.simulate_resize(size(px(900.), px(700.)));
+    cx.run_frame();
     let img_bounds_wide = cx.update(|window, cx| {
         input.update(cx, |inp, cx| inp.reset_image_zoom(img_id, cx));
         clear_recorded_image_bounds();
@@ -1274,7 +1307,8 @@ fn test_prompt_input_zoom_scroll_pinch_reset_width_clamp_and_prune(cx: &mut Test
 
 #[gpui::test]
 fn test_prompt_input_mid_ime_image_only_clipboard_soft_wrap_and_actions(cx: &mut TestAppContext) {
-    let (_view, input, cx) = setup_focused_chat_input(cx);
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(100, 80);
 
     // 1. Mid-text IME composition (pre + marked + post -> SegmentRuns::Three) & unmark_text.
@@ -1339,10 +1373,13 @@ fn test_prompt_input_mid_ime_image_only_clipboard_soft_wrap_and_actions(cx: &mut
 
     // 3. set_parts single-image zero-alloc path, marker-only text stripping, and image-only Copy/Cut.
     cx.update(|window, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string("preserve-clipboard".to_string()));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string("preserve-clipboard".to_string()),
+        );
         input.update(cx, |inp, cx| {
             inp.insert_text_at_cursor(&format!("{INLINE_IMAGE_MARKER}"), cx);
-            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::PNG, window, cx);
             let img = inp.images()[0].clone();
 
             inp.set_parts(vec![PromptPart::Image(img.clone())], cx);
@@ -1358,7 +1395,9 @@ fn test_prompt_input_mid_ime_image_only_clipboard_soft_wrap_and_actions(cx: &mut
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("preserve-clipboard")
         );
     });
@@ -1368,7 +1407,9 @@ fn test_prompt_input_mid_ime_image_only_clipboard_soft_wrap_and_actions(cx: &mut
         assert!(inp.images().is_empty());
         assert_eq!(inp.value(), "");
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("preserve-clipboard")
         );
     });
@@ -1376,7 +1417,7 @@ fn test_prompt_input_mid_ime_image_only_clipboard_soft_wrap_and_actions(cx: &mut
     // set_parts with empty vec & orphan marker text-only + image leaves clean state.
     cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
-            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
             let img = inp.images()[0].clone();
             inp.set_parts(
                 vec![
@@ -1453,7 +1494,7 @@ fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
     }
 
     cx.update(aera_ui::init);
-    let (host, cx) = cx.add_window_view(|window, cx| {
+    let (host, mut cx) = cx.add_window_view(|window, cx| {
         let input = cx.new(|cx| TextInput::new("Search files...", cx).with_compact(true));
         let sub = cx.subscribe(
             &input,
@@ -1468,6 +1509,7 @@ fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
             submitted: 0,
         }
     });
+    let cx = &mut cx;
 
     let input = cx.update(|window, cx| {
         let input = host.read(cx).input.clone();
@@ -1492,7 +1534,7 @@ fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
 
     // Blink + nav incur zero extra shaping passes on TextInput.
     let shapes_settled = cx.update(|_, cx| input.read(cx).shape_count());
-    cx.background_executor
+    cx.background_executor()
         .advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("left right alt-left alt-right shift-left shift-right alt-shift-left alt-shift-right home end"));
@@ -1529,10 +1571,15 @@ fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         assert_eq!(input.read(cx).value(), "");
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("alpha beta gamma")
         );
-        cx.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo".to_string()));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string("one\r\ntwo".to_string()),
+        );
     });
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-v"));
     cx.update(|_, cx| {
@@ -1602,7 +1649,8 @@ fn test_plain_text_input_full_lifecycle(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) {
-    let (view, input, cx) = setup_focused_chat_input(cx);
+    let (view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
 
     let uniq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1718,7 +1766,9 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
         assert!(inp.context_menu_anchor().is_none());
         assert_eq!(inp.value(), "alpha beta gamma");
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("beta")
         );
     });
@@ -1730,7 +1780,9 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
         assert!(inp.context_menu_anchor().is_none());
         assert_eq!(inp.value(), "alpha  gamma");
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("beta")
         );
     });
@@ -1771,7 +1823,10 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
     });
 
     cx.update(|_, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo".to_string()));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string("one\r\ntwo".to_string()),
+        );
     });
     right_click(cx, start_pt);
     click_menu_row(cx, "prompt-ctx-paste");
@@ -1785,11 +1840,14 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
     let expected_path = png_path.to_string_lossy().into_owned();
     cx.update(|_, cx| {
         input.update(cx, |inp, cx| inp.set_value("", cx));
-        cx.write_to_clipboard(ClipboardItem {
-            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
-                smallvec::smallvec![png_path.clone()],
-            ))],
-        });
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem {
+                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                    smallvec::smallvec![png_path.clone()],
+                ))],
+            },
+        );
     });
     right_click(cx, empty_pt);
     click_menu_row(cx, "prompt-ctx-paste-plain");
@@ -1823,7 +1881,10 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
 
     // 5. Image-only selection: Copy is disabled (clipboard untouched, menu stays open), Cut removes image.
     cx.update(|window, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string("keep-clip".to_string()));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string("keep-clip".to_string()),
+        );
         input.update(cx, PromptInput::select_all_text);
         window.draw(cx).clear(cx);
         window.draw(cx).clear(cx);
@@ -1836,7 +1897,9 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
             "Copy must be disabled when only an inline image is selected"
         );
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("keep-clip")
         );
     });
@@ -1847,7 +1910,9 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
         assert!(inp.images().is_empty());
         assert_eq!(inp.value(), "");
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("keep-clip")
         );
     });
@@ -1867,7 +1932,8 @@ fn test_prompt_input_context_menu_and_paste_plain_text(cx: &mut TestAppContext) 
 fn test_prompt_input_leading_image_collapses_empty_leading_line_and_restores_on_nav(
     cx: &mut TestAppContext,
 ) {
-    let (view, input, cx) = setup_focused_chat_input(cx);
+    let (view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
     let png_bytes = make_test_png(220, 120);
     let composer_row_idx = cx.update(|_, cx| view.read(cx).model.items.len());
 
@@ -1885,7 +1951,7 @@ fn test_prompt_input_leading_image_collapses_empty_leading_line_and_restores_on_
     // 1. Pasting an image first must align the image at `empty_top_offset` with no blank line above.
     let img_bounds = cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
-            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::PNG, window, cx);
         });
         clear_recorded_image_bounds();
         window.draw(cx).clear(cx);
@@ -1980,8 +2046,8 @@ fn test_prompt_input_leading_image_collapses_empty_leading_line_and_restores_on_
     cx.update(|window, cx| {
         input.update(cx, |inp, cx| {
             inp.set_value("", cx);
-            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::Png, window, cx);
-            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::PNG, window, cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
         });
         window.draw(cx).clear(cx);
         clear_recorded_image_bounds();

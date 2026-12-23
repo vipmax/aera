@@ -43,7 +43,8 @@ fn test_prompt_input_multiline_click_drag_and_arrow_hit_testing(cx: &mut TestApp
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let text = concat!(
         "> line zero header\n",
         "> const _: () = assert!(SHAPE_CACHE_SLOTS.is_power_of_two());\n",
@@ -171,7 +172,8 @@ fn test_queued_prompt_multiline_mouse_selection_hits_exact_lines(cx: &mut TestAp
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let queued_text = concat!(
         "> `crates/aera-terminal/src/block_element/mod.rs:170`\n",
         "> const _: () = assert!(SHAPE_CACHE_SLOTS.is_power_of_two());\n",
@@ -304,7 +306,8 @@ fn test_prompt_input_soft_wrapped_lines_mouse_selection(cx: &mut TestAppContext)
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let unit = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee ";
     let long_paragraph = format!("{unit}{unit}{unit}{unit}{unit}{unit}zulu_tail");
 
@@ -398,9 +401,10 @@ impl Render for CompactTextInputHost {
 #[gpui::test]
 fn test_aera_ui_compact_text_input_multiline_mouse_selection(cx: &mut TestAppContext) {
     cx.update(aera_ui::text_input::bind_keys);
-    let (host, cx) = cx.add_window_view(|_, cx| CompactTextInputHost {
+    let (host, mut cx) = cx.add_window_view(|_, cx| CompactTextInputHost {
         input: cx.new(|cx| aera_ui::TextInput::new("Search…", cx).with_compact(true)),
     });
+    let cx = &mut cx;
     let text = "zero\none\ntwo\nthree\nfour\nfive target";
     let input = cx.update(|window, cx| {
         let input = host.read(cx).input.clone();
@@ -462,9 +466,10 @@ impl Render for InlinePromptInputHost {
 #[gpui::test]
 fn test_prompt_input_inline_line_height_multiline_selection(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
-    let (host, cx) = cx.add_window_view(|_, cx| InlinePromptInputHost {
+    let (host, mut cx) = cx.add_window_view(|_, cx| InlinePromptInputHost {
         input: cx.new(|cx| PromptInput::new("Comment…", cx).with_inline_line_height(17.0)),
     });
+    let cx = &mut cx;
     let text = "line0\nline1\nline2\nline3\nline4\nline5 inline_hit";
     let input = cx.update(|window, cx| {
         let input = host.read(cx).input.clone();
@@ -549,7 +554,7 @@ fn test_chat_selection_right_click_context_menu_and_checkpoint_precedence(cx: &m
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx)
             .with_working_dir(Some(PathBuf::from("/tmp")))
             .with_turn_diff_backend(Some(Arc::new(DummyCheckpointBackend)));
@@ -557,6 +562,7 @@ fn test_chat_selection_right_click_context_menu_and_checkpoint_precedence(cx: &m
         v.apply_ops(vec![ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -725,7 +731,9 @@ fn test_chat_selection_right_click_context_menu_and_checkpoint_precedence(cx: &m
         assert!(v.overlays.selection_menu.is_none());
         assert!(v.selection_state.selection.is_some());
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("alpha_token")
         );
     });
@@ -790,7 +798,9 @@ fn test_chat_selection_right_click_context_menu_and_checkpoint_precedence(cx: &m
     click_menu_row(cx, "chat-ctx-copy");
     cx.update(|_, cx| {
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text())
+                .as_deref(),
             Some("   ")
         );
     });

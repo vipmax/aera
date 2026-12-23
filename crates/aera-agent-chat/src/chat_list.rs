@@ -1591,12 +1591,13 @@ impl Element for ChatList {
         let current_view = window.current_view();
         let list_state = self.state.clone();
         let height = bounds.size.height;
+        let viewport_size = bounds.size;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_y = px(0.);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                let mut event_delta = event.delta.pixel_delta(px(20.));
+                let mut event_delta = event.delta.pixel_delta(px(20.), viewport_size);
                 let mut s = list_state.0.borrow_mut();
                 let now = Instant::now();
                 let is_ended =

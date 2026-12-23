@@ -260,7 +260,10 @@ impl ChatView {
         };
         let text = sel.extract_text(&self.model.items);
         if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(text),
+            );
         }
     }
 

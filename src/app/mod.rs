@@ -1929,11 +1929,17 @@ impl Render for AeraApp {
                     });
                 }),
                 on_copy_hash: Box::new(move |hash, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(hash.to_string()));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(hash.to_string()),
+                    );
                     app_hash.update(cx, AeraApp::close_commit_context_menu);
                 }),
                 on_copy_message: Box::new(move |msg, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(msg.to_string()));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(msg.to_string()),
+                    );
                     app_msg.update(cx, AeraApp::close_commit_context_menu);
                 }),
             });

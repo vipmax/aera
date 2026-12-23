@@ -37,7 +37,9 @@ impl HorizontalScrollFilter {
         event: &ScrollEvent,
         line_height: Pixels,
     ) -> bool {
-        let mut delta = event.delta.pixel_delta(line_height);
+        let mut delta = event
+            .delta
+            .pixel_delta(line_height, gpui::size(line_height, line_height));
         if event.delta.precise() {
             self.ongoing.filter(&mut delta, event.touch_phase);
             if matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
@@ -438,7 +440,13 @@ impl MarkdownPreviewView {
             return;
         }
         cx.stop_propagation();
-        let delta_y = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+        let line_height = window.line_height();
+        let notch_distance = line_height * 3.0;
+        let delta_y = f32::from(
+            ev.delta
+                .pixel_delta(line_height, gpui::size(notch_distance, notch_distance))
+                .y,
+        );
         if let Some(factor) = zoom_factor_from_scroll_pixels(delta_y) {
             self.apply_mermaid_gesture_zoom(block_id, key, factor, Some(ev.position), cx);
         }

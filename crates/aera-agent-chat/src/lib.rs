@@ -111,7 +111,8 @@ mod tests {
     fn init_binds_chat_view_copy_and_find_keys(cx: &mut TestAppContext) {
         cx.update(crate::init);
 
-        let (view, cx) = cx.add_window_view(crate::ChatView::new);
+        let (view, mut cx) = cx.add_window_view(crate::ChatView::new);
+        let cx = &mut cx;
         let target = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let vp = view.read(cx).list_state.viewport_bounds();
@@ -138,7 +139,7 @@ mod tests {
         cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
         cx.update(|_, cx| {
             let clip = cx
-                .read_from_clipboard()
+                .read_clipboard(gpui::ClipboardKind::Standard)
                 .and_then(|c| c.text())
                 .expect("clipboard should contain text copied via crate::init bindings");
             assert_ne!(clip, "");

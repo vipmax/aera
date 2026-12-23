@@ -17,12 +17,13 @@ fn test_elicitation_form_validation_submit_and_queue_gating(cx: &mut TestAppCont
     cx.update(crate::init);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let attention: Rc<RefCell<Vec<AgentAttentionReason>>> = Rc::new(RefCell::new(Vec::new()));
     let attention_sub = attention.clone();
@@ -205,7 +206,8 @@ fn test_elicitation_url_auto_completes_and_cancel_clears(cx: &mut TestAppContext
     use crate::elicitation::{ElicitationDecision, ElicitationRequestData};
 
     cx.update(crate::init);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     let (reply_tx, reply_rx) = async_channel::bounded(1);
     cx.update(|window, cx| {
@@ -276,7 +278,8 @@ fn test_elicitation_wizard_steps_other_option_and_validation_jump(cx: &mut TestA
     };
 
     cx.update(crate::init);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     let (reply_tx, reply_rx) = async_channel::bounded(1);
     let req = ElicitationRequestData::Form {
@@ -430,7 +433,8 @@ fn test_elicitation_text_input_blink_does_not_rerender_chat_view(cx: &mut TestAp
     use crate::elicitation::{ElicitationField, ElicitationFieldKind, ElicitationRequestData};
 
     cx.update(crate::init);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     let (reply_tx, _reply_rx) = async_channel::bounded(1);
     let req = ElicitationRequestData::Form {
@@ -522,7 +526,8 @@ fn test_elicitation_long_question_title_wraps_within_card(cx: &mut TestAppContex
     };
 
     cx.update(crate::init);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     cx.simulate_resize(gpui::size(px(640.), px(800.)));
 
     let (reply_tx, _reply_rx) = async_channel::bounded(1);

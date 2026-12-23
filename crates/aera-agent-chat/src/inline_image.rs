@@ -202,6 +202,7 @@ pub fn inline_zoom_factor_from_scroll(ev: &ScrollEvent) -> Option<f32> {
     let dy = match ev.delta {
         ScrollDelta::Lines(delta) => delta.y * 36.0,
         ScrollDelta::Pixels(delta) => f32::from(delta.y),
+        ScrollDelta::Pages(delta) => delta.y * 108.0,
     };
     if dy.abs() < 0.01 {
         return None;
@@ -426,36 +427,34 @@ fn decode_preview_from_decoder(
 fn decode_preview_render_image(
     image: &Image,
 ) -> Result<Option<(Arc<RenderImage>, InlineImageQuality)>, ImageCacheError> {
-    match image.format() {
-        ImageFormat::Png => {
-            let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(image.bytes()))
-                .map_err(ImageCacheError::from)?;
-            if decoder.is_apng().unwrap_or(false) {
-                return Ok(None);
-            }
-            decode_preview_from_decoder(decoder).map(Some)
-        }
-        ImageFormat::Jpeg => {
-            let decoder = image::ImageReader::with_format(
-                std::io::Cursor::new(image.bytes()),
-                image::ImageFormat::Jpeg,
-            )
-            .into_decoder()
+    let format = image.format();
+    if format == ImageFormat::PNG {
+        let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(image.bytes()))
             .map_err(ImageCacheError::from)?;
-            decode_preview_from_decoder(decoder).map(Some)
+        if decoder.is_apng().unwrap_or(false) {
+            return Ok(None);
         }
-        ImageFormat::Webp => {
-            let Ok(decoder) =
-                image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(image.bytes()))
-            else {
-                return Ok(None);
-            };
-            if decoder.has_animation() {
-                return Ok(None);
-            }
-            decode_preview_from_decoder(decoder).map(Some)
+        decode_preview_from_decoder(decoder).map(Some)
+    } else if format == ImageFormat::JPEG {
+        let decoder = image::ImageReader::with_format(
+            std::io::Cursor::new(image.bytes()),
+            image::ImageFormat::Jpeg,
+        )
+        .into_decoder()
+        .map_err(ImageCacheError::from)?;
+        decode_preview_from_decoder(decoder).map(Some)
+    } else if format == ImageFormat::WEBP {
+        let Ok(decoder) =
+            image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(image.bytes()))
+        else {
+            return Ok(None);
+        };
+        if decoder.has_animation() {
+            return Ok(None);
         }
-        _ => Ok(None),
+        decode_preview_from_decoder(decoder).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -932,13 +931,13 @@ pub(crate) type LocalImageStamp = (std::time::SystemTime, u64);
 
 fn raster_image_spec_from_ext(ext: &str) -> Option<(&'static str, ImageFormat)> {
     match ext.to_ascii_lowercase().as_str() {
-        "png" => Some(("image/png", ImageFormat::Png)),
-        "jpg" | "jpeg" => Some(("image/jpeg", ImageFormat::Jpeg)),
-        "webp" => Some(("image/webp", ImageFormat::Webp)),
-        "gif" => Some(("image/gif", ImageFormat::Gif)),
-        "bmp" => Some(("image/bmp", ImageFormat::Bmp)),
-        "ico" => Some(("image/x-icon", ImageFormat::Ico)),
-        "tif" | "tiff" => Some(("image/tiff", ImageFormat::Tiff)),
+        "png" => Some(("image/png", ImageFormat::PNG)),
+        "jpg" | "jpeg" => Some(("image/jpeg", ImageFormat::JPEG)),
+        "webp" => Some(("image/webp", ImageFormat::WEBP)),
+        "gif" => Some(("image/gif", ImageFormat::GIF)),
+        "bmp" => Some(("image/bmp", ImageFormat::BMP)),
+        "ico" => Some(("image/x-icon", ImageFormat::ICO)),
+        "tif" | "tiff" => Some(("image/tiff", ImageFormat::TIFF)),
         _ => None,
     }
 }
@@ -962,27 +961,27 @@ pub(crate) fn gpui_format_from_mime(mime: &str) -> Option<ImageFormat> {
         .trim()
         .to_ascii_lowercase();
     match base.as_str() {
-        "image/png" => Some(ImageFormat::Png),
-        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
-        "image/webp" => Some(ImageFormat::Webp),
-        "image/gif" => Some(ImageFormat::Gif),
-        "image/bmp" | "image/x-ms-bmp" => Some(ImageFormat::Bmp),
-        "image/x-icon" | "image/vnd.microsoft.icon" => Some(ImageFormat::Ico),
-        "image/tiff" => Some(ImageFormat::Tiff),
-        "image/svg+xml" => Some(ImageFormat::Svg),
+        "image/png" => Some(ImageFormat::PNG),
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::JPEG),
+        "image/webp" => Some(ImageFormat::WEBP),
+        "image/gif" => Some(ImageFormat::GIF),
+        "image/bmp" | "image/x-ms-bmp" => Some(ImageFormat::BMP),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some(ImageFormat::ICO),
+        "image/tiff" => Some(ImageFormat::TIFF),
+        "image/svg+xml" => Some(ImageFormat::SVG),
         _ => None,
     }
 }
 
 fn gpui_format_from_image_crate(fmt: image::ImageFormat) -> Option<ImageFormat> {
     match fmt {
-        image::ImageFormat::Png => Some(ImageFormat::Png),
-        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
-        image::ImageFormat::WebP => Some(ImageFormat::Webp),
-        image::ImageFormat::Gif => Some(ImageFormat::Gif),
-        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
-        image::ImageFormat::Ico => Some(ImageFormat::Ico),
-        image::ImageFormat::Tiff => Some(ImageFormat::Tiff),
+        image::ImageFormat::Png => Some(ImageFormat::PNG),
+        image::ImageFormat::Jpeg => Some(ImageFormat::JPEG),
+        image::ImageFormat::WebP => Some(ImageFormat::WEBP),
+        image::ImageFormat::Gif => Some(ImageFormat::GIF),
+        image::ImageFormat::Bmp => Some(ImageFormat::BMP),
+        image::ImageFormat::Ico => Some(ImageFormat::ICO),
+        image::ImageFormat::Tiff => Some(ImageFormat::TIFF),
         _ => None,
     }
 }
@@ -994,7 +993,7 @@ pub(crate) fn image_format_from_mime_and_bytes(mime_type: &str, bytes: &[u8]) ->
                 .ok()
                 .and_then(gpui_format_from_image_crate)
         })
-        .unwrap_or(ImageFormat::Png)
+        .unwrap_or(ImageFormat::PNG)
 }
 
 /// Validates and measures raw image bytes (capped at [`MAX_MARKDOWN_IMAGE_BYTES`]) without
@@ -1013,7 +1012,7 @@ pub fn decode_image_bytes(
 
     let is_svg = mime_hint
         .and_then(gpui_format_from_mime)
-        .is_some_and(|fmt| fmt == ImageFormat::Svg)
+        .is_some_and(|fmt| fmt == ImageFormat::SVG)
         || path_hint
             .and_then(|p| p.extension())
             .and_then(|e| e.to_str())
@@ -1026,7 +1025,7 @@ pub fn decode_image_bytes(
             return Err("Invalid SVG image".to_string());
         }
         let (w, h) = INLINE_IMAGE_FALLBACK_SIZE;
-        return Ok((Arc::new(Image::from_bytes(ImageFormat::Svg, bytes)), w, h));
+        return Ok((Arc::new(Image::from_bytes(ImageFormat::SVG, bytes)), w, h));
     }
 
     let format = image::guess_format(&bytes)
@@ -1089,17 +1088,32 @@ pub fn load_local_image(path: &Path) -> Result<(Arc<Image>, u32, u32), String> {
     Ok((image, w, h))
 }
 
-pub(crate) fn canonical_mime_for_format(format: ImageFormat, fallback: &str) -> SharedString {
-    match format {
-        ImageFormat::Png => SharedString::new_static("image/png"),
-        ImageFormat::Jpeg => SharedString::new_static("image/jpeg"),
-        ImageFormat::Webp => SharedString::new_static("image/webp"),
-        ImageFormat::Gif => SharedString::new_static("image/gif"),
-        ImageFormat::Bmp => SharedString::new_static("image/bmp"),
-        ImageFormat::Ico => SharedString::new_static("image/x-icon"),
-        ImageFormat::Tiff => SharedString::new_static("image/tiff"),
-        ImageFormat::Svg => SharedString::new_static("image/svg+xml"),
-        ImageFormat::Pnm => fallback.to_string().into(),
+pub(crate) fn canonical_mime_for_format(format: &ImageFormat, fallback: &str) -> SharedString {
+    if *format == ImageFormat::PNG {
+        SharedString::new_static("image/png")
+    } else if *format == ImageFormat::JPEG {
+        SharedString::new_static("image/jpeg")
+    } else if *format == ImageFormat::WEBP {
+        SharedString::new_static("image/webp")
+    } else if *format == ImageFormat::GIF {
+        SharedString::new_static("image/gif")
+    } else if *format == ImageFormat::BMP {
+        SharedString::new_static("image/bmp")
+    } else if *format == ImageFormat::ICO {
+        SharedString::new_static("image/x-icon")
+    } else if *format == ImageFormat::TIFF {
+        SharedString::new_static("image/tiff")
+    } else if *format == ImageFormat::SVG {
+        SharedString::new_static("image/svg+xml")
+    } else if *format == ImageFormat::PNM {
+        fallback.to_string().into()
+    } else {
+        let mime = format.mime_type();
+        if mime.is_empty() {
+            fallback.to_string().into()
+        } else {
+            SharedString::from(mime.to_string())
+        }
     }
 }
 
@@ -1143,7 +1157,7 @@ fn normalize_inline_image_with_limit(
     {
         return Some(NormalizedInlineImage {
             bytes,
-            mime_type: canonical_mime_for_format(format, mime_type),
+            mime_type: canonical_mime_for_format(&format, mime_type),
             format,
             width: w.max(1),
             height: h.max(1),
@@ -1151,10 +1165,10 @@ fn normalize_inline_image_with_limit(
     }
 
     let Ok(decoded) = image::load_from_memory(&bytes) else {
-        if bytes.len() <= max_bytes && matches!(format, ImageFormat::Gif | ImageFormat::Svg) {
+        if bytes.len() <= max_bytes && (format == ImageFormat::GIF || format == ImageFormat::SVG) {
             return Some(NormalizedInlineImage {
                 bytes,
-                mime_type: canonical_mime_for_format(format, mime_type),
+                mime_type: canonical_mime_for_format(&format, mime_type),
                 format,
                 width: INLINE_IMAGE_FALLBACK_SIZE.0,
                 height: INLINE_IMAGE_FALLBACK_SIZE.1,
@@ -1192,7 +1206,7 @@ fn normalize_inline_image_with_limit(
     Some(NormalizedInlineImage {
         bytes: encoded_png,
         mime_type: SharedString::new_static("image/png"),
-        format: ImageFormat::Png,
+        format: ImageFormat::PNG,
         width: processed.width().max(1),
         height: processed.height().max(1),
     })
@@ -1349,15 +1363,15 @@ mod tests {
     #[test]
     fn normalize_keeps_small_images_untouched_and_downscales_oversized_dimensions() {
         let jpeg = encode_test_jpeg(320, 180);
-        let kept = normalize_inline_image(jpeg.clone(), "image/jpeg", ImageFormat::Jpeg)
+        let kept = normalize_inline_image(jpeg.clone(), "image/jpeg", ImageFormat::JPEG)
             .expect("small jpeg should pass through");
         assert_eq!(kept.bytes, jpeg);
         assert_eq!(kept.mime_type, "image/jpeg");
-        assert_eq!(kept.format, ImageFormat::Jpeg);
+        assert_eq!(kept.format, ImageFormat::JPEG);
         assert_eq!((kept.width, kept.height), (320, 180));
 
         let big_png = encode_test_png(3136, 1568, false);
-        let resized = normalize_inline_image(big_png, "image/png", ImageFormat::Png)
+        let resized = normalize_inline_image(big_png, "image/png", ImageFormat::PNG)
             .expect("oversized png should downscale");
         assert_eq!((resized.width, resized.height), (INLINE_IMAGE_MAX_DIM, 784));
         assert_eq!(resized.mime_type, "image/png");
@@ -1372,7 +1386,7 @@ mod tests {
         let capped = normalize_inline_image_with_limit(
             noisy_png.clone(),
             "image/png",
-            ImageFormat::Png,
+            ImageFormat::PNG,
             1568,
             raw_len / 2,
         )
@@ -1381,7 +1395,7 @@ mod tests {
         assert!(capped.width < 240 && capped.height < 240);
 
         let impossible =
-            normalize_inline_image_with_limit(noisy_png, "image/png", ImageFormat::Png, 1568, 64);
+            normalize_inline_image_with_limit(noisy_png, "image/png", ImageFormat::PNG, 1568, 64);
         assert!(impossible.is_none());
     }
 
@@ -1389,41 +1403,41 @@ mod tests {
     fn image_spec_from_path_and_canonical_mime_cover_all_formats() {
         assert_eq!(
             image_spec_from_path(Path::new("/tmp/a.png")),
-            Some(("image/png", ImageFormat::Png))
+            Some(("image/png", ImageFormat::PNG))
         );
         assert_eq!(
             image_spec_from_path(Path::new("/tmp/photo.JPG")),
-            Some(("image/jpeg", ImageFormat::Jpeg))
+            Some(("image/jpeg", ImageFormat::JPEG))
         );
         assert_eq!(
             image_spec_from_path(Path::new("/tmp/photo.jpeg")),
-            Some(("image/jpeg", ImageFormat::Jpeg))
+            Some(("image/jpeg", ImageFormat::JPEG))
         );
         assert_eq!(
             image_spec_from_path(Path::new("/tmp/anim.webp")),
-            Some(("image/webp", ImageFormat::Webp))
+            Some(("image/webp", ImageFormat::WEBP))
         );
         assert_eq!(
             image_spec_from_path(Path::new("/tmp/cat.gif")),
-            Some(("image/gif", ImageFormat::Gif))
+            Some(("image/gif", ImageFormat::GIF))
         );
         assert_eq!(image_spec_from_path(Path::new("/tmp/notes.txt")), None);
         assert_eq!(image_spec_from_path(Path::new("/tmp/README")), None);
 
         assert_eq!(
-            canonical_mime_for_format(ImageFormat::Webp, "fallback"),
+            canonical_mime_for_format(&ImageFormat::WEBP, "fallback"),
             "image/webp"
         );
         assert_eq!(
-            canonical_mime_for_format(ImageFormat::Gif, "fallback"),
+            canonical_mime_for_format(&ImageFormat::GIF, "fallback"),
             "image/gif"
         );
         assert_eq!(
-            canonical_mime_for_format(ImageFormat::Svg, "fallback"),
+            canonical_mime_for_format(&ImageFormat::SVG, "fallback"),
             "image/svg+xml"
         );
         assert_eq!(
-            canonical_mime_for_format(ImageFormat::Tiff, "image/tiff"),
+            canonical_mime_for_format(&ImageFormat::TIFF, "image/tiff"),
             "image/tiff"
         );
     }
@@ -1491,25 +1505,25 @@ mod tests {
 
     #[test]
     fn normalize_rejects_empty_and_corrupt_raster_but_allows_gif_svg_fallback() {
-        assert!(normalize_inline_image(Vec::new(), "image/png", ImageFormat::Png).is_none());
+        assert!(normalize_inline_image(Vec::new(), "image/png", ImageFormat::PNG).is_none());
         assert!(
-            normalize_inline_image(b"not-a-png".to_vec(), "image/png", ImageFormat::Png).is_none()
+            normalize_inline_image(b"not-a-png".to_vec(), "image/png", ImageFormat::PNG).is_none()
         );
 
-        let raw_gif = normalize_inline_image(b"GIF-stub".to_vec(), "image/gif", ImageFormat::Gif)
+        let raw_gif = normalize_inline_image(b"GIF-stub".to_vec(), "image/gif", ImageFormat::GIF)
             .expect("gif fallback");
         assert_eq!((raw_gif.width, raw_gif.height), INLINE_IMAGE_FALLBACK_SIZE);
         assert_eq!(raw_gif.mime_type, "image/gif");
 
         let raw_svg =
-            normalize_inline_image(b"<svg></svg>".to_vec(), "image/svg+xml", ImageFormat::Svg)
+            normalize_inline_image(b"<svg></svg>".to_vec(), "image/svg+xml", ImageFormat::SVG)
                 .expect("svg fallback");
         assert_eq!(raw_svg.mime_type, "image/svg+xml");
 
         // 1x1 image exceeding an impossible byte cap breaks cleanly on width <= 1.
         let one_by_one = encode_test_png(1, 1, false);
         assert!(
-            normalize_inline_image_with_limit(one_by_one, "image/png", ImageFormat::Png, 1568, 1)
+            normalize_inline_image_with_limit(one_by_one, "image/png", ImageFormat::PNG, 1568, 1)
                 .is_none()
         );
     }
@@ -1577,7 +1591,7 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .expect("encode large png");
-        let large_img = Image::from_bytes(ImageFormat::Png, large_png);
+        let large_img = Image::from_bytes(ImageFormat::PNG, large_png);
 
         let (render_img, quality) = decode_preview_render_image(&large_img)
             .expect("decode preview")
@@ -1591,7 +1605,7 @@ mod tests {
         assert_eq!(&bytes[..4], &[240, 120, 10, 255]);
 
         let small_png = encode_test_png(300, 200, false);
-        let small_img = Image::from_bytes(ImageFormat::Png, small_png);
+        let small_img = Image::from_bytes(ImageFormat::PNG, small_png);
         let (small_render, small_q) = decode_preview_render_image(&small_img)
             .expect("decode small")
             .expect("handled small png");
@@ -1641,17 +1655,18 @@ mod tests {
         }
 
         let large_png = encode_test_png(1200, 800, false);
-        let image = Arc::new(Image::from_bytes(ImageFormat::Png, large_png));
+        let image = Arc::new(Image::from_bytes(ImageFormat::PNG, large_png));
         let image_id = image.id();
         let cache = Rc::new(RefCell::new(BoundedInlineImageCache::new()));
         let last_probe = Rc::new(RefCell::new(None));
 
-        let (view, window_cx) = cx.add_window_view(|_, _| TestImageView {
+        let (view, mut window_cx) = cx.add_window_view(|_, _| TestImageView {
             cache: Rc::clone(&cache),
             image: Arc::clone(&image),
             quality: InlineImageQuality::Preview,
             last_probe: Rc::clone(&last_probe),
         });
+        let window_cx = &mut window_cx;
 
         // 1. Preview quality decodes in background to downscaled 2x Retina size.
         window_cx.update(|window, cx| {
@@ -1726,13 +1741,13 @@ mod tests {
 
         // Valid preview render image, paired with corrupted source bytes so `Full` decode fails.
         let valid_png = encode_test_png(120, 80, false);
-        let valid_img = Image::from_bytes(ImageFormat::Png, valid_png);
+        let valid_img = Image::from_bytes(ImageFormat::PNG, valid_png);
         let (preview_render, _) = super::decode_preview_render_image(&valid_img)
             .expect("decode valid preview")
             .expect("preview image");
 
         let broken_image = Arc::new(Image::from_bytes(
-            ImageFormat::Png,
+            ImageFormat::PNG,
             b"not-a-valid-png".to_vec(),
         ));
         let broken_id = broken_image.id();
@@ -1749,10 +1764,11 @@ mod tests {
             },
         );
 
-        let (view, window_cx) = cx.add_window_view(|_, _| ZoomedImageView {
+        let (view, mut window_cx) = cx.add_window_view(|_, _| ZoomedImageView {
             cache: Rc::clone(&cache),
             image: Arc::clone(&broken_image),
         });
+        let window_cx = &mut window_cx;
 
         // First render attempts Full upgrade, which fails and keeps Preview fallback.
         window_cx.update(|window, cx| {

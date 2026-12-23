@@ -3073,7 +3073,10 @@ impl AeraApp {
                         "Copy Path",
                         theme.foreground,
                         Box::new(move |this, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            cx.write_clipboard(
+                                gpui::ClipboardKind::Standard,
+                                ClipboardItem::new_string(copy_path.clone()),
+                            );
                             this.close_project_session_context_menu(cx);
                         }),
                     ))
@@ -3164,9 +3167,10 @@ impl AeraApp {
                                 "Copy Session ID",
                                 theme.foreground,
                                 Box::new(move |this, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_id.clone(),
-                                    ));
+                                    cx.write_clipboard(
+                                        gpui::ClipboardKind::Standard,
+                                        ClipboardItem::new_string(copy_id.clone()),
+                                    );
                                     this.close_project_session_context_menu(cx);
                                 }),
                             ))
@@ -3238,9 +3242,10 @@ impl AeraApp {
                                 "Copy Session ID",
                                 theme.foreground,
                                 Box::new(move |this, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_id.clone(),
-                                    ));
+                                    cx.write_clipboard(
+                                        gpui::ClipboardKind::Standard,
+                                        ClipboardItem::new_string(copy_id.clone()),
+                                    );
                                     this.close_project_session_context_menu(cx);
                                 }),
                             ))
@@ -3298,9 +3303,10 @@ impl AeraApp {
                                 "Copy Session ID",
                                 theme.foreground,
                                 Box::new(move |this, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_id.clone(),
-                                    ));
+                                    cx.write_clipboard(
+                                        gpui::ClipboardKind::Standard,
+                                        ClipboardItem::new_string(copy_id.clone()),
+                                    );
                                     this.close_project_session_context_menu(cx);
                                 }),
                             ))
@@ -3990,6 +3996,7 @@ mod tests {
 
     #[gpui::test]
     fn offscreen_pulsing_status_dot_does_not_schedule_redraw_ticks(cx: &mut gpui::TestAppContext) {
+        use gpui::TestBackgroundExecutorExt as _;
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -4016,17 +4023,18 @@ mod tests {
 
         let draws = Rc::new(Cell::new(0));
         let draws_clone = Rc::clone(&draws);
-        let (view, cx) = cx.add_window_view(move |_, _| ClipHostView {
+        let (view, mut cx) = cx.add_window_view(move |_, _| ClipHostView {
             offset_y: 200.0,
             draws: draws_clone,
         });
+        let cx = &mut cx;
 
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
         let baseline_offscreen = draws.get();
         cx.executor().advance_clock(Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             draws.get(),
             baseline_offscreen,
@@ -4042,7 +4050,7 @@ mod tests {
         });
         let baseline_visible = draws.get();
         cx.executor().advance_clock(Duration::from_millis(300));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             draws.get() > baseline_visible,
             "visible pulsing dot must advance via the shared 12 fps pulse clock"
@@ -4067,8 +4075,9 @@ mod tests {
         std::fs::create_dir_all(&root).expect("temp dir");
         let root_str = root.to_string_lossy().to_string();
 
-        let (app, cx) =
+        let (app, mut cx) =
             cx.add_window_view(|window, cx| AeraApp::new_for_test(root.clone(), window, cx));
+        let cx = &mut cx;
         cx.run_until_parked();
 
         app.update(cx, |app, cx| {

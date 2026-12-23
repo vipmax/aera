@@ -970,7 +970,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
-        let (app, cx) = cx.add_window_view(|window, cx| {
+        let (app, mut cx) = cx.add_window_view(|window, cx| {
             let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
             app.remote_hosts.push(RemoteHostRecord {
                 id: "host-a".to_string(),
@@ -999,6 +999,7 @@ mod tests {
             app.sync_remote_host_labels(cx);
             app
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         app.update(cx, |app, cx| {

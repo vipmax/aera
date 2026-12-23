@@ -352,7 +352,10 @@ impl BlockViewState {
                     .selected_input_text()
                     .or_else(|| self.scroll_state.selected_text(&session.blocks))
             {
-                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(selected),
+                );
                 return true;
             }
             if session.is_process_running {
@@ -396,7 +399,10 @@ impl BlockViewState {
                 }
                 "x" => {
                     if let Some(selected) = self.selected_input_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(selected),
+                        );
                         self.push_undo();
                         self.delete_selection();
                         self.refresh_completions(session);
@@ -404,7 +410,7 @@ impl BlockViewState {
                     return true;
                 }
                 "v" => {
-                    if let Some(item) = cx.read_from_clipboard()
+                    if let Some(item) = cx.read_clipboard(gpui::ClipboardKind::Standard)
                         && let Some(text) = item.text()
                     {
                         self.insert_str(&text);
@@ -414,12 +420,21 @@ impl BlockViewState {
                 }
                 "c" => {
                     if let Some(selected) = self.selected_input_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(selected),
+                        );
                     } else if let Some(selected) = self.scroll_state.selected_text(&session.blocks)
                     {
-                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(selected),
+                        );
                     } else if !self.input_text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(self.input_text.clone()));
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(self.input_text.clone()),
+                        );
                     }
                     return true;
                 }

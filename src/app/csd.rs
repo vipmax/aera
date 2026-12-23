@@ -73,6 +73,7 @@ pub(super) fn wrap_window_decorations(
     let decorations = window.window_decorations();
     let Decorations::Client { tiling } = decorations else {
         window.set_client_inset(px(0.0));
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         window.set_client_corner_radii(Corners::default());
         return content.into_any_element();
     };
@@ -83,6 +84,7 @@ pub(super) fn wrap_window_decorations(
     let is_resizable = window.is_resizable();
 
     window.set_client_inset(shadow);
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     window.set_client_corner_radii(radii);
 
     let frame = with_corner_radii(div(), radii)

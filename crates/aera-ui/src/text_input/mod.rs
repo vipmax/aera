@@ -1672,7 +1672,7 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(item) = cx.read_from_clipboard()
+        if let Some(item) = cx.read_clipboard(gpui::ClipboardKind::Standard)
             && let Some(text) = item.text()
         {
             let normalized = normalize_line_endings(&text);
@@ -1684,7 +1684,10 @@ impl TextInput {
         if !self.core.selected_range.is_empty() {
             let text = self.core.content[self.core.selected_range.clone()].to_string();
             if !text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(text),
+                );
             }
         }
     }
@@ -1693,7 +1696,10 @@ impl TextInput {
         if !self.core.selected_range.is_empty() {
             let text = self.core.content[self.core.selected_range.clone()].to_string();
             if !text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(text),
+                );
             }
             self.replace_text_in_range(None, "", window, cx);
         }
@@ -2178,7 +2184,8 @@ mod blink_tests {
         use gpui::Focusable as _;
 
         cx.update(bind_keys);
-        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        let (input, mut cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        let cx = &mut cx;
         cx.update(|window, cx| {
             let focus = input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
@@ -2240,7 +2247,8 @@ mod blink_tests {
         use gpui::Focusable as _;
 
         cx.update(bind_keys);
-        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        let (input, mut cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        let cx = &mut cx;
         let text = "первая строка\nвторая строка";
         let line2_start = "первая строка\n".len();
         let mid = line2_start + "вторая ".len();
@@ -2346,7 +2354,8 @@ mod blink_tests {
         use gpui::Focusable as _;
 
         cx.update(bind_keys);
-        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        let (input, mut cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        let cx = &mut cx;
         let text = "line one\nline two\nline three";
         let line2_start = "line one\n".len();
         let line2_end = line2_start + "line two".len();

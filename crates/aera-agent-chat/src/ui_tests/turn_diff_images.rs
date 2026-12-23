@@ -1,4 +1,4 @@
-use gpui::{Focusable as _, TestAppContext, px};
+use gpui::{Focusable as _, TestAppContext, TestBackgroundExecutorExt as _, px};
 
 use crate::chat_view::{ChatView, bind_chat_keys};
 use crate::text_input;
@@ -78,7 +78,8 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
     cx.update(bind_chat_keys);
 
     // 1. Without a TurnDiffBackend, finishing a turn with tool calls/diffs skips EditedFiles completely.
-    let (plain_view, cx) = cx.add_window_view(ChatView::new);
+    let (plain_view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     cx.update(|window, cx| {
         plain_view.update(cx, |v, cx| {
             let (_, mut ops) = v
@@ -121,9 +122,10 @@ fn test_edited_files_card_is_optional_and_uses_turn_diff_backend(cx: &mut TestAp
         .expect("summary");
 
     let backend_dyn: Arc<dyn TurnDiffBackend> = backend.clone();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         ChatView::new(window, cx).with_turn_diff_backend(Some(backend_dyn))
     });
+    let cx = &mut cx;
 
     let review_events: Arc<Mutex<Vec<ReviewDiffsRequested>>> = Arc::new(Mutex::new(Vec::new()));
     let wt_changes: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
@@ -311,7 +313,7 @@ fn test_live_turn_diff_emits_review_update_and_turn_label(cx: &mut TestAppContex
     let review_events: Arc<Mutex<Vec<ReviewDiffsRequested>>> = Arc::new(Mutex::new(Vec::new()));
     let review_events_sub = review_events.clone();
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx)
             .with_working_dir(Some(temp_dir.clone()))
             .with_turn_diff_backend(Some(backend_dyn));
@@ -321,6 +323,7 @@ fn test_live_turn_diff_emits_review_update_and_turn_label(cx: &mut TestAppContex
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|_, cx| {
         cx.subscribe(&view, move |_, ev: &ReviewDiffsRequested, _| {
@@ -422,12 +425,13 @@ fn test_inline_images_match_size_and_position_between_input_and_chat(cx: &mut Te
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     let mut png_bytes = Vec::new();
     let img = image::RgbaImage::from_pixel(320, 180, image::Rgba([90, 160, 230, 255]));
@@ -446,7 +450,7 @@ fn test_inline_images_match_size_and_position_between_input_and_chat(cx: &mut Te
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -570,7 +574,7 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
     let wt_changes: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
     let wt_changes_sub = wt_changes.clone();
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx)
             .with_working_dir(Some(temp_dir.clone()))
             .with_turn_diff_backend(Some(backend_dyn));
@@ -580,6 +584,7 @@ fn test_user_message_checkpoint_restore_and_undo_restore(cx: &mut TestAppContext
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|_, cx| {
         cx.subscribe(&view, move |_, _: &WorkingTreeChanged, _| {
@@ -732,7 +737,7 @@ fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut Tes
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         let long_text = "word ".repeat(60);
@@ -755,6 +760,7 @@ fn test_custom_layout_widths_cap_text_and_tool_blocks_independently(cx: &mut Tes
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -876,7 +882,7 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         // Narrow table: should shrink-wrap cleanly instead of stretching across tool_max_width.
@@ -927,6 +933,7 @@ fn test_markdown_table_layout_tool_width_and_2d_selection(cx: &mut TestAppContex
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     let (wide_c1_center, wide_c10_left_before) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1108,7 +1115,8 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
@@ -1125,7 +1133,7 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -1157,7 +1165,7 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -1275,7 +1283,7 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
         "toolbar width must stay constant when Copy changes to Copied ({toolbar_width_fit:?} vs {toolbar_width_copied:?})"
     );
     let clip = cx
-        .update(|_, cx| cx.read_from_clipboard())
+        .update(|_, cx| cx.read_clipboard(gpui::ClipboardKind::Standard))
         .expect("clipboard item");
     assert!(matches!(
         clip.entries().first(),
@@ -1307,7 +1315,8 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     let img = image::RgbaImage::from_pixel(800, 600, image::Rgba([210, 90, 60, 255]));
     let mut png_bytes = Vec::new();
@@ -1320,7 +1329,7 @@ fn test_image_viewer_modal_from_chat_message_and_external_mode(cx: &mut TestAppC
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -1392,7 +1401,8 @@ fn test_double_clicking_inline_image_keeps_viewer_open(cx: &mut TestAppContext) 
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     let img = image::RgbaImage::from_pixel(1600, 1200, image::Rgba([80, 150, 220, 255]));
     let mut png_bytes = Vec::new();
@@ -1405,7 +1415,7 @@ fn test_double_clicking_inline_image_keeps_viewer_open(cx: &mut TestAppContext) 
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -1520,7 +1530,7 @@ fn test_image_viewer_gallery_arrow_keys_and_buttons_in_chat(cx: &mut TestAppCont
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         let specs = [
@@ -1551,7 +1561,7 @@ fn test_image_viewer_gallery_arrow_keys_and_buttons_in_chat(cx: &mut TestAppCont
         ];
         for (id, turn_id, author, w, h, color) in specs {
             let png = make_png(w, h, color);
-            let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png));
+            let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, png));
             v.model.items.push(ChatBlockItem::image(
                 id,
                 turn_id,
@@ -1566,6 +1576,7 @@ fn test_image_viewer_gallery_arrow_keys_and_buttons_in_chat(cx: &mut TestAppCont
         v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     // Open the middle image (index 1) from the chat history.
     cx.update(|window, cx| {
@@ -1739,7 +1750,8 @@ fn test_image_viewer_gallery_from_prompt_input_attachments(cx: &mut TestAppConte
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
@@ -1753,14 +1765,14 @@ fn test_image_viewer_gallery_from_prompt_input_attachments(cx: &mut TestAppConte
                 input.insert_image_bytes(
                     png_first.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
                 input.insert_image_bytes(
                     png_second.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -1816,12 +1828,13 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     let img = image::RgbaImage::from_pixel(640, 480, image::Rgba([60, 140, 220, 255]));
     let mut png_bytes = Vec::new();
@@ -1852,7 +1865,7 @@ fn test_inline_chat_image_zoom_gestures_and_pill_remeasure_chat_flow(cx: &mut Te
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -2116,12 +2129,13 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     let img = image::RgbaImage::from_pixel(400, 300, image::Rgba([90, 180, 120, 255]));
     let mut png_bytes = Vec::new();
@@ -2134,7 +2148,7 @@ fn test_prompt_input_inline_image_zoom_grows_composer_without_opening_modal(
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -2226,12 +2240,13 @@ fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppConte
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     let img = image::RgbaImage::from_pixel(640, 480, image::Rgba([60, 140, 220, 255]));
     let mut png_bytes = Vec::new();
@@ -2245,7 +2260,7 @@ fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppConte
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -2263,7 +2278,7 @@ fn test_inline_image_zoom_pill_auto_hides_after_one_second(cx: &mut TestAppConte
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -2404,7 +2419,8 @@ fn test_avatar_popover_constant_size_and_escape_handling(cx: &mut TestAppContext
 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     // 1. Focus the composer input first, populate agent profiles, and open the avatar popover.
     cx.update(|window, cx| {
@@ -2543,12 +2559,13 @@ fn test_prompt_input_zoom_persists_across_submit_and_queue(cx: &mut TestAppConte
 
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     let img = image::RgbaImage::from_pixel(400, 300, image::Rgba([90, 180, 120, 255]));
     let mut png_bytes = Vec::new();
@@ -2563,14 +2580,14 @@ fn test_prompt_input_zoom_persists_across_submit_and_queue(cx: &mut TestAppConte
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -2651,7 +2668,7 @@ fn test_prompt_input_zoom_persists_across_submit_and_queue(cx: &mut TestAppConte
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -2762,7 +2779,7 @@ fn test_no_false_edited_card_when_backend_reports_no_changes_after_git_diff_tool
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
     let backend: Arc<dyn TurnDiffBackend> = Arc::new(CleanGitTurnBackend);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx)
             .with_turn_diff_backend(Some(backend))
             .with_working_dir(Some(temp_dir.clone()));
@@ -2770,6 +2787,7 @@ fn test_no_false_edited_card_when_backend_reports_no_changes_after_git_diff_tool
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let review_events: Arc<Mutex<Vec<ReviewDiffsRequested>>> = Arc::new(Mutex::new(Vec::new()));
     let review_sub = review_events.clone();
@@ -2954,7 +2972,7 @@ fn test_read_only_tools_skip_compute_summary_and_external_watcher_drives_live_di
         compute_calls: compute_calls.clone(),
     });
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx)
             .with_turn_diff_backend(Some(backend))
             .with_working_dir(Some(temp_dir.clone()))
@@ -2963,6 +2981,7 @@ fn test_read_only_tools_skip_compute_summary_and_external_watcher_drives_live_di
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Turn 1: Read + Search tools only -> 0 compute_summary calls even at TurnFinished.
     cx.update(|window, cx| {
@@ -3106,12 +3125,13 @@ fn test_avatar_left_click_opens_context_menu_with_timestamp_and_avatar_settings(
 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         let reset = v.model.clear_for_replay();
         v.apply_ops(vec![reset]);
         v
     });
+    let cx = &mut cx;
 
     let (user_turn_id, agent_turn_id, user_avatar_center, agent_avatar_center) =
         cx.update(|window, cx| {
@@ -3294,7 +3314,8 @@ fn test_think_tool_call_and_thought_block_render_in_multibuffer(cx: &mut TestApp
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let (think_tool_id, legacy_thought_id) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         view.update(cx, |v, cx| {
@@ -3388,12 +3409,13 @@ fn test_markdown_local_jpeg_renders_and_opens_image_viewer(cx: &mut TestAppConte
         .expect("encode jpeg");
     std::fs::write(&img_path, &jpg_bytes).expect("write jpeg");
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     let md = format!("Готово:\n\n![Силуэт в темноте]({})\n", img_path.display());
     view.update(cx, |v, _| {

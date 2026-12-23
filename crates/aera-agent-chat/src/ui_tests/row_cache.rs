@@ -15,7 +15,7 @@ fn test_cached_chat_rows_preserve_selection_bounds_and_invalidate_per_row(cx: &m
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.list_state =
@@ -26,6 +26,7 @@ fn test_cached_chat_rows_preserve_selection_bounds_and_invalidate_per_row(cx: &m
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let (user_id, group_id, text_id, code_id, active_group_id) = cx.update(|window, cx| {
         let ids = view.update(cx, |v, cx| {
@@ -288,7 +289,7 @@ fn test_avatar_resize_remeasures_cached_row_heights_without_overlap(cx: &mut Tes
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.model.begin_user_and_agent_turn("hi");
@@ -308,6 +309,7 @@ fn test_avatar_resize_remeasures_cached_row_heights_without_overlap(cx: &mut Tes
         v.set_avatar_size(24.0, cx);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -380,7 +382,7 @@ fn test_bottom_aligned_expand_and_scroll_over_image_zoom_pill(cx: &mut TestAppCo
             image::ImageFormat::Png,
         )
         .expect("encode png1");
-    let gpui_img1 = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png1));
+    let gpui_img1 = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, png1));
 
     let mut png2 = Vec::new();
     image::RgbaImage::from_pixel(1550, 784, image::Rgba([60, 60, 60, 255]))
@@ -389,9 +391,9 @@ fn test_bottom_aligned_expand_and_scroll_over_image_zoom_pill(cx: &mut TestAppCo
             image::ImageFormat::Png,
         )
         .expect("encode png2");
-    let gpui_img2 = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png2));
+    let gpui_img2 = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, png2));
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
 
@@ -447,6 +449,7 @@ fn test_bottom_aligned_expand_and_scroll_over_image_zoom_pill(cx: &mut TestAppCo
         v.scroll.is_top_aligned = false;
         v
     });
+    let cx = &mut cx;
 
     // Start pinned at bottom (`ListAlignment::Bottom`), expand tool group, then scroll up so the
     // inline image is visible (like scrolling up to inspect a screenshot above an expanded tool list).
@@ -540,7 +543,7 @@ fn test_scroll_over_composer_image_remove_button_scrolls_chat(cx: &mut TestAppCo
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .expect("encode png");
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.model.begin_user_and_agent_turn("scroll test");
@@ -556,7 +559,7 @@ fn test_scroll_over_composer_image_remove_button_scrolls_chat(cx: &mut TestAppCo
         v.model.finish_acp_turn("end_turn");
 
         v.input_state.update(cx, |inp, cx| {
-            inp.insert_image_bytes(png, "image/png", gpui::ImageFormat::Png, window, cx);
+            inp.insert_image_bytes(png, "image/png", gpui::ImageFormat::PNG, window, cx);
         });
 
         let total = v.model.items.len() + 1;
@@ -566,6 +569,7 @@ fn test_scroll_over_composer_image_remove_button_scrolls_chat(cx: &mut TestAppCo
         v.scroll.is_top_aligned = false;
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -606,7 +610,7 @@ fn test_set_tool_mb_theme_remeasures_cached_row_and_session_reset_clears_row_cac
     cx.update(bind_chat_keys);
     cx.update(aera_multibuffer::init);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.model.items.push(
@@ -648,6 +652,7 @@ fn test_set_tool_mb_theme_remeasures_cached_row_and_session_reset_clears_row_cac
         v.scroll.is_top_aligned = true;
         v
     });
+    let cx = &mut cx;
 
     let height_before = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -707,7 +712,7 @@ fn test_scroll_bypasses_row_cache_slots_and_preserves_shaped_text_cache(cx: &mut
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
@@ -717,6 +722,7 @@ fn test_scroll_bypasses_row_cache_slots_and_preserves_shaped_text_cache(cx: &mut
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let (first_id, tail_id) = cx.update(|window, cx| {
         let ids = view.update(cx, |v, cx| {
@@ -753,6 +759,7 @@ fn test_scroll_bypasses_row_cache_slots_and_preserves_shaped_text_cache(cx: &mut
                 v.model.items[v.model.items.len() - 1].id,
             )
         });
+        window.draw(cx).clear(cx);
         window.draw(cx).clear(cx);
         window.draw(cx).clear(cx);
         ids
@@ -827,7 +834,7 @@ fn test_interactive_scroll_cooldown_avoids_one_frame_cache_thrashing(cx: &mut Te
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.list_state =
@@ -838,6 +845,7 @@ fn test_interactive_scroll_cooldown_avoids_one_frame_cache_thrashing(cx: &mut Te
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -945,7 +953,7 @@ fn test_scroll_up_across_unmeasured_short_and_tall_rows_preserves_viewport_ancho
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.model.begin_user_and_agent_turn("mixed unmeasured scroll");
@@ -998,6 +1006,7 @@ fn test_scroll_up_across_unmeasured_short_and_tall_rows_preserves_viewport_ancho
         v.scroll.is_top_aligned = false;
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1054,10 +1063,11 @@ fn test_inline_image_notifies_cached_row_view_and_appears_immediately(cx: &mut T
     let mut png = Vec::new();
     rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .expect("encode png");
-    let gpui_image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+    let gpui_image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, png.clone()));
     let image_id = gpui_image.id();
 
-    let (view, window_cx) = cx.add_window_view(ChatView::new);
+    let (view, mut window_cx) = cx.add_window_view(ChatView::new);
+    let window_cx = &mut window_cx;
 
     // Populate the image turn AFTER initial window creation, then draw two frames
     // BEFORE background decode finishes: frame 1 measures the row and starts async
@@ -1154,7 +1164,8 @@ fn test_submitting_composer_image_transfers_decoded_cache_without_flicker(cx: &m
     rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .expect("encode png");
 
-    let (view, window_cx) = cx.add_window_view(ChatView::new);
+    let (view, mut window_cx) = cx.add_window_view(ChatView::new);
+    let window_cx = &mut window_cx;
 
     let image_id = window_cx.update(|window, cx| {
         let id = view.update(cx, |v, cx| {
@@ -1162,7 +1173,7 @@ fn test_submitting_composer_image_transfers_decoded_cache_without_flicker(cx: &m
                 input.insert_image_bytes(
                     png.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -1199,7 +1210,8 @@ fn test_collapsed_offloaded_tool_row_stays_cached_while_expanded_offloaded_bypas
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, window_cx) = cx.add_window_view(ChatView::new);
+    let (view, mut window_cx) = cx.add_window_view(ChatView::new);
+    let window_cx = &mut window_cx;
     let (collapsed_id, expanded_id) = window_cx.update(|window, cx| {
         let ids = view.update(cx, |v, cx| {
             v.model = crate::model::ChatSessionModel::default();

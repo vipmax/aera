@@ -1,4 +1,6 @@
-use gpui::{Focusable as _, ListOffset, Pixels, TestAppContext, px};
+use gpui::{
+    Focusable as _, ListOffset, Pixels, TestAppContext, TestBackgroundExecutorExt as _, px,
+};
 
 use crate::chat_view::{ChatView, bind_chat_keys};
 use crate::model::BlockKind;
@@ -8,7 +10,8 @@ use crate::text_input;
 fn test_gpui_chat_renders_scrolls_and_toggles_group(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         let focus = view.read(cx).input_state.focus_handle(cx);
@@ -133,7 +136,8 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let (first_pt, second_pt) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let vp = view.read(cx).list_state.viewport_bounds();
@@ -184,7 +188,7 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
         let clip = cx
-            .read_from_clipboard()
+            .read_clipboard(gpui::ClipboardKind::Standard)
             .and_then(|c| c.text())
             .expect("clipboard should contain copied selection");
         assert!(
@@ -221,7 +225,8 @@ fn test_double_click_and_drag_selects_by_words(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let (p1, p2) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let blocks = view.read(cx).selection_state.rendered_texts.borrow();
@@ -267,7 +272,8 @@ fn test_autoscroll_while_selecting_past_viewport_edges(cx: &mut TestAppContext) 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let (start_pt, above_vp, below_vp, scroll_before_up) = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let blocks = view.read(cx).selection_state.rendered_texts.borrow();
@@ -329,7 +335,8 @@ fn test_sticky_avatar_survives_toggle_expanded_at_bottom(cx: &mut TestAppContext
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let thought_ix = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         view.update(cx, |v, cx| {
@@ -424,7 +431,8 @@ fn test_1000_tool_calls_scroll_and_collapse(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         view.update(cx, |v, cx| v.append_stress_tools(1000, cx));
@@ -467,7 +475,8 @@ fn test_double_escape_stops_streaming_agent(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     cx.update(|window, cx| {
         let focus = view.read(cx).input_state.focus_handle(cx);
         window.focus(&focus, cx);
@@ -497,7 +506,7 @@ fn test_expand_and_collapse_short_chat_tool_group_has_no_scroll_jump_or_top_void
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut model = crate::model::ChatSessionModel::default();
         let sid = model.session_id.clone();
         model.begin_user_and_agent_turn("check short chat");
@@ -524,6 +533,7 @@ fn test_expand_and_collapse_short_chat_tool_group_has_no_scroll_jump_or_top_void
         view.scroll.is_top_aligned = true;
         view
     });
+    let cx = &mut cx;
 
     let group_ix = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -580,7 +590,7 @@ fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut model = crate::model::ChatSessionModel::default();
         let sid = model.session_id.clone();
         model.begin_user_and_agent_turn("run multiline python");
@@ -627,6 +637,7 @@ fn test_multiline_run_command_renders_as_single_line_row(cx: &mut TestAppContext
         view.scroll.is_top_aligned = true;
         view
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -687,12 +698,13 @@ fn test_sticky_avatar_does_not_flash_over_tall_queued_composer_on_agent_splice(
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Start streaming turn and add a tool call + 20 queued prompts so composer exceeds viewport height.
     cx.update(|window, cx| {
@@ -780,12 +792,13 @@ fn test_queue_auto_dispatch_preserves_scrolled_up_position(cx: &mut TestAppConte
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Start a streaming turn and enqueue 12 follow-up prompts while at the bottom.
     cx.update(|window, cx| {
@@ -904,12 +917,13 @@ fn test_clicking_file_link_emits_open_file_requested_and_ignores_empty_gap(
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
     let emitted: Rc<RefCell<Vec<crate::OpenFileRequested>>> = Rc::new(RefCell::new(Vec::new()));
     let emitted_cb = emitted.clone();
     cx.update(|window, cx| {
@@ -1007,12 +1021,13 @@ fn test_wrapped_line_boundary_selection_paints_only_second_visual_line(cx: &mut 
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -1103,7 +1118,7 @@ fn test_expand_streaming_short_chat_tool_group_preserves_scroll_position(cx: &mu
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
@@ -1113,6 +1128,7 @@ fn test_expand_streaming_short_chat_tool_group_preserves_scroll_position(cx: &mu
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Submit a prompt and stream 40 collapsed tool calls so chat fits in viewport (`is_top_aligned`)
     // while still actively streaming (`working (40 tools)`).
@@ -1217,7 +1233,7 @@ fn test_expand_worked_at_bottom_of_long_chat_preserves_header_position(cx: &mut 
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
@@ -1227,6 +1243,7 @@ fn test_expand_worked_at_bottom_of_long_chat_preserves_header_position(cx: &mut 
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Build enough history to overflow viewport, ending with a collapsed `worked (30 reads)` group near bottom.
     cx.update(|window, cx| {
@@ -1321,7 +1338,8 @@ fn test_prompt_input_double_click_word_and_triple_click_line_selection(cx: &mut 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let input = cx.update(|window, cx| {
         let input = view.read(cx).input_state.clone();
         input.update(cx, |inp, cx| {
@@ -1388,7 +1406,9 @@ fn test_prompt_input_double_click_word_and_triple_click_line_selection(cx: &mut 
     );
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
-        let clip = cx.read_from_clipboard().and_then(|c| c.text());
+        let clip = cx
+            .read_clipboard(gpui::ClipboardKind::Standard)
+            .and_then(|c| c.text());
         assert_eq!(clip.as_deref(), Some("world again"));
     });
 
@@ -1407,7 +1427,9 @@ fn test_prompt_input_double_click_word_and_triple_click_line_selection(cx: &mut 
     );
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-c"));
     cx.update(|_, cx| {
-        let clip = cx.read_from_clipboard().and_then(|c| c.text());
+        let clip = cx
+            .read_clipboard(gpui::ClipboardKind::Standard)
+            .and_then(|c| c.text());
         assert_eq!(
             clip.as_deref(),
             Some("second sentence here"),
@@ -1426,7 +1448,7 @@ fn test_markdown_table_horizontal_scroll_locks_chat_vertical_and_shows_scrollbar
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         for i in 0..24 {
@@ -1487,6 +1509,7 @@ fn test_markdown_table_horizontal_scroll_locks_chat_vertical_and_shows_scrollbar
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     // Position the wide & narrow tables cleanly inside the viewport with headroom above & below.
     let wide_ix = view.read_with(cx, |v, _| {
@@ -1629,6 +1652,11 @@ fn test_markdown_table_horizontal_scroll_locks_chat_vertical_and_shows_scrollbar
     simulate_scroll(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Started);
     simulate_scroll(cx, wide_pos, 1.0, -80.0, gpui::TouchPhase::Moved);
     simulate_scroll(cx, wide_pos, 0.0, 0.0, gpui::TouchPhase::Ended);
+    for _ in 0..120 {
+        if !cx.run_frame() {
+            break;
+        }
+    }
 
     let chat_y_after_vertical = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1704,7 +1732,7 @@ fn test_collapse_tool_group_below_viewport_has_no_frame1_top_void(cx: &mut TestA
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
@@ -1714,6 +1742,7 @@ fn test_collapse_tool_group_below_viewport_has_no_frame1_top_void(cx: &mut TestA
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Build a chat matching the height-boundary bug: collapsed height fits just below vp_h
     // (leaving ~80-150px space below composer), while the expanded 45-tool ToolGroup overflows
@@ -1884,7 +1913,7 @@ fn test_collapse_streaming_tool_group_barely_overflowing_viewport_does_not_jump_
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = crate::model::ChatSessionModel::default();
         v.list_state = crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.))
@@ -1894,6 +1923,7 @@ fn test_collapse_streaming_tool_group_barely_overflowing_viewport_does_not_jump_
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     // Build a streaming chat whose collapsed height overflows viewport by ~100..250px,
     // mostly in a tall single CodeBlock at the tail (which looks like only 48px when unmeasured!).
@@ -2042,7 +2072,7 @@ fn test_chat_scrollbar_mouse_drag_scrolls_and_preserves_position(cx: &mut TestAp
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         for i in 0..80 {
@@ -2063,6 +2093,7 @@ fn test_chat_scrollbar_mouse_drag_scrolls_and_preserves_position(cx: &mut TestAp
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -2229,7 +2260,7 @@ fn test_chat_scrollbar_drag_during_streaming_preserves_scroll_and_reengages_tail
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
@@ -2237,6 +2268,7 @@ fn test_chat_scrollbar_drag_during_streaming_preserves_scroll_and_reengages_tail
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -2410,7 +2442,7 @@ fn test_horizontal_table_scrollbar_mouse_drag_scrolls_builtin_scroll_handle(
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         for i in 0..8 {
@@ -2445,6 +2477,7 @@ fn test_horizontal_table_scrollbar_mouse_drag_scrolls_builtin_scroll_handle(
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -2551,7 +2584,7 @@ fn test_chat_scrollbar_drag_cancels_when_button_released_off_window_and_ignores_
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         for i in 0..80 {
@@ -2570,6 +2603,7 @@ fn test_chat_scrollbar_drag_cancels_when_button_released_off_window_and_ignores_
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -2662,7 +2696,7 @@ fn test_scrolled_off_composer_and_inactive_window_pause_caret_blink(app_cx: &mut
     app_cx.update(text_input::bind_keys);
     app_cx.update(bind_chat_keys);
 
-    let (view, cx) = app_cx.add_window_view(|window, cx| {
+    let (view, mut cx) = app_cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         for i in 0..80 {
@@ -2681,6 +2715,7 @@ fn test_scrolled_off_composer_and_inactive_window_pause_caret_blink(app_cx: &mut
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.activate_window();
@@ -2727,7 +2762,7 @@ fn test_scrolled_off_composer_and_inactive_window_pause_caret_blink(app_cx: &mut
     );
     input_notifies.set(0);
     for _ in 0..4 {
-        cx.background_executor
+        cx.background_executor()
             .advance_clock(Duration::from_millis(600));
         cx.run_until_parked();
     }
@@ -2771,7 +2806,7 @@ fn test_scrolled_off_composer_and_inactive_window_pause_caret_blink(app_cx: &mut
     );
     input_notifies.set(0);
     for _ in 0..3 {
-        cx.background_executor
+        cx.background_executor()
             .advance_clock(Duration::from_millis(600));
         cx.run_until_parked();
     }
@@ -2812,13 +2847,14 @@ fn test_clipped_offscreen_text_input_stops_caret_blink(app_cx: &mut gpui::TestAp
 
     app_cx.update(aera_ui::text_input::bind_keys);
 
-    let (host, cx) = app_cx.add_window_view(|_, cx| {
+    let (host, mut cx) = app_cx.add_window_view(|_, cx| {
         let input = cx.new(|cx| TextInput::new("Filter...", cx));
         ScrolledInputHost {
             input,
             scroll: ScrollHandle::new(),
         }
     });
+    let cx = &mut cx;
 
     let input = host.read_with(cx, |h, _| h.input.clone());
     let scroll = host.read_with(cx, |h, _| h.scroll.clone());
@@ -2828,7 +2864,7 @@ fn test_clipped_offscreen_text_input_stops_caret_blink(app_cx: &mut gpui::TestAp
         let focus = input.focus_handle(cx);
         window.focus(&focus, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Initially scrolled to top (y=0): 600px spacer pushes TextInput below the 120px viewport.
     cx.update(|window, cx| {
@@ -2845,7 +2881,7 @@ fn test_clipped_offscreen_text_input_stops_caret_blink(app_cx: &mut gpui::TestAp
     let _sub = cx.update(|_, cx| cx.observe(&input, move |_, _| obs.set(obs.get() + 1)));
     notifies.set(0);
     for _ in 0..4 {
-        cx.background_executor
+        cx.background_executor()
             .advance_clock(Duration::from_millis(600));
         cx.run_until_parked();
     }
@@ -2868,7 +2904,7 @@ fn test_clipped_offscreen_text_input_stops_caret_blink(app_cx: &mut gpui::TestAp
         "scrolled-into-view TextInput must resume caret blink"
     );
     notifies.set(0);
-    cx.background_executor
+    cx.background_executor()
         .advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
     assert!(notifies.get() >= 1);
@@ -2889,12 +2925,13 @@ fn test_acp_cancel_turn_does_not_bounce_scroll_before_cancelled_chunk(cx: &mut T
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.is_acp = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v
     });
+    let cx = &mut cx;
 
     // Submit prompt on an overflowing bottom-aligned chat so `Loading` sits at tail.
     let (before_cancel_top, before_cancel_scroll_y, before_cancel_top_y) =
@@ -2993,7 +3030,7 @@ fn test_acp_cancel_turn_does_not_bounce_scroll_before_cancelled_chunk(cx: &mut T
         window.draw(cx).clear(cx);
         assert!(view.read(cx).model.has_loading_placeholder());
     });
-    cx.background_executor
+    cx.background_executor()
         .advance_clock(Duration::from_millis(650));
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -3079,7 +3116,7 @@ fn test_visible_multibuffer_and_terminal_inline_quotes_keep_caret_blink_across_c
     let dm = Arc::new(DisplayMap::new(mb));
     let mb_theme = Arc::new(MultiBufferTheme::default());
 
-    let (host, cx) = app_cx.add_window_view(|window, cx| {
+    let (host, mut cx) = app_cx.add_window_view(|window, cx| {
         let mb_view =
             cx.new(|cx| MultiBufferView::new(dm, mb_theme, cx).with_inline_quote_enabled(true));
         let chat = cx.new(|cx| ChatView::new(window, cx));
@@ -3089,6 +3126,7 @@ fn test_visible_multibuffer_and_terminal_inline_quotes_keep_caret_blink_across_c
             chat,
         }
     });
+    let cx = &mut cx;
 
     let (mb_view, chat_view) = host.read_with(cx, |h, _| (h.mb.clone(), h.chat.clone()));
 
@@ -3200,7 +3238,7 @@ fn test_sticky_avatar_skips_short_turns_and_respects_custom_avatar_size_push_gap
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -3209,6 +3247,7 @@ fn test_sticky_avatar_skips_short_turns_and_respects_custom_avatar_size_push_gap
         v.set_avatar_size(56.0, cx);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -3441,7 +3480,7 @@ fn test_config_menu_submenu_scrolls_and_clamps_to_viewport(cx: &mut TestAppConte
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         let models = (0..35)
             .map(|i| ConfigOptionValue {
@@ -3458,6 +3497,7 @@ fn test_config_menu_submenu_scrolls_and_clamps_to_viewport(cx: &mut TestAppConte
         }];
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -3556,7 +3596,7 @@ fn test_config_menu_optional_search_filters_and_selects(cx: &mut TestAppContext)
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.config_options = vec![SessionConfigOption {
             id: "model".to_string(),
@@ -3580,6 +3620,7 @@ fn test_config_menu_optional_search_filters_and_selects(cx: &mut TestAppContext)
         }];
         v
     });
+    let cx = &mut cx;
 
     // Open submenu: search is optional and closed by default, toggle button is visible.
     cx.update(|window, cx| {
@@ -3689,7 +3730,7 @@ fn test_first_scroll_after_ui_zoom_remeasures_without_jumps_and_preserves_parse_
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -3698,6 +3739,7 @@ fn test_first_scroll_after_ui_zoom_remeasures_without_jumps_and_preserves_parse_
         v.set_smooth_scroll(false, cx);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {

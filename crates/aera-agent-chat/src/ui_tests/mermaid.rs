@@ -4,8 +4,8 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
 };
 use gpui::{
-    Modifiers, PinchEvent, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase,
-    point, px,
+    Modifiers, PinchEvent, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
+    TestBackgroundExecutorExt as _, TouchPhase, point, px,
 };
 
 use crate::chat_view::ChatView;
@@ -17,12 +17,13 @@ use crate::theme::ChatTheme;
 fn test_mermaid_streaming_fence_render_toggle_zoom_and_theme_prune(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     let diagram_src = "flowchart LR\n  A[Start] --> B[Ship]";
     let sid = SessionId::new("s-mermaid");
@@ -294,16 +295,19 @@ fn test_mermaid_streaming_fence_render_toggle_zoom_and_theme_prune(cx: &mut Test
 fn test_mermaid_wide_and_narrow_horizontal_scroll(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
 
     let wide_src = "flowchart LR\n  N1[Ingestion Gateway] --> N2[Tokenizer] --> N3[Lexer] --> N4[Parser] --> N5[AST Builder] --> N6[Planner] --> N7[Optimizer] --> N8[Scheduler] --> N9[Executor] --> N10[Cache] --> N11[Renderer] --> N12[Compositor] --> N13[Encoder] --> N14[Display]";
     let narrow_src = "flowchart LR\n  A[Start] --> B[End]";
     let sid = SessionId::new("s-mermaid-scroll");
+    cx.simulate_resize(gpui::size(px(1024.), px(768.)));
+    cx.run_frame();
 
     let (wide_id, narrow_id) = cx.update(|window, cx| {
         let ids = view.update(cx, |v, _| {
@@ -522,12 +526,15 @@ fn test_mermaid_wide_and_narrow_horizontal_scroll(cx: &mut TestAppContext) {
 fn test_mermaid_cursor_anchored_zoom_tracks_mouse_x_and_y(cx: &mut TestAppContext) {
     cx.update(text_input::bind_keys);
     cx.update(crate::chat_view::bind_chat_keys);
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.apply_ops(vec![ListOp::Reset(0)]);
         v
     });
+    let cx = &mut cx;
+    cx.simulate_resize(gpui::size(px(1024.), px(768.)));
+    cx.run_frame();
 
     // Fits comfortably centered inside the ~900px chat viewport at 1.0, and overflows by zoom ~2.2x.
     let src = "flowchart LR\n  A[Alpha Node] --> B[Beta Node] --> C[Gamma Node] --> D[Delta Node] --> E[Epsilon Node]\n  B --> F[Zeta Node]\n  C --> G[Eta Node]";

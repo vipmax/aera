@@ -113,7 +113,10 @@ impl ChatView {
                             .text_color(t.muted)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                                cx.write_clipboard(
+                                    gpui::ClipboardKind::Standard,
+                                    ClipboardItem::new_string(copy_url.clone()),
+                                );
                                 this.show_toast("Copied sign-in link", cx);
                             }))
                             .child("Copy Sign-In Link"),

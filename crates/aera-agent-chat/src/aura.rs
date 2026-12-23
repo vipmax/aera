@@ -597,10 +597,11 @@ mod tests {
         }
 
         let renders = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, _| TwoPulsesView {
+        let (view, mut cx) = cx.add_window_view(|_, _| TwoPulsesView {
             mount_second: false,
             renders: Rc::clone(&renders),
         });
+        let cx = &mut cx;
         assert!(renders.get() >= 1);
 
         let notifies = Rc::new(Cell::new(0usize));
@@ -664,7 +665,8 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| SinglePulseView);
+        let (view, mut cx) = cx.add_window_view(|_, _| SinglePulseView);
+        let cx = &mut cx;
         let notifies = Rc::new(Cell::new(0usize));
         let notifies_ref = Rc::clone(&notifies);
         let _obs = cx.update(|_, cx| {
@@ -705,10 +707,10 @@ mod tests {
 
         // Advance past tick 2 (to 170 ms): tick 2 fires exactly once.
         cx.executor().advance_clock(Duration::from_millis(80));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(notifies.get(), baseline + 1);
 
-        // Tick 2 notified the view and TestAppContext redrew it, scheduling tick 3 (~250 ms).
+        // Tick 2 notified the view and the frame above redrew it, scheduling tick 3 (~250 ms).
         // Within tick 3's window (at 220 ms), no extra stray notify fires.
         cx.executor().advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
@@ -756,10 +758,11 @@ mod tests {
             }
         }
 
-        let (parent, cx) = cx.add_window_view(|_, cx| ParentView {
+        let (parent, mut cx) = cx.add_window_view(|_, cx| ParentView {
             child_a: cx.new(|_| ChildPulseView { id: "child-a" }),
             child_b: cx.new(|_| ChildPulseView { id: "child-b" }),
         });
+        let cx = &mut cx;
         let (child_a, child_b) = cx.update(|_, cx| {
             let p = parent.read(cx);
             (p.child_a.clone(), p.child_b.clone())

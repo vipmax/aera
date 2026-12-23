@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use agent_client_protocol::v1::schema::SessionId;
-use gpui::{Modifiers, TestAppContext};
+use gpui::{Modifiers, TestAppContext, TestBackgroundExecutorExt as _};
 
 use crate::acp_client::{AcpAuthMethod, AcpAuthMethodKind, AcpCommand, AcpEvent};
 use crate::chat_view::{ChatView, bind_chat_keys};
@@ -40,7 +40,7 @@ fn test_acp_auth_empty_state_flow_url_copy_cancel_error_and_connect(cx: &mut Tes
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
@@ -48,6 +48,7 @@ fn test_acp_auth_empty_state_flow_url_copy_cancel_error_and_connect(cx: &mut Tes
         v.acp.cmd_tx = Some(cmd_tx);
         v
     });
+    let cx = &mut cx;
 
     // Emit AuthRequired while chat is empty -> centered empty auth state appears.
     cx.update(|window, cx| {
@@ -107,7 +108,8 @@ fn test_acp_auth_empty_state_flow_url_copy_cancel_error_and_connect(cx: &mut Tes
     // Clicking Copy writes URL to clipboard.
     cx.simulate_click(copy_bounds.center(), Modifiers::default());
     assert_eq!(
-        cx.read_from_clipboard().and_then(|item| item.text()),
+        cx.read(|app| app.read_clipboard(gpui::ClipboardKind::Standard))
+            .and_then(|item| item.text()),
         Some(oauth_url)
     );
 
@@ -220,13 +222,14 @@ fn test_acp_auth_top_banner_queues_and_dispatches_after_login(cx: &mut TestAppCo
     ])
     .to_string();
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx).with_restored_items("prev-sess", &saved_items, cx);
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -319,13 +322,14 @@ fn test_acp_auth_pending_method_dispatches_on_reconnect(cx: &mut TestAppContext)
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -389,7 +393,7 @@ fn test_acp_connected_with_different_session_id_isolates_and_clears_previous_ses
     ])
     .expect("serialize saved items");
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx).with_restored_items("old-sess", &saved_items, cx);
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
@@ -408,6 +412,7 @@ fn test_acp_connected_with_different_session_id_isolates_and_clears_previous_ses
         });
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -501,7 +506,7 @@ fn test_acp_disconnected_shows_reconnect_banner_and_retries_on_click(cx: &mut Te
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
@@ -522,6 +527,7 @@ fn test_acp_disconnected_shows_reconnect_banner_and_retries_on_click(cx: &mut Te
         });
         v
     });
+    let cx = &mut cx;
 
     // Simulate initial connection failure (e.g. Wi-Fi off during session setup).
     cx.update(|window, cx| {
@@ -565,7 +571,7 @@ fn test_acp_disconnected_submit_enqueues_and_reconnects_then_dispatches(cx: &mut
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
@@ -585,6 +591,7 @@ fn test_acp_disconnected_submit_enqueues_and_reconnects_then_dispatches(cx: &mut
         });
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -642,7 +649,7 @@ fn test_acp_disconnected_without_launch_config_shows_toast_and_keeps_input(
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
@@ -650,6 +657,7 @@ fn test_acp_disconnected_without_launch_config_shows_toast_and_keeps_input(
         v.acp.launch_config = None;
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -675,13 +683,14 @@ fn test_acp_error_clears_pending_permission_and_loading_placeholder(cx: &mut Tes
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v
     });
+    let cx = &mut cx;
 
     let (perm_tx, perm_rx) = async_channel::bounded(1);
     cx.update(|window, cx| {
@@ -745,7 +754,7 @@ fn test_acp_closed_cmd_tx_on_send_recovers_streaming_state_and_shows_reconnect(
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
     drop(cmd_rx);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
@@ -765,6 +774,7 @@ fn test_acp_closed_cmd_tx_on_send_recovers_streaming_state_and_shows_reconnect(
         });
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -797,13 +807,14 @@ fn test_acp_double_cancel_turn_within_600ms_clears_loading_placeholder(cx: &mut 
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
         v.acp.cmd_tx = Some(cmd_tx);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -824,7 +835,7 @@ fn test_acp_double_cancel_turn_within_600ms_clears_loading_placeholder(cx: &mut 
     });
 
     // Second cancel within 600ms must immediately clear Loading instead of stranding it forever.
-    cx.background_executor
+    cx.background_executor()
         .advance_clock(Duration::from_millis(100));
     cx.update(|window, cx| {
         view.update(cx, ChatView::cancel_turn);
@@ -880,7 +891,7 @@ fn test_acp_resume_session_load_error_populates_banner_without_mutating_items(
     .expect("serialize saved items");
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx).with_restored_items("saved-sess", &saved_items, cx);
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
@@ -901,6 +912,7 @@ fn test_acp_resume_session_load_error_populates_banner_without_mutating_items(
         });
         v
     });
+    let cx = &mut cx;
 
     let items_before = cx.update(|_, cx| view.read(cx).model.items.len());
     assert_eq!(items_before, 2);
@@ -989,7 +1001,8 @@ fn test_acp_remote_connector_early_exit_clears_loading_state(cx: &mut TestAppCon
         transport: AcpTransport::Remote(Arc::new(SilentDropConnector)),
     };
 
-    let (view, cx) = cx.add_window_view(|window, cx| ChatView::new_acp(cfg, window, cx));
+    let (view, mut cx) = cx.add_window_view(|window, cx| ChatView::new_acp(cfg, window, cx));
+    let cx = &mut cx;
     cx.run_until_parked();
 
     cx.update(|window, cx| {
@@ -1065,9 +1078,10 @@ fn test_remote_delta_attach_mid_turn_continues_existing_tool_group_and_streaming
         transport: AcpTransport::Remote(connector),
     };
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         ChatView::new_acp(cfg, window, cx).with_restored_items("rsess-1", &saved_items, cx)
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let event_tx = tx_slot
@@ -1148,7 +1162,7 @@ fn test_acp_initial_connect_error_shows_in_disconnected_banner(cx: &mut TestAppC
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model = ChatSessionModel::default();
         v.acp.is_acp = true;
@@ -1172,6 +1186,7 @@ fn test_acp_initial_connect_error_shows_in_disconnected_banner(cx: &mut TestAppC
         });
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {

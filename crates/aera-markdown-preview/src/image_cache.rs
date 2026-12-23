@@ -259,31 +259,31 @@ fn sniff_image_format(
     path_hint: Option<&str>,
 ) -> Option<ImageFormat> {
     if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some(ImageFormat::Png);
+        return Some(ImageFormat::PNG);
     }
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return Some(ImageFormat::Jpeg);
+        return Some(ImageFormat::JPEG);
     }
     if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        return Some(ImageFormat::Gif);
+        return Some(ImageFormat::GIF);
     }
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        return Some(ImageFormat::Webp);
+        return Some(ImageFormat::WEBP);
     }
     if bytes.len() >= 2 && bytes.starts_with(b"BM") {
-        return Some(ImageFormat::Bmp);
+        return Some(ImageFormat::BMP);
     }
     if bytes.len() >= 4 && (bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")) {
-        return Some(ImageFormat::Tiff);
+        return Some(ImageFormat::TIFF);
     }
     if bytes.len() >= 4 && bytes.starts_with(b"\0\0\x01\0") {
-        return Some(ImageFormat::Ico);
+        return Some(ImageFormat::ICO);
     }
     if looks_like_svg(bytes) {
-        return Some(ImageFormat::Svg);
+        return Some(ImageFormat::SVG);
     }
     if bytes.len() >= 2 && bytes[0] == b'P' && (b'1'..=b'7').contains(&bytes[1]) {
-        return Some(ImageFormat::Pnm);
+        return Some(ImageFormat::PNM);
     }
 
     if let Some(mime) = mime_hint {
@@ -303,15 +303,15 @@ fn sniff_image_format(
             .unwrap_or(hint);
         if let Some(ext) = Path::new(clean).extension().and_then(|e| e.to_str()) {
             return match ext.to_ascii_lowercase().as_str() {
-                "png" => Some(ImageFormat::Png),
-                "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
-                "gif" => Some(ImageFormat::Gif),
-                "webp" => Some(ImageFormat::Webp),
-                "bmp" => Some(ImageFormat::Bmp),
-                "tif" | "tiff" => Some(ImageFormat::Tiff),
-                "ico" => Some(ImageFormat::Ico),
-                "svg" | "svgz" => Some(ImageFormat::Svg),
-                "pbm" | "pgm" | "ppm" | "pam" | "pnm" => Some(ImageFormat::Pnm),
+                "png" => Some(ImageFormat::PNG),
+                "jpg" | "jpeg" => Some(ImageFormat::JPEG),
+                "gif" => Some(ImageFormat::GIF),
+                "webp" => Some(ImageFormat::WEBP),
+                "bmp" => Some(ImageFormat::BMP),
+                "tif" | "tiff" => Some(ImageFormat::TIFF),
+                "ico" => Some(ImageFormat::ICO),
+                "svg" | "svgz" => Some(ImageFormat::SVG),
+                "pbm" | "pgm" | "ppm" | "pam" | "pnm" => Some(ImageFormat::PNM),
                 _ => None,
             };
         }
@@ -1521,19 +1521,19 @@ mod tests {
     fn sniffs_common_image_formats_by_magic_and_hints() {
         assert_eq!(
             sniff_image_format(b"\x89PNG\r\n\x1a\nrest", None, None),
-            Some(ImageFormat::Png)
+            Some(ImageFormat::PNG)
         );
         assert_eq!(
             sniff_image_format(b"\xff\xd8\xff\xe0rest", None, None),
-            Some(ImageFormat::Jpeg)
+            Some(ImageFormat::JPEG)
         );
         assert_eq!(
             sniff_image_format(b"GIF89a1234", None, None),
-            Some(ImageFormat::Gif)
+            Some(ImageFormat::GIF)
         );
         assert_eq!(
             sniff_image_format(b"RIFF1234WEBP", None, None),
-            Some(ImageFormat::Webp)
+            Some(ImageFormat::WEBP)
         );
         assert_eq!(
             sniff_image_format(
@@ -1541,15 +1541,15 @@ mod tests {
                 None,
                 None
             ),
-            Some(ImageFormat::Svg)
+            Some(ImageFormat::SVG)
         );
         assert_eq!(
             sniff_image_format(b"opaque", Some("image/png; charset=binary"), None),
-            Some(ImageFormat::Png)
+            Some(ImageFormat::PNG)
         );
         assert_eq!(
             sniff_image_format(b"opaque", None, Some("https://example.com/a.webp?v=1")),
-            Some(ImageFormat::Webp)
+            Some(ImageFormat::WEBP)
         );
     }
 

@@ -5,7 +5,7 @@ use gpui::TestAppContext;
 fn renders_and_supports_select_all_copy_and_search(cx: &mut TestAppContext) {
     cx.update(init);
     let md = "# Title\n\nHello **Markdown** world.\n\n```rust\nlet x = 42;\n```\n";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/README.md"),
             "README.md".to_string(),
@@ -15,6 +15,7 @@ fn renders_and_supports_select_all_copy_and_search(cx: &mut TestAppContext) {
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -56,7 +57,7 @@ fn resolves_anchors_and_relative_file_links(cx: &mut TestAppContext) {
     std::fs::write(&md_path, "# Section\n").expect("write md");
     std::fs::write(&target_rs, "fn ok() {}\n").expect("write rs");
 
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             md_path.clone(),
             "docs/guide.md".to_string(),
@@ -66,6 +67,7 @@ fn resolves_anchors_and_relative_file_links(cx: &mut TestAppContext) {
             cx,
         )
     });
+    let cx = &mut cx;
 
     let anchor = view.read_with(cx, |v, _| v.resolve_link("#section"));
     assert_eq!(anchor, ResolvedLink::Anchor("section".to_string()));
@@ -94,7 +96,7 @@ fn keyboard_search_navigation_and_escape_hierarchy(cx: &mut TestAppContext) {
 
     cx.update(init);
     let md = "# Heading\n\nFirst alpha token and second alpha token.\n";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/README.md"),
             "README.md".to_string(),
@@ -104,6 +106,7 @@ fn keyboard_search_navigation_and_escape_hierarchy(cx: &mut TestAppContext) {
             cx,
         )
     });
+    let cx = &mut cx;
 
     let close_count = Arc::new(AtomicUsize::new(0));
     let close_counter = close_count.clone();
@@ -268,7 +271,7 @@ fn loads_remote_and_local_images_and_renders_fallback(cx: &mut TestAppContext) {
     std::fs::write(&small_png, minimal_rgba_png(64, 32)).expect("write small png");
 
     let md = "![remote ok](https://example.com/ok.png)\n\n![local](local.png)\n\n![small image with longer caption text](small.png)\n\n![broken](https://example.com/missing.png)\n";
-    let (_view, cx) = cx.add_window_view(|_, cx| {
+    let (_view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             dir.join("README.md"),
             "README.md".to_string(),
@@ -278,6 +281,7 @@ fn loads_remote_and_local_images_and_renders_fallback(cx: &mut TestAppContext) {
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -347,7 +351,7 @@ Footnote ref[^1].
 
 [^1]: Footnote body text.
 ";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/README.md"),
             "README.md".to_string(),
@@ -357,6 +361,7 @@ Footnote ref[^1].
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -394,7 +399,7 @@ Intro paragraph.
 * **Git History Graph**: Topological commit graph.
 * **Integrated Terminal**: Built-in PTY terminal.
 ";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/README.md"),
             "README.md".to_string(),
@@ -404,7 +409,9 @@ Intro paragraph.
             cx,
         )
     });
+    let cx = &mut cx;
 
+    cx.run_until_parked_with_frame();
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
@@ -525,7 +532,7 @@ fn caches_code_block_highlights_across_redraws_and_invalidates_on_theme_or_conte
 ) {
     cx.update(init);
     let md = "# Doc\n\n```rust\npub fn answer() -> usize { 42 }\n```\n";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/CODE_CACHE.md"),
             "CODE_CACHE.md".to_string(),
@@ -535,6 +542,7 @@ fn caches_code_block_highlights_across_redraws_and_invalidates_on_theme_or_conte
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -611,7 +619,7 @@ fn caches_code_block_highlights_across_redraws_and_invalidates_on_theme_or_conte
 fn mermaid_diagram_renders_toggles_zooms_and_prunes_cache(cx: &mut TestAppContext) {
     cx.update(init);
     let md = "# Flow\n\n```mermaid 120\nflowchart LR\n  A[Start] --> B[Finish]\n```\n";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/MERMAID.md"),
             "MERMAID.md".to_string(),
@@ -621,6 +629,7 @@ fn mermaid_diagram_renders_toggles_zooms_and_prunes_cache(cx: &mut TestAppContex
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -666,8 +675,10 @@ fn mermaid_diagram_renders_toggles_zooms_and_prunes_cache(cx: &mut TestAppContex
         modifiers: gpui::Modifiers::default(),
         phase: gpui::TouchPhase::Moved,
     });
-    cx.executor()
-        .advance_clock(std::time::Duration::from_millis(200));
+    gpui::TestBackgroundExecutorExt::advance_clock(
+        &cx.executor(),
+        std::time::Duration::from_millis(200),
+    );
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -731,7 +742,7 @@ flowchart LR
   N1[Ingestion Gateway] --> N2[Tokenizer] --> N3[Parser] --> N4[Planner] --> N5[Scheduler] --> N6[Executor] --> N7[Cache] --> N8[Renderer] --> N9[Compositor] --> N10[Display]
 ```
 ";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/MERMAID_SCROLL.md"),
             "MERMAID_SCROLL.md".to_string(),
@@ -741,6 +752,7 @@ flowchart LR
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -836,7 +848,7 @@ fn mermaid_cursor_anchored_zoom_tracks_mouse_x_and_y(cx: &mut TestAppContext) {
     let diagram = "flowchart LR\n  A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta]\n  B --> E[Epsilon]\n  C --> F[Zeta]\n  E --> G[Eta]";
     let md = format!("{pad}\n```mermaid\n{diagram}\n```\n\n{pad}");
 
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/MERMAID_ANCHOR.md"),
             "MERMAID_ANCHOR.md".to_string(),
@@ -846,6 +858,7 @@ fn mermaid_cursor_anchored_zoom_tracks_mouse_x_and_y(cx: &mut TestAppContext) {
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1048,7 +1061,7 @@ fn mermaid_horizontal_scroll_does_not_scroll_preview_vertically(cx: &mut TestApp
         "{pad}\n```mermaid\nflowchart LR\n  N1[Ingestion Gateway] --> N2[Tokenizer] --> N3[Parser] --> N4[Planner] --> N5[Scheduler] --> N6[Executor] --> N7[Cache] --> N8[Renderer] --> N9[Compositor] --> N10[Display]\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n\n{pad}"
     );
 
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/MERMAID_ISOLATED_SCROLL.md"),
             "MERMAID_ISOLATED_SCROLL.md".to_string(),
@@ -1058,6 +1071,7 @@ fn mermaid_horizontal_scroll_does_not_scroll_preview_vertically(cx: &mut TestApp
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1248,7 +1262,7 @@ fn mermaid_copy_icon_button_copies_source_without_layout_shift(cx: &mut TestAppC
     cx.update(init);
     let diagram = "flowchart LR\n  A[Alpha] --> B[Beta]";
     let md = format!("```mermaid\n{diagram}\n```\n");
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/MERMAID_COPY_ICON.md"),
             "MERMAID_COPY_ICON.md".to_string(),
@@ -1258,6 +1272,7 @@ fn mermaid_copy_icon_button_copies_source_without_layout_shift(cx: &mut TestAppC
             cx,
         )
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1284,7 +1299,7 @@ fn mermaid_copy_icon_button_copies_source_without_layout_shift(cx: &mut TestAppC
     });
 
     let clip = cx
-        .read_from_clipboard()
+        .read(|app| app.read_clipboard(gpui::ClipboardKind::Standard))
         .and_then(|item| item.text())
         .expect("clipboard text after clicking copy icon");
     assert_eq!(clip, diagram);
@@ -1306,7 +1321,7 @@ fn inline_quote_type_over_selection_emits_event_and_manages_slots(cx: &mut TestA
 
     cx.update(init);
     let md = "# Intro\n\nAlpha target phrase beta.\n\nSecond paragraph.\n";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/docs/spec.md"),
             "docs/spec.md".to_string(),
@@ -1316,6 +1331,7 @@ fn inline_quote_type_over_selection_emits_event_and_manages_slots(cx: &mut TestA
             cx,
         )
     });
+    let cx = &mut cx;
 
     let events: Arc<Mutex<Vec<MarkdownPreviewEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let events_sub = events.clone();
@@ -1466,7 +1482,7 @@ fn inline_quote_code_block_lines_and_context_menu_escape(cx: &mut TestAppContext
 
     cx.update(init);
     let md = "# Code\n\n```rust\nfn one() {}\nfn two() {}\nfn three() {}\n```\n";
-    let (view, cx) = cx.add_window_view(|_, cx| {
+    let (view, mut cx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/CODE.md"),
             "CODE.md".to_string(),
@@ -1477,6 +1493,7 @@ fn inline_quote_code_block_lines_and_context_menu_escape(cx: &mut TestAppContext
         )
         .with_inline_quote_enabled(true)
     });
+    let cx = &mut cx;
 
     let events: Arc<Mutex<Vec<MarkdownPreviewEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let events_sub = events.clone();
@@ -1677,7 +1694,7 @@ fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_ba
     let source = MarkdownImageSource::Remote(SharedUri::from(url.to_string()));
 
     // 1. Constructing MarkdownPreviewView prefetches the image before any draw().
-    let (view1, vcx1) = cx.add_window_view(|_, cx| {
+    let (view1, mut vcx1) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/README.md"),
             "README.md".to_string(),
@@ -1687,6 +1704,7 @@ fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_ba
             cx,
         )
     });
+    let vcx1 = &mut vcx1;
     vcx1.run_until_parked();
     let cache_entity = view1.read_with(vcx1, |v, _| v.image_cache.clone());
     assert_eq!(
@@ -1699,7 +1717,7 @@ fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_ba
         .expect("v1 image id");
 
     // 2. Opening a second view immediately has the cached image in RAM and revalidates in background (304).
-    let (_view2, vcx2) = cx.add_window_view(|_, cx| {
+    let (_view2, mut vcx2) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/README.md"),
             "README.md".to_string(),
@@ -1709,6 +1727,7 @@ fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_ba
             cx,
         )
     });
+    let vcx2 = &mut vcx2;
     assert!(
         cache_entity.read_with(vcx2, |c, _| c.has_loaded_for_test(&source)),
         "second view should immediately display the cached RAM image before revalidation finishes"
@@ -1728,7 +1747,7 @@ fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_ba
     cache_entity.update(vcx2, |cache, cx| {
         cache.clear_for_test(cx);
     });
-    let (_view3, vcx3) = cx.add_window_view(|_, cx| {
+    let (_view3, mut vcx3) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/README.md"),
             "README.md".to_string(),
@@ -1738,6 +1757,7 @@ fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_ba
             cx,
         )
     });
+    let vcx3 = &mut vcx3;
     vcx3.run_until_parked();
     assert_eq!(
         cache_entity.read_with(vcx3, |c, _| c.loaded_dimensions_for_test(&source)),
@@ -1748,7 +1768,7 @@ fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_ba
         .expect("disk image id");
 
     // 4. Opening again when the server has updated the image at the same URL swaps in v2 in the background.
-    let (_view4, vcx4) = cx.add_window_view(|_, cx| {
+    let (_view4, mut vcx4) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/README.md"),
             "README.md".to_string(),
@@ -1758,6 +1778,7 @@ fn shared_image_cache_prefetches_serves_cached_immediately_and_revalidates_in_ba
             cx,
         )
     });
+    let vcx4 = &mut vcx4;
     // Cached v1 is immediately available and drawable while v2 is still in flight.
     assert_eq!(
         cache_entity.read_with(vcx4, |c, _| c.loaded_image_id_for_test(&source)),
@@ -1805,7 +1826,7 @@ fn data_uri_images_decode_and_cache(cx: &mut TestAppContext) {
     let md = format!("![dot]({data_uri})\n");
     let source = MarkdownImageSource::DataUri(SharedString::from(data_uri));
 
-    let (view, vcx) = cx.add_window_view(|_, cx| {
+    let (view, mut vcx) = cx.add_window_view(|_, cx| {
         MarkdownPreviewView::new(
             PathBuf::from("/tmp/DATA.md"),
             "DATA.md".to_string(),
@@ -1815,6 +1836,7 @@ fn data_uri_images_decode_and_cache(cx: &mut TestAppContext) {
             cx,
         )
     });
+    let vcx = &mut vcx;
     vcx.run_until_parked();
     vcx.update(|window, cx| {
         window.draw(cx).clear(cx);

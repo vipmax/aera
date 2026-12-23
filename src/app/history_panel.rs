@@ -386,7 +386,10 @@ impl AeraApp {
     }
 
     pub(super) fn copy_popover_hash(&mut self, hash: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(hash.to_string()));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string(hash.to_string()),
+        );
         let expected_hash = hash.to_string();
         if let Some(ref mut popover) = self.history.popover {
             popover.copied_hash = true;
@@ -409,7 +412,10 @@ impl AeraApp {
     }
 
     pub(super) fn copy_popover_message(&mut self, msg: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(msg.to_string()));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string(msg.to_string()),
+        );
         if let Some(ref mut popover) = self.history.popover {
             popover.copied_message = true;
             cx.notify();

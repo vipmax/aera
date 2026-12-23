@@ -1069,9 +1069,10 @@ impl ChatView {
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    raw_for_copy.to_string(),
-                                ));
+                                cx.write_clipboard(
+                                    gpui::ClipboardKind::Standard,
+                                    ClipboardItem::new_string(raw_for_copy.to_string()),
+                                );
                                 this.show_toast("Code copied", cx);
                             })),
                     ),

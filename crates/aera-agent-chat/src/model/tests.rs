@@ -355,7 +355,7 @@ fn serialize_and_restore_preserves_image_blocks() {
     use crate::inline_image::InlineImage;
 
     let png = tiny_png_bytes();
-    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, png.clone()));
     let mut model = ChatSessionModel::default();
     model.begin_user_parts_and_agent_turn(&[
         PromptPart::Text("Look at screenshot".to_string()),
@@ -406,7 +406,7 @@ fn replay_preserves_user_images_when_omitted_and_avoids_duplicates_when_replayed
     };
 
     let png = tiny_png_bytes();
-    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, png.clone()));
     let sid = SessionId::new("s-img");
 
     // Build model with two user turns containing images: turn 1 (text+image) and turn 2 (image-only)
@@ -1508,7 +1508,7 @@ fn restore_user_images_preserves_order_and_monotonic_turn_ids_for_omitted_leadin
     use agent_client_protocol::v1::schema::{ContentBlock, ContentChunk, SessionId, TextContent};
 
     let png = tiny_png_bytes();
-    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone()));
+    let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, png.clone()));
     let sid = SessionId::new("s-img-order");
 
     let mut model = ChatSessionModel::default();

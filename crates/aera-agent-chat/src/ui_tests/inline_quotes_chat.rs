@@ -15,7 +15,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) =
+    let (view, mut cx) =
         cx.add_window_view(|window, cx| {
             let mut v = ChatView::new(window, cx);
             v.acp.cmd_tx = Some(cmd_tx);
@@ -35,6 +35,7 @@ fn test_inline_quote_expands_paragraph_pushes_text_down_and_submits(cx: &mut Tes
             v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
             v
         });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -188,7 +189,8 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -300,7 +302,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -324,6 +326,7 @@ fn test_multiple_inline_quotes_order_and_code_block_push_down(cx: &mut TestAppCo
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -494,7 +497,7 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -514,6 +517,7 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -622,7 +626,7 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         for i in 0..8 {
             let _ = v
@@ -649,6 +653,7 @@ fn test_inline_quote_newline_anchors_top_when_bottom_pinned(cx: &mut TestAppCont
         v.scroll_to_end();
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -813,7 +818,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -824,6 +829,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -884,7 +890,7 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
         assert!(v.queue.inline_quote_drafts.is_empty());
         assert!(v.selection_state.selection.is_some());
         let copied = cx
-            .read_from_clipboard()
+            .read_clipboard(gpui::ClipboardKind::Standard)
             .and_then(|item| item.text())
             .expect("clipboard text from Cmd+C");
         assert_eq!(copied, "target phrase");
@@ -995,7 +1001,7 @@ fn test_short_streaming_chat_inline_quote_overflow_does_not_yank_scroll(cx: &mut
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut model = crate::model::ChatSessionModel::default();
         let sid = model.session_id.clone();
         model.begin_user_and_agent_turn("Top target phrase in short streaming chat.");
@@ -1022,6 +1028,7 @@ fn test_short_streaming_chat_inline_quote_overflow_does_not_yank_scroll(cx: &mut
         view.scroll.is_top_aligned = true;
         view
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1101,7 +1108,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         for i in 0..8 {
             let _ = v
@@ -1116,6 +1123,7 @@ fn test_inline_quote_escape_restores_tail_follow_when_started_at_bottom(cx: &mut
         v.scroll_to_end();
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1216,7 +1224,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
     cx.update(bind_chat_keys);
     cx.update(aera_multibuffer::init);
 
-    let (chat_view, cx) = cx.add_window_view(|window, cx| {
+    let (chat_view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.is_acp = true;
         v.acp.is_connecting = true;
@@ -1276,6 +1284,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -1299,9 +1308,10 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
     ));
     let standalone_dm = Arc::new(DisplayMap::new(standalone_mb));
     let standalone_theme = Arc::new(MultiBufferTheme::default());
-    let (standalone_view, cx2) = cx.add_window_view(|_, cx| {
+    let (standalone_view, mut cx2) = cx.add_window_view(|_, cx| {
         MultiBufferView::new(standalone_dm, standalone_theme, cx).with_inline_quote_enabled(true)
     });
+    let cx2 = &mut cx2;
     let chat_weak = chat_view.downgrade();
     cx2.update(|window, cx| {
         cx.subscribe(
@@ -1335,6 +1345,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
         window.draw(cx).clear(cx);
     });
     cx2.simulate_keystrokes("e d i t o r");
+    cx.run_until_parked_with_frame();
     cx.update(|_, cx| {
         assert_eq!(
             chat_view.read(cx).queue.inline_quote_drafts.len(),
@@ -1582,7 +1593,7 @@ fn test_multiline_inline_quote_reply_preserves_newlines_after_submit(cx: &mut Te
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -1593,6 +1604,7 @@ fn test_multiline_inline_quote_reply_preserves_newlines_after_submit(cx: &mut Te
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1688,7 +1700,7 @@ fn test_inline_quote_keeps_separate_main_input_visible_in_composer(cx: &mut Test
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
@@ -1699,6 +1711,7 @@ fn test_inline_quote_keeps_separate_main_input_visible_in_composer(cx: &mut Test
         v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
         v
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);

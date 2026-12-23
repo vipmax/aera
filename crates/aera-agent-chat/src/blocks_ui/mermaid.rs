@@ -488,7 +488,13 @@ impl ChatView {
             return;
         }
         cx.stop_propagation();
-        let delta_y = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+        let line_height = window.line_height();
+        let notch_distance = line_height * 3.0;
+        let delta_y = f32::from(
+            ev.delta
+                .pixel_delta(line_height, gpui::size(notch_distance, notch_distance))
+                .y,
+        );
         if let Some(factor) = zoom_factor_from_scroll_pixels(delta_y) {
             self.apply_mermaid_gesture_zoom(item_id, key, factor, Some(ev.position), cx);
         }
@@ -704,9 +710,10 @@ impl ChatView {
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    code_for_copy.to_string(),
-                                ));
+                                cx.write_clipboard(
+                                    gpui::ClipboardKind::Standard,
+                                    ClipboardItem::new_string(code_for_copy.to_string()),
+                                );
                                 this.show_toast("Mermaid copied", cx);
                             })),
                     ),

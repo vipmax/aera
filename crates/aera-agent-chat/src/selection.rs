@@ -2913,13 +2913,14 @@ mod tests {
         let highlights: SharedHighlights = Rc::from(vec![(0..plain.len(), hl_style)]);
         let registry: Rc<RefCell<Vec<RenderedTextBlock>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let (view, cx) = cx.add_window_view(|_window, _cx| AlignHarness {
+        let (view, mut cx) = cx.add_window_view(|_window, _cx| AlignHarness {
             plain: plain.clone(),
             highlights: Rc::clone(&highlights),
             registry: Rc::clone(&registry),
             scroll_y: px(0.),
             align: TextAlign::Center,
         });
+        let cx = &mut cx;
 
         for (scroll_y, align) in [
             (px(0.), TextAlign::Center),
@@ -3095,13 +3096,14 @@ mod tests {
         ]);
         let registry: Rc<RefCell<Vec<RenderedTextBlock>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let (view, cx) = cx.add_window_view(|_window, _cx| Harness {
+        let (view, mut cx) = cx.add_window_view(|_window, _cx| Harness {
             plain: plain.clone(),
             highlights: Rc::clone(&highlights),
             registry: Rc::clone(&registry),
             scroll_y: px(0.),
             align: TextAlign::Left,
         });
+        let cx = &mut cx;
 
         // Draw top, mid, bottom, completely-below, completely-above, center & right aligned.
         for (scroll_y, align) in [
@@ -3170,7 +3172,8 @@ mod tests {
             }
         }
 
-        let (_view, cx) = cx.add_window_view(|_, _| DummyView);
+        let (_view, mut cx) = cx.add_window_view(|_, _| DummyView);
+        let cx = &mut cx;
         cx.update(|window, _cx| {
             let mut cache = ShapedTextCache::new();
             let plain: SharedString = "Alpha beta gamma delta epsilon zeta eta theta".into();

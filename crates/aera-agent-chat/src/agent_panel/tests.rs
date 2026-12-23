@@ -10,7 +10,8 @@ fn two_panels_on_one_store_can_open_different_sessions(cx: &mut TestAppContext) 
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (left_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (left_panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
     let right_panel = window.update(|_, cx| cx.new(|cx| AgentPanel::new(store.clone(), cx)));
 
     window.update(|window, cx| {
@@ -47,7 +48,8 @@ fn header_controls_and_new_session_like_work(cx: &mut TestAppContext) {
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     window.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
@@ -131,7 +133,8 @@ fn restores_and_persists_profile_and_mock_config_settings(cx: &mut TestAppContex
             cx,
         )
     });
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let session_id = window.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
@@ -182,7 +185,10 @@ fn running_sessions_list_scrolls_independently_of_empty_picker(cx: &mut TestAppC
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
+    window.simulate_resize(gpui::size(px(1024.), px(768.)));
+    window.run_frame();
 
     window.update(|window, cx| {
         for _ in 0..5 {
@@ -194,19 +200,17 @@ fn running_sessions_list_scrolls_independently_of_empty_picker(cx: &mut TestAppC
         });
     });
 
-    window.run_until_parked();
+    window.run_until_parked_with_frame();
 
-    let (max_y, offset_y_after_scroll) = window.update(|window, cx| {
-        window.refresh();
-        let max_y = panel.read(cx).empty_scroll.max_offset().y;
+    let max_y = panel.read_with(window, |panel, _| panel.empty_scroll.max_offset().y);
+    window.update(|_, cx| {
         panel
             .read(cx)
             .empty_scroll
             .set_offset(gpui::point(px(0.), px(-40.)));
-        window.refresh();
-        let offset_y = panel.read(cx).empty_scroll.offset().y;
-        (max_y, offset_y)
     });
+    window.run_frame();
+    let offset_y_after_scroll = panel.read_with(window, |panel, _| panel.empty_scroll.offset().y);
 
     assert!(
         max_y > px(0.),
@@ -223,7 +227,8 @@ fn sessions_sorted_by_recent_activity(cx: &mut TestAppContext) {
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let (first_id, second_id) = window.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
@@ -339,7 +344,8 @@ fn saved_session_close_and_delete_require_two_clicks(cx: &mut TestAppContext) {
         );
         s
     });
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     // Start a session and send a message so it is persisted as both running and saved.
     let (running_id, persistent_id) = window.update(|window, cx| {
@@ -427,7 +433,8 @@ fn saved_session_close_and_delete_require_two_clicks(cx: &mut TestAppContext) {
 fn sessions_search_closes_on_escape(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store, cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store, cx));
+    let window = &mut window;
 
     window.update(|window, cx| {
         panel.update(cx, |panel, cx| {
@@ -454,7 +461,8 @@ fn store_set_theme_propagates_to_open_sessions(cx: &mut TestAppContext) {
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let session_id = window.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
@@ -538,7 +546,8 @@ fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext
         });
         s
     });
-    let (_, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (_, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let saved = SavedAgentSession {
         id: "acp-saved-1".to_string(),
@@ -580,7 +589,8 @@ fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppC
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let first_id = window.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
@@ -656,7 +666,8 @@ fn store_set_smooth_scroll_propagates_to_open_new_and_restored_sessions(cx: &mut
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let first_id = window.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
@@ -731,7 +742,8 @@ fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestApp
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let events: Arc<Mutex<Vec<OpenImageViewerRequested>>> = Arc::new(Mutex::new(Vec::new()));
     let events_ref = events.clone();
@@ -750,7 +762,7 @@ fn store_external_image_viewer_propagates_and_forwards_requests(cx: &mut TestApp
     window.update(|window, cx| {
         let chat = store.read(cx).get(first_id).expect("session").chat.clone();
         let img = Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
+            gpui::ImageFormat::PNG,
             vec![1, 2, 3, 4],
         ));
         chat.update(cx, |view, cx| {
@@ -893,7 +905,8 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
         let _ = &saved_for_search;
         s
     });
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     window.update(|window, cx| {
         let older_saved = store.read(cx).saved_sessions()[1].clone();
@@ -971,7 +984,8 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
 fn tool_calls_during_streaming_turn_do_not_bump_activity_or_reorder(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let store = cx.new(AgentSessionStore::new);
-    let (panel, cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let cx = &mut cx;
 
     let (sess_a, chat_a) = cx.update(|window, cx| {
         let sess_a = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
@@ -1054,7 +1068,8 @@ fn caret_blink_and_subsequent_typing_do_not_cascade_notifications(cx: &mut TestA
 
     cx.update(crate::init);
     let store = cx.new(AgentSessionStore::new);
-    let (panel, cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let cx = &mut cx;
 
     let chat = cx.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
@@ -1099,7 +1114,7 @@ fn caret_blink_and_subsequent_typing_do_not_cascade_notifications(cx: &mut TestA
     // Advance past several 530ms caret blink intervals: input blinks, but ChatView and
     // AgentSessionStore must NOT receive any notifications.
     for _ in 0..3 {
-        cx.background_executor
+        cx.background_executor()
             .advance_clock(Duration::from_millis(600));
         cx.run_until_parked();
     }
@@ -1143,7 +1158,7 @@ fn caret_blink_and_subsequent_typing_do_not_cascade_notifications(cx: &mut TestA
     cx.run_until_parked();
     input_notifies.set(0);
     for _ in 0..3 {
-        cx.background_executor
+        cx.background_executor()
             .advance_clock(Duration::from_millis(600));
         cx.run_until_parked();
     }
@@ -1193,7 +1208,7 @@ fn inline_image_clone_shares_arc_bytes_and_has_sendable_content_matches_parts(
         width: 2,
         height: 2,
         gpui_image: Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
+            gpui::ImageFormat::PNG,
             vec![1u8, 2, 3, 4],
         )),
         zoom: 1.0,
@@ -1223,7 +1238,8 @@ fn per_chat_bell_defaults_off_and_toggles_independently_before_send_button(
 
     cx.update(crate::init);
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     window.update(|window, cx| {
         let id1 = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
@@ -1342,7 +1358,8 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
         );
         s
     });
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let (restored_id, chat) = window.update(|window, cx| {
         let saved = store.read(cx).saved_sessions()[0].clone();
@@ -1485,7 +1502,8 @@ fn preloads_custom_agent_avatars_for_picker_and_updates_live(cx: &mut TestAppCon
         })
     });
 
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
     window.run_until_parked();
 
     // Preloaded custom avatars are cached per-profile (and mock) without poisoning empty files.
@@ -1638,7 +1656,8 @@ fn all_agents_avatar_applies_globally_allows_overrides_and_resets_cleanly(cx: &m
             cx,
         )
     });
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
     window.run_until_parked();
 
     let session_id = window.update(|window, cx| {
@@ -1943,7 +1962,8 @@ fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut Test
         )
     });
 
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     // Seed two detached live remote sessions: one in SQLite cross-project cache, one unsaved.
     window.update(|_, cx| {
@@ -1988,10 +2008,7 @@ fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut Test
     });
 
     // Rendering the empty picker should surface the detached remote rows.
-    window.run_until_parked();
-    window.update(|window, _cx| {
-        window.refresh();
-    });
+    window.run_until_parked_with_frame();
     assert!(
         window.debug_bounds("running-remote-session-0").is_some(),
         "detached remote session row should render in RUNNING list"
@@ -2140,7 +2157,8 @@ fn project_picker_pill_lists_projects_and_emits_selection_requests(cx: &mut gpui
         })
     });
 
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
     panel.update_in(window, |p, window, cx| {
         p.open_project_menu(gpui::point(gpui::px(40.), gpui::px(40.)), window, cx);
         assert!(p.project_menu.is_some());
@@ -2347,7 +2365,8 @@ fn agent_roles_select_keep_profile_and_open_menu(cx: &mut gpui::TestAppContext) 
         })
     });
 
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
     panel.update_in(window, |p, window, cx| {
         let anchor = gpui::point(gpui::px(40.), gpui::px(40.));
         p.open_role_menu("claude-code".into(), anchor, cx);
@@ -2496,7 +2515,8 @@ fn rapid_inline_image_zoom_debounces_session_persistence_and_flushes_on_quit(
         s
     });
 
-    let (_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (_panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
     let (restored_id, chat, img_item_id) = window.update(|window, cx| {
         let saved = store.read(cx).saved_sessions()[0].clone();
         let id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
@@ -2674,7 +2694,8 @@ fn offloaded_collapsed_tool_loads_lazily_on_expand_and_evicts_on_collapse(cx: &m
         s
     });
 
-    let (_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (_panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
     let (sess_id, chat, tool_item_id) = window.update(|window, cx| {
         let sid = store.update(cx, |s, cx| s.launch_mock_agent(window, cx));
         let chat = store.read(cx).get(sid).expect("session").chat.clone();
@@ -2830,7 +2851,7 @@ fn stale_in_flight_tool_blob_load_does_not_overwrite_updated_tool(cx: &mut TestA
     })
     .expect("serialize stale body");
 
-    let (view, window) = cx.add_window_view(|window, cx| {
+    let (view, mut window) = cx.add_window_view(|window, cx| {
         let mut chat =
             crate::ChatView::new(window, cx).with_tool_blob_loader(Some(Arc::new(move |_hash| {
                 let (lock, cv) = &*gate_for_loader;
@@ -2860,6 +2881,7 @@ fn stale_in_flight_tool_blob_load_does_not_overwrite_updated_tool(cx: &mut TestA
         chat.apply_ops(vec![crate::model::ListOp::Reset(chat.model.items.len())]);
         chat
     });
+    let window = &mut window;
 
     // Expand tool -> starts async load for "old_hash".
     window.update(|_, cx| {
@@ -2978,7 +3000,8 @@ fn rename_session_persists_custom_title_and_survives_restore(cx: &mut gpui::Test
         );
         s
     });
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let (running_id, persistent_id) = window.update(|window, cx| {
         panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
@@ -3031,7 +3054,8 @@ fn rename_session_persists_custom_title_and_survives_restore(cx: &mut gpui::Test
 fn cmd_n_cycles_through_open_sessions_and_wraps(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let store = cx.new(AgentSessionStore::new);
-    let (panel, cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut cx) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let cx = &mut cx;
 
     let (id1, id2, id3) = cx.update(|window, cx| {
         window.activate_window();
@@ -3142,7 +3166,8 @@ fn composer_draft_persists_across_quit_and_restore_with_text_images_and_zero_msg
         );
         s
     });
-    let (_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (_panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     let png_bytes: Vec<u8> = {
         let mut buf = Vec::new();
@@ -3176,7 +3201,7 @@ fn composer_draft_persists_across_quit_and_restore_with_text_images_and_zero_msg
                 input.insert_image_bytes(
                     png_bytes.clone(),
                     "image/png",
-                    gpui::ImageFormat::Png,
+                    gpui::ImageFormat::PNG,
                     window,
                     cx,
                 );
@@ -3335,7 +3360,8 @@ fn test_registry_install_error_renders_banner_and_inline_card_and_dismisses(
     cx: &mut TestAppContext,
 ) {
     let store = cx.new(AgentSessionStore::new);
-    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
 
     window.update(|_, cx| {
         store.update(cx, |s, cx| {

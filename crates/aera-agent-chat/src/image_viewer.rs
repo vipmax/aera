@@ -484,7 +484,10 @@ impl ImageViewerModal {
     }
 
     pub fn copy_image(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_image(&self.current_item().image));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_image(&self.current_item().image),
+        );
         self.copied = true;
         self.copied_seq = self.copied_seq.wrapping_add(1);
         let seq = self.copied_seq;
@@ -586,6 +589,7 @@ impl ImageViewerModal {
         let dy = match ev.delta {
             ScrollDelta::Lines(delta) => delta.y * 36.0,
             ScrollDelta::Pixels(delta) => f32::from(delta.y),
+            ScrollDelta::Pages(delta) => delta.y * 108.0,
         };
         if dy.abs() < 0.01 {
             return;
@@ -1133,11 +1137,11 @@ mod tests {
     #[test]
     fn resolve_image_dimensions_uses_explicit_or_decodes_bytes() {
         let png = sample_png_bytes(32, 18);
-        let img = Image::from_bytes(ImageFormat::Png, png);
+        let img = Image::from_bytes(ImageFormat::PNG, png);
         assert_eq!(resolve_image_dimensions(&img, 100, 50), (100, 50));
         assert_eq!(resolve_image_dimensions(&img, 0, 0), (32, 18));
 
-        let empty = Image::from_bytes(ImageFormat::Png, Vec::new());
+        let empty = Image::from_bytes(ImageFormat::PNG, Vec::new());
         assert_eq!(
             resolve_image_dimensions(&empty, 0, 0),
             INLINE_IMAGE_FALLBACK_SIZE
@@ -1177,11 +1181,11 @@ mod tests {
         assert!(OpenImageViewerRequested::gallery(Vec::new(), 0).is_none());
 
         let img1 = Arc::new(Image::from_bytes(
-            ImageFormat::Png,
+            ImageFormat::PNG,
             sample_png_bytes(40, 20),
         ));
         let img2 = Arc::new(Image::from_bytes(
-            ImageFormat::Png,
+            ImageFormat::PNG,
             sample_png_bytes(80, 60),
         ));
         let req = OpenImageViewerRequested::gallery(
@@ -1214,11 +1218,11 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let img1 = Arc::new(Image::from_bytes(
-            ImageFormat::Png,
+            ImageFormat::PNG,
             sample_png_bytes(40, 20),
         ));
         let img2 = Arc::new(Image::from_bytes(
-            ImageFormat::Png,
+            ImageFormat::PNG,
             sample_png_bytes(80, 60),
         ));
         let id1 = img1.id();
@@ -1242,8 +1246,9 @@ mod tests {
         )
         .expect("gallery request");
 
-        let (modal, window_cx) =
+        let (modal, mut window_cx) =
             cx.add_window_view(|_, cx| ImageViewerModal::new(req, ChatTheme::default(), cx));
+        let window_cx = &mut window_cx;
         let cache_handle = window_cx.read_entity(&modal, |m, _| Rc::clone(&m.image_cache));
 
         window_cx.update(|window, cx| {

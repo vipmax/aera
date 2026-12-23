@@ -1,5 +1,6 @@
 use super::editor::preserve_manual_files_on_snapshot;
 use aera_multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+use gpui::TestBackgroundExecutorExt as _;
 use std::collections::HashSet;
 
 #[test]
@@ -90,7 +91,7 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
     let md_file = dir.join("README.md");
     std::fs::write(&md_file, "# Initial Title\n\nBody text.\n").expect("write md");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
 
         let buf = Buffer::new(
@@ -116,6 +117,7 @@ fn markdown_preview_end_to_end_toggle_watcher_and_escape(cx: &mut gpui::TestAppC
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
 
     cx.run_until_parked();
 
@@ -215,7 +217,7 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
     std::fs::write(dir.join("ONE.md"), "# First Document\n\nAlpha text.\n").expect("one");
     std::fs::write(dir.join("TWO.md"), "# Second Document\n\nBeta text.\n").expect("two");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
 
         for (name, body) in [("ONE.md", "Alpha text."), ("TWO.md", "Beta text.")] {
@@ -244,6 +246,7 @@ fn two_editor_panels_preview_and_act_independently(cx: &mut gpui::TestAppContext
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
 
     cx.run_until_parked();
 
@@ -366,7 +369,7 @@ fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
     std::fs::write(dir.join("README.md"), "# From Files\n\nPreview body.\n").expect("md");
     std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("rs");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         let root_gen = app.files.tree.root_generation();
         let loaded = load_directories_batch(vec![dir.clone()], Some(&dir));
@@ -381,6 +384,7 @@ fn files_tree_eye_button_opens_markdown_preview(cx: &mut gpui::TestAppContext) {
         }
         app
     });
+    let cx = &mut cx;
 
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -427,7 +431,7 @@ fn markdown_preview_reloads_on_watch_and_working_tree_events(cx: &mut gpui::Test
     let md_path = dir.join("LIVE.md");
     std::fs::write(&md_path, "# First Version\n\nAlpha body.\n").expect("write initial");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.set_repo_root(None);
         let root_gen = app.files.tree.root_generation();
@@ -437,6 +441,7 @@ fn markdown_preview_reloads_on_watch_and_working_tree_events(cx: &mut gpui::Test
         app.open_markdown_preview(md_path.clone(), "LIVE.md".to_string(), cx);
         app
     });
+    let cx = &mut cx;
 
     cx.run_until_parked();
     let pv = app.read_with(cx, |app, _| {
@@ -528,7 +533,7 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
     let rs_file = dir.join("main.rs");
     std::fs::write(&rs_file, "fn main() {}\n").expect("write main.rs");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         let (buf, ex) = load_clean_file_buffer(&rs_file, "main.rs").expect("load clean");
         std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
@@ -541,6 +546,7 @@ fn editor_lock_save_self_save_suppression_and_dirty_preservation(cx: &mut gpui::
         app.ensure_editor_panel_visible(cx);
         app
     });
+    let cx = &mut cx;
 
     cx.run_until_parked();
 
@@ -744,13 +750,14 @@ fn git_diff_lazy_file_promotion_multi_hunk_edit_undo_and_save(cx: &mut gpui::Tes
             .is_full_file
     );
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.apply_repo_snapshot(snapshot, cx);
         app.ensure_editor_panel_visible(cx);
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
 
     cx.run_until_parked();
 
@@ -880,7 +887,7 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
             .success()
     );
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.toggle_editing_lock(cx);
         let (buf, ex) = load_clean_file_buffer(&file, "clean.rs").expect("load clean");
@@ -894,6 +901,7 @@ fn clean_file_edit_renders_live_diff_and_promotes_to_git_changes_on_save(
         app.ensure_editor_panel_visible(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let editor = app.read_with(cx, |app, _| {
@@ -1016,7 +1024,7 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
     let md_file = dir.join("README.md");
     std::fs::write(&md_file, "# Title\n\nInitial paragraph.\n").expect("write README.md");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         let (buf, ex) = load_clean_file_buffer(&md_file, "README.md").expect("load md");
         std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
@@ -1030,6 +1038,7 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let editor_panel_id = app.read_with(cx, |app, _| {
@@ -1058,7 +1067,7 @@ fn autosave_timer_flushes_dirty_buffer_after_600ms_and_updates_markdown_preview(
             cx,
         );
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert!(app.read_with(cx, |app, _| {
         app.slots[PanelId::Right.index()].markdown_preview.is_some()
     }));
@@ -1138,7 +1147,7 @@ fn two_editor_panels_sync_edits_undo_and_selection_across_panels(cx: &mut gpui::
     let rs_file = dir.join("shared.rs");
     std::fs::write(&rs_file, "fn first() {}\nfn second() {}\n").expect("write shared.rs");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         let (buf, ex) = load_clean_file_buffer(&rs_file, "shared.rs").expect("load shared");
         std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
@@ -1159,6 +1168,7 @@ fn two_editor_panels_sync_edits_undo_and_selection_across_panels(cx: &mut gpui::
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let (center_editor, right_editor) = app.read_with(cx, |app, _| {
@@ -1240,7 +1250,7 @@ fn branch_comparison_mode_blocks_editing_and_ignores_save(cx: &mut gpui::TestApp
     let file = dir.join("branch.rs");
     std::fs::write(&file, "let stable = 1;\n").expect("write branch.rs");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         let (buf, ex) = load_clean_file_buffer(&file, "branch.rs").expect("load branch");
         std::sync::Arc::make_mut(&mut app.multi_buffer).replace_file(
@@ -1255,6 +1265,7 @@ fn branch_comparison_mode_blocks_editing_and_ignores_save(cx: &mut gpui::TestApp
         app.sync_editor_editability(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let editor = app.read_with(cx, |app, _| {
@@ -1314,12 +1325,13 @@ fn bun_repo_typing_at_first_file_latency_repro(cx: &mut gpui::TestAppContext) {
     let excerpt_count = snapshot.multi_buffer.excerpts.len();
     let buffer_count = snapshot.multi_buffer.buffers.len();
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(bun_root.clone(), window, cx);
         app.apply_repo_snapshot(snapshot, cx);
         app.ensure_editor_panel_visible(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let editor = app.read_with(cx, |app, _| {
@@ -1429,7 +1441,7 @@ fn two_editor_panels_sync_lazy_excerpt_expansion_across_panels(cx: &mut gpui::Te
         + "\n";
     std::fs::write(&file, content).expect("write lazy_sync.rs");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         let mb = Arc::make_mut(&mut app.multi_buffer);
         mb.base_directory = Some(dir.clone());
@@ -1467,6 +1479,7 @@ fn two_editor_panels_sync_lazy_excerpt_expansion_across_panels(cx: &mut gpui::Te
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let (center_editor, right_editor) = app.read_with(cx, |app, _| {
@@ -1533,7 +1546,7 @@ fn clicking_chat_file_link_opens_file_in_multibuffer_and_scrolls_to_line(
         + "\n";
     std::fs::write(&file_path, content).expect("write sample.rs");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
         if !app.workspace.panel(PanelId::Center).visible {
@@ -1541,6 +1554,7 @@ fn clicking_chat_file_link_opens_file_in_multibuffer_and_scrolls_to_line(
         }
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     app.update(cx, |app, cx| {
@@ -1605,7 +1619,7 @@ fn chat_image_file_link_opens_image_viewer_instead_of_multibuffer(cx: &mut gpui:
     .expect("valid png base64");
     std::fs::write(&img_path, &png_bytes).expect("write png");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
         if !app.workspace.panel(PanelId::Center).visible {
@@ -1613,6 +1627,7 @@ fn chat_image_file_link_opens_image_viewer_instead_of_multibuffer(cx: &mut gpui:
         }
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     app.update(cx, |app, cx| {
@@ -1732,7 +1747,7 @@ fn unsupported_files_open_with_system_without_opening_empty_editor(cx: &mut gpui
         })
         .expect("update window");
     cx.run_until_parked();
-    assert_eq!(cx.opened_path(), None);
+    assert_eq!(cx.platform().opened_path(), None);
     assert_no_editor_opened(cx);
 
     // 2. Non-UTF-8 PDF opens with the system app without creating an empty Editor panel.
@@ -1743,7 +1758,7 @@ fn unsupported_files_open_with_system_without_opening_empty_editor(cx: &mut gpui
         })
         .expect("update window");
     cx.run_until_parked();
-    assert_eq!(cx.opened_path(), Some(pdf_path));
+    assert_eq!(cx.platform().opened_path(), Some(pdf_path));
     assert_no_editor_opened(cx);
 
     // 3. Binary DOCX link from Agent chat also opens with the system app.
@@ -1759,7 +1774,7 @@ fn unsupported_files_open_with_system_without_opening_empty_editor(cx: &mut gpui
         })
         .expect("update window");
     cx.run_until_parked();
-    assert_eq!(cx.opened_path(), Some(docx_path));
+    assert_eq!(cx.platform().opened_path(), Some(docx_path));
     assert_no_editor_opened(cx);
 
     // 4. Undecodable local raster image falls back to the system app.
@@ -1770,7 +1785,7 @@ fn unsupported_files_open_with_system_without_opening_empty_editor(cx: &mut gpui
         })
         .expect("update window");
     cx.run_until_parked();
-    assert_eq!(cx.opened_path(), Some(bad_png_path.clone()));
+    assert_eq!(cx.platform().opened_path(), Some(bad_png_path.clone()));
     window
         .read_with(cx, |app, _| {
             assert!(app.image_viewer.is_none());
@@ -1786,7 +1801,7 @@ fn unsupported_files_open_with_system_without_opening_empty_editor(cx: &mut gpui
         })
         .expect("update window");
     cx.run_until_parked();
-    assert_eq!(cx.opened_path(), Some(bad_png_path));
+    assert_eq!(cx.platform().opened_path(), Some(bad_png_path));
     window
         .read_with(cx, |app, _| {
             assert!(
@@ -1895,7 +1910,7 @@ fn file_context_menu_shows_reveal_and_system_open_actions(cx: &mut gpui::TestApp
             assert!(app.file_context_menu.is_none());
         })
         .expect("read window");
-    assert_eq!(cx.opened_path(), Some(pdf_path));
+    assert_eq!(cx.platform().opened_path(), Some(pdf_path));
 
     // 3. Local folder: only Reveal is shown.
     window
@@ -1952,7 +1967,7 @@ fn file_context_menu_shows_reveal_and_system_open_actions(cx: &mut gpui::TestApp
         })
         .expect("read window");
     assert!(vcx.debug_bounds("file-ctx-open-editor").is_none());
-    assert_eq!(cx.opened_path(), Some(bad_png_path));
+    assert_eq!(cx.platform().opened_path(), Some(bad_png_path));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1973,7 +1988,9 @@ fn settings_popup_toggles_without_replacing_panels_and_closes_on_escape(
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let (app, cx) = cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    let (app, mut cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let initial_contents: Vec<_> = app.read_with(cx, |app, _| {
@@ -2073,7 +2090,7 @@ fn terminal_tab_rename_double_click_in_aera_app(cx: &mut gpui::TestAppContext) {
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.select_panel_content(PanelId::Right, PanelContent::Terminal, cx);
         if !app.workspace.panel(PanelId::Right).visible {
@@ -2082,6 +2099,7 @@ fn terminal_tab_rename_double_click_in_aera_app(cx: &mut gpui::TestAppContext) {
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     cx.update(|window, cx| {
@@ -2258,7 +2276,7 @@ fn editor_empty_state_renders_when_empty_and_clears_when_file_opens(cx: &mut gpu
     let file_path = dir.join("hello.rs");
     std::fs::write(&file_path, "fn hello() {}\n").expect("write hello.rs");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
         if !app.workspace.panel(PanelId::Center).visible {
@@ -2266,6 +2284,7 @@ fn editor_empty_state_renders_when_empty_and_clears_when_file_opens(cx: &mut gpu
         }
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     // Verify all empty-state variants based on repo/project/branch state.
@@ -2352,7 +2371,9 @@ fn updates_ui_badge_and_settings_card_reflect_update_states(cx: &mut gpui::TestA
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let (app, cx) = cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    let (app, mut cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let sample_update = AvailableUpdate {
@@ -2528,7 +2549,9 @@ fn periodic_update_poll_retries_after_startup_failure_and_picks_up_new_release(
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let (app, cx) = cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    let (app, mut cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    let cx = &mut cx;
     cx.run_until_parked();
 
     // Start periodic polling while state is still Idle (simulating a failed silent startup check).
@@ -2631,8 +2654,9 @@ fn projects_panel_renders_pinned_section_above_projects_and_toggles_pin(
         custom_title: None,
     };
 
-    let (app, cx) =
+    let (app, mut cx) =
         cx.add_window_view(|window, cx| AeraApp::new_for_test(alpha_dir.clone(), window, cx));
+    let cx = &mut cx;
     cx.run_until_parked();
 
     app.update(cx, |app, cx| {
@@ -2833,12 +2857,13 @@ fn apply_repo_snapshot_preserves_collapsed_files_scroll_and_selection(
     };
 
     let snapshot1 = make_snapshot(false);
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.apply_repo_snapshot(snapshot1, cx);
         app.ensure_editor_panel_visible(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let editor = app.read_with(cx, |app, _| {
@@ -2959,13 +2984,14 @@ fn apply_file_updates_ignores_unrelated_clean_files_without_rebuilding_display_m
         multi_buffer: mb,
     };
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.apply_repo_snapshot(snapshot, cx);
         app.ensure_editor_panel_visible(cx);
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let editor = app.read_with(cx, |app, _| {
@@ -3143,13 +3169,14 @@ fn multi_file_expand_collapse_and_updates_preserve_scroll_selection_and_expanded
     .expect("modify zeta");
 
     let snapshot1 = crate::git::load_repo_snapshot(&dir);
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.set_repo_root(Some(dir.clone()));
         app.apply_repo_snapshot(snapshot1, cx);
         app.ensure_editor_panel_visible(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let editor = app.read_with(cx, |app, _| {
@@ -3387,7 +3414,7 @@ fn dragging_divider_rapidly_across_occluded_empty_editor_resizes_and_releases(
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.select_panel_content(PanelId::Left, PanelContent::Agent, cx);
         app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
@@ -3402,6 +3429,7 @@ fn dragging_divider_rapidly_across_occluded_empty_editor_resizes_and_releases(
         }
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.activate_window();
@@ -3497,13 +3525,14 @@ fn git_state_changed_and_reload_repo_sync_agent_store_branch_label(cx: &mut gpui
     run_git(&["commit", "-m", "initial"]);
     run_git(&["checkout", "-b", "perf/render-cache-and-acp-fixes"]);
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(canonical_dir.clone(), window, cx);
         app.repo_root = Some(canonical_dir.clone());
         let meta = crate::git::load_branch_metadata(&canonical_dir);
         app.apply_branch_metadata(meta, cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     assert_eq!(
@@ -3591,7 +3620,9 @@ fn toggling_agent_chat_smooth_scroll_updates_store_and_open_sessions(
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let (app, cx) = cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    let (app, mut cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(dir.clone(), window, cx));
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let session_id = app.update_in(cx, |app, window, cx| {
@@ -3689,13 +3720,14 @@ fn agent_store_project_selection_updates_launch_target_without_changing_app_proj
     run_git(&canonical_two, &["add", "README.md"]);
     run_git(&canonical_two, &["commit", "-m", "init"]);
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(canonical_one.clone(), window, cx);
         app.open_project(canonical_one.clone(), cx);
         app.open_project(canonical_two.clone(), cx);
         app.open_project(canonical_one.clone(), cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let one_key = canonical_one.to_string_lossy().to_string();
@@ -3770,13 +3802,14 @@ fn projects_panel_groups_sessions_paginates_and_opens_target_project(
     let one_key = canonical_one.to_string_lossy().to_string();
     let two_key = canonical_two.to_string_lossy().to_string();
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(canonical_one.clone(), window, cx);
         app.open_project(canonical_two.clone(), cx);
         app.open_project(canonical_one.clone(), cx);
         app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let running_two_id = cx.update(|window, cx| {
@@ -3899,7 +3932,7 @@ fn projects_panel_opens_session_in_last_focused_agent_panel(cx: &mut gpui::TestA
     std::fs::create_dir_all(&base).expect("base dir");
     let canonical = aera_ui::canonicalize_path(&base).unwrap_or_else(|_| base.clone());
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(canonical.clone(), window, cx);
         app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
         app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
@@ -3907,6 +3940,7 @@ fn projects_panel_opens_session_in_last_focused_agent_panel(cx: &mut gpui::TestA
         app.last_focused_agent_panel = None;
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let (sess_one, sess_two) = cx.update(|window, cx| {
@@ -4045,8 +4079,9 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
     let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
     let deleted_ref = Arc::clone(&deleted_ids);
 
-    let (app, cx) =
+    let (app, mut cx) =
         cx.add_window_view(|window, cx| AeraApp::new_for_test(repo.clone(), window, cx));
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let (running_sid, running_copy_id) = cx.update(|window, cx| {
@@ -4141,7 +4176,7 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
 
     // Escape closes the context menu cleanly.
     cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert!(
         cx.debug_bounds("project-session-context-menu-card")
             .is_none()
@@ -4150,30 +4185,31 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
     // Re-open on running session -> Copy Session ID writes ID to clipboard.
     cx.simulate_mouse_down(right_pt, gpui::MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(right_pt, gpui::MouseButton::Right, Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let copy_bounds = cx
         .debug_bounds("project-ctx-copy-session-id")
         .expect("copy session id bounds");
     cx.simulate_click(copy_bounds.center(), Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert!(
         cx.debug_bounds("project-session-context-menu-card")
             .is_none()
     );
     assert_eq!(
-        cx.read_from_clipboard().and_then(|item| item.text()),
+        cx.read(|app| app.read_clipboard(gpui::ClipboardKind::Standard))
+            .and_then(|item| item.text()),
         Some(running_copy_id)
     );
 
     // Re-open on running session -> Close Session closes it from AgentSessionStore.
     cx.simulate_mouse_down(right_pt, gpui::MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(right_pt, gpui::MouseButton::Right, Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let close_bounds = cx
         .debug_bounds("project-ctx-close-session")
         .expect("close session bounds");
     cx.simulate_click(close_bounds.center(), Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     app.read_with(cx, |app, cx| {
         assert!(app.agent_store.read(cx).get(running_sid).is_none());
     });
@@ -4188,12 +4224,12 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
     );
     cx.simulate_mouse_down(saved_pt, gpui::MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(saved_pt, gpui::MouseButton::Right, Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let delete_bounds = cx
         .debug_bounds("project-ctx-delete-saved-session")
         .expect("delete saved session bounds");
     cx.simulate_click(delete_bounds.center(), Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     assert_eq!(
         *deleted_ids.lock().expect("lock deleted"),
@@ -4230,8 +4266,9 @@ fn projects_panel_session_context_menu_renames_running_and_saved_sessions(
     let renamed_calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let renamed_ref = Arc::clone(&renamed_calls);
 
-    let (app, cx) =
+    let (app, mut cx) =
         cx.add_window_view(|window, cx| AeraApp::new_for_test(repo.clone(), window, cx));
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let (running_sid, initial_title) = cx.update(|window, cx| {
@@ -4355,18 +4392,18 @@ fn projects_panel_session_context_menu_renames_running_and_saved_sessions(
     // 3. Right-click running session -> Rename Session -> focus out commits.
     cx.simulate_mouse_down(running_pt, gpui::MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(running_pt, gpui::MouseButton::Right, Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let rename_btn = cx
         .debug_bounds("project-ctx-rename-session")
         .expect("rename menu item bounds");
     cx.simulate_click(rename_btn.center(), Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.simulate_keystrokes("shift-r e f a c t o r space a u t h");
     cx.update(|window, cx| {
         let focus = app.read(cx).focus_handle.clone();
         window.focus(&focus, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     app.read_with(cx, |app, cx| {
         assert!(app.projects_panel.renaming_target.is_none());
         let sess = app.agent_store.read(cx).get(running_sid).expect("running");
@@ -4436,8 +4473,9 @@ fn projects_panel_context_menu_removes_local_and_remote_projects(cx: &mut gpui::
     let canonical_local = aera_ui::canonicalize_path(&local_dir).unwrap_or(local_dir);
     let local_key = canonical_local.to_string_lossy().to_string();
 
-    let (app, cx) =
+    let (app, mut cx) =
         cx.add_window_view(|window, cx| AeraApp::new_for_test(canonical_local.clone(), window, cx));
+    let cx = &mut cx;
     cx.update(|_window, cx| {
         app.update(cx, |app, cx| {
             app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
@@ -4568,8 +4606,9 @@ fn projects_popover_recent_row_context_menu_and_nested_escape(cx: &mut gpui::Tes
     let canonical_local = aera_ui::canonicalize_path(&local_dir).unwrap_or(local_dir);
     let local_key = canonical_local.to_string_lossy().to_string();
 
-    let (app, cx) =
+    let (app, mut cx) =
         cx.add_window_view(|window, cx| AeraApp::new_for_test(canonical_local.clone(), window, cx));
+    let cx = &mut cx;
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
@@ -4658,11 +4697,12 @@ fn empty_panel_close_button_hides_panel_and_aligns_with_content_close(
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.select_panel_content(PanelId::Right, PanelContent::Files, cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -4734,7 +4774,7 @@ fn remote_clean_file_reload_preserves_diff_baseline_when_sha_matches(
     let saved_sha = [0x22_u8; 32];
     let external_sha = [0x33_u8; 32];
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.set_repo_root(None);
         let buf = Buffer::from_disk_text(Arc::from("readme.md"), "line one\n".into(), None, None);
@@ -4756,6 +4796,7 @@ fn remote_clean_file_reload_preserves_diff_baseline_when_sha_matches(
         app.toggle_editing_lock(cx);
         app
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let editor = app.read_with(cx, |app, _| {
@@ -4885,8 +4926,9 @@ fn toggle_center_panel_shortcut_restores_focus_so_it_reopens(cx: &mut gpui::Test
     std::fs::create_dir_all(&dir).expect("dir");
     let canonical = aera_ui::canonicalize_path(&dir).unwrap_or_else(|_| dir.clone());
 
-    let (app, cx) =
+    let (app, mut cx) =
         cx.add_window_view(|window, cx| AeraApp::new_for_test(canonical.clone(), window, cx));
+    let cx = &mut cx;
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
@@ -4942,7 +4984,7 @@ fn branch_popover_rows_preserve_height_and_scroll_at_200_percent_zoom(
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.settings.ui_zoom = 2.0;
         window.set_rem_size(gpui::px(aera_ui::DEFAULT_REM_SIZE * 2.0));
@@ -4959,6 +5001,7 @@ fn branch_popover_rows_preserve_height_and_scroll_at_200_percent_zoom(
         app.branch_popover.open = true;
         app
     });
+    let cx = &mut cx;
 
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -4993,7 +5036,7 @@ fn markdown_preview_inline_quote_end_to_end(cx: &mut gpui::TestAppContext) {
     let md_file = dir.join("SPEC.md");
     std::fs::write(&md_file, "# Spec\n\nAlpha target phrase beta.\n").expect("write md");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.select_panel_content(PanelId::Left, PanelContent::Agent, cx);
         if !app.workspace.panel(PanelId::Left).visible {
@@ -5013,6 +5056,7 @@ fn markdown_preview_inline_quote_end_to_end(cx: &mut gpui::TestAppContext) {
         );
         app
     });
+    let cx = &mut cx;
 
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -5120,7 +5164,7 @@ fn global_search_inline_quote_end_to_end(cx: &mut gpui::TestAppContext) {
     )
     .expect("write file");
 
-    let (app, cx) = cx.add_window_view(|window, cx| {
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
         let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
         app.select_panel_content(PanelId::Left, PanelContent::Agent, cx);
         if !app.workspace.panel(PanelId::Left).visible {
@@ -5139,6 +5183,7 @@ fn global_search_inline_quote_end_to_end(cx: &mut gpui::TestAppContext) {
         app.open_global_search(PanelId::Right, window, cx);
         app
     });
+    let cx = &mut cx;
 
     app.update(cx, |app, cx| {
         if let Some(gs) = app.slots[PanelId::Right.index()].global_search.as_mut() {

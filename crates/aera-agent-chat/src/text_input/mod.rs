@@ -251,7 +251,7 @@ impl PromptInput {
                 continue;
             };
             let format = image_format_from_mime_and_bytes(&persisted.data.mime_type, &bytes);
-            let mime_type = canonical_mime_for_format(format, &persisted.data.mime_type);
+            let mime_type = canonical_mime_for_format(&format, &persisted.data.mime_type);
             let (width, height) = persisted
                 .size
                 .filter(|(w, h)| *w > 0 && *h > 0)
@@ -1306,7 +1306,7 @@ impl PromptInput {
     }
 
     fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
+        let Some(item) = cx.read_clipboard(gpui::ClipboardKind::Standard) else {
             return;
         };
         for entry in item.entries() {
@@ -1314,7 +1314,7 @@ impl PromptInput {
                 ClipboardEntry::Image(img) => {
                     let bytes = img.bytes().to_vec();
                     let format = img.format();
-                    let mime = canonical_mime_for_format(format, "image/png");
+                    let mime = canonical_mime_for_format(&format, "image/png");
                     let is_fast_small = bytes.len() <= INLINE_IMAGE_MAX_BYTES
                         && image::ImageReader::new(std::io::Cursor::new(&bytes))
                             .with_guessed_format()
@@ -1365,7 +1365,10 @@ impl PromptInput {
     }
 
     fn paste_plain_text_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(text) = cx
+            .read_clipboard(gpui::ClipboardKind::Standard)
+            .and_then(|item| item.text())
+        else {
             return;
         };
         let normalized = normalize_line_endings(&text);
@@ -1409,7 +1412,10 @@ impl PromptInput {
             return;
         }
         if !slice.contains(INLINE_IMAGE_MARKER) {
-            cx.write_to_clipboard(ClipboardItem::new_string(slice.to_string()));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(slice.to_string()),
+            );
             return;
         }
         if slice.split(INLINE_IMAGE_MARKER).all(str::is_empty) {
@@ -1419,7 +1425,10 @@ impl PromptInput {
         for chunk in slice.split(INLINE_IMAGE_MARKER) {
             out.push_str(chunk);
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(out));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string(out),
+        );
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -1504,7 +1513,7 @@ impl PromptInput {
         let hover_bg = theme.hover;
         let can_cut = !self.core.selected_range.is_empty();
         let can_copy = self.has_copyable_selection();
-        let clipboard = cx.read_from_clipboard();
+        let clipboard = cx.read_clipboard(gpui::ClipboardKind::Standard);
         let can_paste = clipboard
             .as_ref()
             .is_some_and(|item| !item.entries().is_empty());
@@ -2174,7 +2183,7 @@ mod tests {
         NormalizedInlineImage {
             bytes: sample_png_bytes(w, h),
             mime_type: SharedString::new_static("image/png"),
-            format: ImageFormat::Png,
+            format: ImageFormat::PNG,
             width: w,
             height: h,
         }
@@ -2183,7 +2192,8 @@ mod tests {
     #[gpui::test]
     fn prompt_input_image_cache_evicts_on_remove_clear_and_release(cx: &mut gpui::TestAppContext) {
         cx.update(bind_keys);
-        let (input, window_cx) = cx.add_window_view(|_, cx| PromptInput::new("Message...", cx));
+        let (input, mut window_cx) = cx.add_window_view(|_, cx| PromptInput::new("Message...", cx));
+        let window_cx = &mut window_cx;
         let cache_handle = window_cx.read_entity(&input, |p, _| Rc::clone(&p.image_cache));
 
         window_cx.update(|window, cx| {

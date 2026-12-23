@@ -1970,7 +1970,7 @@ fn tab_rename_double_click_focuses_and_handles_arrow_keys(cx: &mut TestAppContex
 
     cx.update(crate::init);
 
-    let (host, cx) = cx.add_window_view(|_, cx| {
+    let (host, mut cx) = cx.add_window_view(|_, cx| {
         let panel = cx.new(|cx| {
             let mut p = TerminalPanel::new_headless(
                 PathBuf::from("/tmp/aera-rust"),
@@ -1983,6 +1983,7 @@ fn tab_rename_double_click_focuses_and_handles_arrow_keys(cx: &mut TestAppContex
         cx.observe(&panel, |_, _, cx| cx.notify()).detach();
         HostView { panel }
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     let panel = host.read_with(cx, |h, _| h.panel.clone());
@@ -2084,9 +2085,10 @@ fn remote_command_override_locks_interactive_mode_and_focuses_new_tab(cx: &mut T
 
     cx.update(crate::init);
 
-    let (panel, cx) = cx.add_window_view(|_, cx| {
+    let (panel, mut cx) = cx.add_window_view(|_, cx| {
         TerminalPanel::new_headless(PathBuf::from("/tmp"), TerminalTheme::default(), cx)
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     assert_eq!(
@@ -2256,9 +2258,10 @@ fn remote_pty_connector_adopts_existing_and_distinguishes_close_kill_from_drop_d
         ..TerminalOptions::default()
     };
 
-    let (panel, cx) = cx.add_window_view(|_, cx| {
+    let (panel, mut cx) = cx.add_window_view(|_, cx| {
         TerminalPanel::new_with_options(PathBuf::from("/tmp"), TerminalTheme::default(), opts, cx)
     });
+    let cx = &mut cx;
     cx.run_until_parked();
 
     // Deferred initial spawn must not have opened a shell yet.
@@ -2367,7 +2370,8 @@ fn non_macos_block_view_ctrl_c_copies_or_clears_and_ctrl_shift_f_propagates(
         // Idle + active selection: Ctrl+C copies selection without clearing input.
         assert!(view.handle_key_down(&ctrl_c, &mut session, cx));
         assert_eq!(
-            cx.read_from_clipboard().and_then(|c| c.text()),
+            cx.read_clipboard(gpui::ClipboardKind::Standard)
+                .and_then(|c| c.text()),
             Some("hello".to_owned())
         );
         assert_eq!(view.input_text, "echo hello");

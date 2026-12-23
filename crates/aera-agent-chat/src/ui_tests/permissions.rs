@@ -1,4 +1,4 @@
-use gpui::{TestAppContext, px};
+use gpui::{TestAppContext, TestBackgroundExecutorExt as _, px};
 
 use crate::chat_view::{ChatView, bind_chat_keys};
 use crate::text_input;
@@ -57,7 +57,8 @@ fn test_permission_card_layout_and_cancellation(cx: &mut TestAppContext) {
 
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
 
     let composer_ix = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -138,7 +139,7 @@ fn test_permission_card_reduces_preceding_agent_row_gap(cx: &mut TestAppContext)
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.model.items.clear();
         v.model.items.push(
@@ -147,6 +148,7 @@ fn test_permission_card_reduces_preceding_agent_row_gap(cx: &mut TestAppContext)
         v.list_state.reset(v.model.items.len() + 1);
         v
     });
+    let cx = &mut cx;
 
     let without_perm_h = cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -214,13 +216,14 @@ fn test_agent_attention_events_for_turn_finish_queue_error_and_permission(cx: &m
     cx.update(bind_chat_keys);
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v.model.is_streaming = true;
         v
     });
+    let cx = &mut cx;
 
     assert!(
         !view.read_with(cx, |v, _| v.notifications_enabled),
@@ -350,7 +353,8 @@ fn test_agent_session_store_forwards_attention_events(cx: &mut TestAppContext) {
     cx.update(crate::init);
 
     let store = cx.new(AgentSessionStore::new);
-    let (_panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let (_panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
     let events: Rc<RefCell<Vec<(AgentAttentionReason, bool)>>> = Rc::new(RefCell::new(Vec::new()));
     let events_sub = events.clone();
 

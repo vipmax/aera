@@ -115,12 +115,13 @@ fn compact_tool_row_click_toggles_expand_and_review_chip_emits_diffs(
     cx.update(bind_chat_keys);
 
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
         let mut v = ChatView::new(window, cx);
         v.acp.cmd_tx = Some(cmd_tx);
         v.acp.is_acp = true;
         v
     });
+    let cx = &mut cx;
 
     let reviews: Rc<RefCell<Vec<ReviewDiffsRequested>>> = Rc::new(RefCell::new(Vec::new()));
     let reviews_cb = reviews.clone();
@@ -284,7 +285,7 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
     let (cmd_tx, _cmd_rx) = async_channel::unbounded();
     let renders = Rc::new(Cell::new(0usize));
     let renders_host = Rc::clone(&renders);
-    let (host, cx) = cx.add_window_view(|window, cx| {
+    let (host, mut cx) = cx.add_window_view(|window, cx| {
         let chat = cx.new(|cx| {
             let mut v = ChatView::new(window, cx);
             v.acp.cmd_tx = Some(cmd_tx);
@@ -296,6 +297,7 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
             renders: renders_host,
         }
     });
+    let cx = &mut cx;
 
     let row_bounds = cx.update(|window, cx| {
         let view = host.read(cx).chat.clone();
@@ -370,14 +372,20 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
         (v.row_bounds(ix).expect("tool row bounds"), tool_id, user_id)
     });
     let (row_bounds, tool_id, user_id) = row_bounds;
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let mid_pt = gpui::point(row_bounds.center().x, row_bounds.center().y);
+    let mid_pt_2 = gpui::point(row_bounds.center().x + px(4.), row_bounds.center().y);
     let review_pt = gpui::point(
         row_bounds.right() - px(18. + 12. + 2. + 12.),
         row_bounds.center().y,
     );
     let review_pt_inside = gpui::point(review_pt.x + px(2.), review_pt.y);
+
+    // Move pointer into the window once so GPUI's initial window-hover refresh completes
+    // before measuring per-move redraws.
+    cx.simulate_mouse_move(mid_pt, None, gpui::Modifiers::default());
+    cx.run_until_parked_with_frame();
 
     // Moving outside the review chip should not trigger a refresh.
     let before_outside = renders.get();
@@ -390,8 +398,8 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
         );
         (chat.render_count.get(), ur)
     });
-    cx.simulate_mouse_move(mid_pt, None, gpui::Modifiers::default());
-    cx.run_until_parked();
+    cx.simulate_mouse_move(mid_pt_2, None, gpui::Modifiers::default());
+    cx.run_until_parked_with_frame();
     assert_eq!(
         renders.get(),
         before_outside,
@@ -410,7 +418,7 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
     // Entering the `+N -M` review chip must trigger an immediate refresh on ChatView only.
     let chat_renders_enter = cx.update(|_, cx| host.read(cx).chat.read(cx).render_count.get());
     cx.simulate_mouse_move(review_pt, None, gpui::Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.update(|_, cx| {
         let chat = host.read(cx).chat.read(cx);
         assert!(
@@ -429,7 +437,7 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
     let before_inside = renders.get();
     let chat_renders_inside = cx.update(|_, cx| host.read(cx).chat.read(cx).render_count.get());
     cx.simulate_mouse_move(review_pt_inside, None, gpui::Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         renders.get(),
         before_inside,
@@ -444,7 +452,7 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
     // Leaving the review chip must trigger an immediate refresh to clear hover state.
     let chat_renders_leave = cx.update(|_, cx| host.read(cx).chat.read(cx).render_count.get());
     cx.simulate_mouse_move(mid_pt, None, gpui::Modifiers::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.update(|_, cx| {
         let chat = host.read(cx).chat.read(cx);
         assert!(
@@ -471,7 +479,8 @@ fn compact_tool_row_falls_back_to_detail_when_persisted_search_title_is_empty(
     cx.update(text_input::bind_keys);
     cx.update(bind_chat_keys);
 
-    let (view, cx) = cx.add_window_view(ChatView::new);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
     let item_id = cx.update(|window, cx| {
         let id = view.update(cx, |v, _cx| {
             let mut item = ChatBlockItem::tool_call(

@@ -544,7 +544,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         view.update(cx, |v, cx| {
             let b1 = make_text_block(100, crate::model::TextKind::Paragraph, "first alpha match");
@@ -590,7 +591,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         view.update(cx, |v, cx| {
             let mut items = Vec::new();
@@ -657,8 +659,10 @@ mod tests {
         // Simulate multiple 530ms cursor blink ticks and explicit input notify:
         // current match MUST NOT snap back to 0!
         for _ in 0..3 {
-            cx.background_executor
-                .advance_clock(Duration::from_millis(600));
+            gpui::TestBackgroundExecutorExt::advance_clock(
+                cx.background_executor(),
+                Duration::from_millis(600),
+            );
             view.update(cx, |v, cx| {
                 v.search.input.update(cx, |_, cx| cx.notify());
             });
@@ -695,7 +699,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         // 1. Tall code block (~1800px tall) with needle at top and bottom.
         let mut lines = Vec::new();
@@ -870,7 +875,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         // Start pinned at bottom so items 35..39 get measured.
         view.update(cx, |v, cx| {
@@ -935,7 +941,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         // 30 items, pinned at bottom. Item 4 (immediately above target item 5) is a tall ~1250px
         // unmeasured code block (> viewport height): when revealing item 5 and scrolling -38px
@@ -998,7 +1005,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         // Tall unmeasured items above item 15, and item 15 is a 1200px code block with needle at top.
         view.update(cx, |v, cx| {
@@ -1056,7 +1064,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         view.update(cx, |v, cx| {
             let mut items = Vec::new();
@@ -1167,7 +1176,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         // Tall item near top of bottom-pinned viewport: top match is offscreen above vp.top(),
         // bottom item match is visible inside viewport.
@@ -1255,7 +1265,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         view.update(cx, |v, cx| {
             let mut items = Vec::new();
@@ -1399,7 +1410,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         // Start as a short chat (`is_top_aligned == true`) with 2 matches.
         view.update(cx, |v, cx| {
@@ -1503,7 +1515,8 @@ mod tests {
 
         cx.update(bind_keys);
         cx.update(bind_chat_keys);
-        let (view, cx) = cx.add_window_view(ChatView::new);
+        let (view, mut cx) = cx.add_window_view(ChatView::new);
+        let cx = &mut cx;
 
         view.update(cx, |v, cx| {
             let mut items = Vec::new();

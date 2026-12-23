@@ -478,6 +478,8 @@ impl MultiBufferElement {
     pub(super) fn register_scroll_handler(
         &self,
         hitbox: &Hitbox,
+        viewport_w: f64,
+        viewport_h: f64,
         max_scroll: f64,
         max_scroll_x: f64,
         window: &mut Window,
@@ -497,6 +499,9 @@ impl MultiBufferElement {
                         f64::from(pt.x * line_height * 3.0),
                         f64::from(pt.y * line_height * 3.0),
                     ),
+                    ScrollDelta::Pages(pt) => {
+                        (f64::from(pt.x) * viewport_w, f64::from(pt.y) * viewport_h)
+                    }
                 };
 
                 if !delta_x.is_finite() {

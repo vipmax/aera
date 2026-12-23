@@ -200,22 +200,27 @@ impl MultiBufferView {
             }
             SearchCommand::Copy => {
                 if let Some(r) = self.search.selection_range() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        self.search.query[r].to_string(),
-                    ));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(self.search.query[r].to_string()),
+                    );
                 }
             }
             SearchCommand::Cut => {
                 if let Some(r) = self.search.selection_range() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        self.search.query[r].to_string(),
-                    ));
+                    cx.write_clipboard(
+                        gpui::ClipboardKind::Standard,
+                        ClipboardItem::new_string(self.search.query[r].to_string()),
+                    );
                     self.search.replace_selection_or_insert("");
                     text_changed = true;
                 }
             }
             SearchCommand::Paste => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                if let Some(text) = cx
+                    .read_clipboard(gpui::ClipboardKind::Standard)
+                    .and_then(|c| c.text())
+                {
                     let clean: String = text.chars().filter(|&c| c != '\n' && c != '\r').collect();
                     if !clean.is_empty() {
                         self.search.replace_selection_or_insert(&clean);

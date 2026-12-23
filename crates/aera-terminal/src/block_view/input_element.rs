@@ -269,6 +269,7 @@ impl<V: 'static> Element for TerminalInputElement<V> {
             let (mut dx, mut dy) = match event.delta {
                 ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
                 ScrollDelta::Lines(pt) => (pt.x * 24.0, pt.y * metrics.line_h * 2.0),
+                ScrollDelta::Pages(pt) => (pt.x * vp_w, pt.y * vp_h),
             };
             if !dx.is_finite() {
                 dx = 0.0;

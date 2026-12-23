@@ -204,7 +204,7 @@ impl AvatarEditDraft {
                 .is_ok()
             {
                 self.preview_image =
-                    Some(Arc::new(Image::from_bytes(ImageFormat::Png, out.clone())));
+                    Some(Arc::new(Image::from_bytes(ImageFormat::PNG, out.clone())));
                 self.bytes = out;
                 self.flipped = !self.flipped;
                 self.offset_x = -self.offset_x;
@@ -276,10 +276,10 @@ pub(crate) fn resolve_agent_avatar_path<'a>(
 pub(crate) fn image_format_for_path(path: &Path) -> ImageFormat {
     match path.extension().and_then(|s| s.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => {
-            ImageFormat::Jpeg
+            ImageFormat::JPEG
         }
-        Some(ext) if ext.eq_ignore_ascii_case("webp") => ImageFormat::Webp,
-        _ => ImageFormat::Png,
+        Some(ext) if ext.eq_ignore_ascii_case("webp") => ImageFormat::WEBP,
+        _ => ImageFormat::PNG,
     }
 }
 
@@ -323,14 +323,14 @@ fn decode_dimensions_and_gpui_image(bytes: &[u8]) -> (u32, u32, Arc<Image>) {
             return (
                 w,
                 h,
-                Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)),
+                Arc::new(Image::from_bytes(ImageFormat::PNG, png_bytes)),
             );
         }
     }
     (
         256,
         256,
-        Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())),
+        Arc::new(Image::from_bytes(ImageFormat::PNG, bytes.to_vec())),
     )
 }
 
@@ -575,7 +575,7 @@ impl ChatView {
                 self.avatars.user_avatar_bytes = None;
             } else {
                 self.avatars.user_avatar =
-                    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())));
+                    Some(Arc::new(Image::from_bytes(ImageFormat::PNG, bytes.clone())));
                 self.avatars.user_avatar_bytes = Some(Arc::new(bytes));
             }
         }
@@ -585,7 +585,7 @@ impl ChatView {
                 self.avatars.agent_avatar_bytes = None;
             } else {
                 self.avatars.agent_avatar =
-                    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())));
+                    Some(Arc::new(Image::from_bytes(ImageFormat::PNG, bytes.clone())));
                 self.avatars.agent_avatar_bytes = Some(Arc::new(bytes));
             }
         }
@@ -658,7 +658,7 @@ impl ChatView {
             let path = dir.join("user.png");
             if fs::write(&path, &png).is_ok() {
                 self.avatars.user_avatar =
-                    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.clone())));
+                    Some(Arc::new(Image::from_bytes(ImageFormat::PNG, png.clone())));
                 self.avatars.user_avatar_bytes = Some(Arc::new(png));
                 cx.emit(AvatarSettingsChanged::UserPath(
                     path.to_string_lossy().into_owned(),
@@ -732,7 +732,7 @@ impl ChatView {
             if fs::write(&path, &png).is_ok() {
                 if affects_this_chat {
                     self.avatars.agent_avatar =
-                        Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.clone())));
+                        Some(Arc::new(Image::from_bytes(ImageFormat::PNG, png.clone())));
                     self.avatars.agent_avatar_bytes = Some(Arc::new(png));
                 }
                 cx.emit(AvatarSettingsChanged::AgentPath {

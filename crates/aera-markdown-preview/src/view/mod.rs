@@ -782,7 +782,10 @@ impl MarkdownPreviewView {
 
     fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_clipboard(
+                gpui::ClipboardKind::Standard,
+                ClipboardItem::new_string(text),
+            );
         }
     }
 
@@ -1169,7 +1172,10 @@ impl MarkdownPreviewView {
     }
 
     fn copy_code_block(&mut self, block_id: usize, code: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string(code),
+        );
         self.copied_code_block = Some(block_id);
         self.copied_seq = self.copied_seq.wrapping_add(1);
         let seq = self.copied_seq;
@@ -2370,7 +2376,10 @@ impl MarkdownPreviewView {
                             .when(can_copy, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(text) = this.selected_text() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        cx.write_clipboard(
+                                            gpui::ClipboardKind::Standard,
+                                            ClipboardItem::new_string(text),
+                                        );
                                     }
                                     this.close_context_menu(cx);
                                 }))

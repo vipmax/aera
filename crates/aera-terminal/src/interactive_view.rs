@@ -627,7 +627,10 @@ pub fn copy_selection_to_clipboard(
     cx: &mut gpui::App,
 ) -> bool {
     if let Some(text) = state.selected_text(screen) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string(text),
+        );
         return true;
     }
     false
@@ -639,7 +642,7 @@ pub fn paste_from_clipboard(
     pty: &dyn InteractivePtyBackend,
     cx: &mut gpui::App,
 ) {
-    if let Some(item) = cx.read_from_clipboard()
+    if let Some(item) = cx.read_clipboard(gpui::ClipboardKind::Standard)
         && let Some(text) = item.text()
     {
         if screen.bracketed_paste {

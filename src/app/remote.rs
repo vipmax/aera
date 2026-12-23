@@ -1933,7 +1933,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
-        let (app, cx) = cx.add_window_view(|window, cx| {
+        let (app, mut cx) = cx.add_window_view(|window, cx| {
             let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
             app.remote_hosts.push(RemoteHostRecord {
                 id: "localhost".to_string(),
@@ -1950,6 +1950,7 @@ mod tests {
             app.sync_remote_host_labels(cx);
             app
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         app.update(cx, |app, _cx| {
@@ -2047,7 +2048,7 @@ mod tests {
 
         let long_error = "SSH connection to localhost failed: ssh master exited immediately (exit status: 255): ssh: connect to host localhost port 22: Connection refused".to_string();
 
-        let (app, cx) = cx.add_window_view(|window, cx| {
+        let (app, mut cx) = cx.add_window_view(|window, cx| {
             let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
             app.remote_hosts.push(RemoteHostRecord {
                 id: "localhost".to_string(),
@@ -2075,6 +2076,7 @@ mod tests {
             );
             app
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         let row_bounds = cx
@@ -2119,7 +2121,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
-        let (app, cx) = cx.add_window_view(|window, cx| {
+        let (app, mut cx) = cx.add_window_view(|window, cx| {
             let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
             app.remote_hosts.push(RemoteHostRecord {
                 id: "agy".to_string(),
@@ -2157,6 +2159,7 @@ mod tests {
             );
             app
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         app.update(cx, |app, cx| {
@@ -2280,7 +2283,7 @@ mod tests {
         std::fs::create_dir_all(&local_one).expect("local one");
         std::fs::create_dir_all(&local_two).expect("local two");
 
-        let (app, cx) = cx.add_window_view(|window, cx| {
+        let (app, mut cx) = cx.add_window_view(|window, cx| {
             let mut app = AeraApp::new_for_test(local_one.clone(), window, cx);
             app.remote_hosts.push(RemoteHostRecord {
                 id: "agy".to_string(),
@@ -2306,6 +2309,7 @@ mod tests {
             app.open_project(local_two.clone(), cx);
             app
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         // Opening the popover lands on `Recent` and lists both local and remote projects in MRU order.
@@ -2314,7 +2318,7 @@ mod tests {
                 app.toggle_project_popover(window, cx);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         app.read_with(cx, |app, _| {
             assert!(app.project_popover.open);
@@ -2333,7 +2337,7 @@ mod tests {
                 .recent_filter_input
                 .update(cx, |i, cx| i.set_value("flow", cx));
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("recent-project-row-0").is_some());
         assert!(cx.debug_bounds("recent-project-row-1").is_none());
 
@@ -2343,7 +2347,7 @@ mod tests {
                 app.switch_project_popover_tab(ProjectPopoverTab::Local, window, cx);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("recent-project-row-0").is_none());
 
         // Switching to `Remote` shows server management + path input (no recent rows).
@@ -2352,7 +2356,7 @@ mod tests {
                 app.switch_project_popover_tab(ProjectPopoverTab::Remote, window, cx);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("remote-host-row-0").is_some());
         assert!(cx.debug_bounds("recent-project-row-0").is_none());
 
@@ -2437,12 +2441,13 @@ mod tests {
         std::fs::create_dir_all(&dir_a).expect("mkdir a");
         std::fs::create_dir_all(&dir_b).expect("mkdir b");
 
-        let (app, cx) = cx.add_window_view(|window, cx| {
+        let (app, mut cx) = cx.add_window_view(|window, cx| {
             let mut app = AeraApp::new_for_test(dir_a.clone(), window, cx);
             app.disable_terminal_pty = true;
             app.select_panel_content(PanelId::Right, PanelContent::Terminal, cx);
             app
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         // Record the exact terminal EntityId for project A and add a custom tab title.
@@ -2639,7 +2644,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
 
-        let (app, cx) = cx.add_window_view(|window, cx| {
+        let (app, mut cx) = cx.add_window_view(|window, cx| {
             let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
             app.remote_hosts
                 .push(test_remote_host("ssh-alpha", "alpha", "alpha"));
@@ -2647,6 +2652,7 @@ mod tests {
                 .push(test_remote_host("ssh-beta", "beta", "beta"));
             app
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         // Mixed list with >8 unadded hosts keeps all unadded hosts and hides already-added ones.
