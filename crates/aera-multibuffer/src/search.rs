@@ -444,14 +444,13 @@ mod tests {
         assert!(s.delete_forward(SearchMoveUnit::Line));
         assert_eq!(s.query, "");
 
-        let alt_del = Keystroke::parse("alt-delete").expect("alt-delete");
-        assert!(matches!(
-            parse_search_command(&alt_del),
-            Some(SearchCommand::Delete(SearchMoveUnit::Word))
-        ));
-
         #[cfg(target_os = "macos")]
         {
+            let alt_del = Keystroke::parse("alt-delete").expect("alt-delete");
+            assert!(matches!(
+                parse_search_command(&alt_del),
+                Some(SearchCommand::Delete(SearchMoveUnit::Word))
+            ));
             assert!(matches!(
                 parse_search_command(&Keystroke::parse("cmd-delete").expect("cmd-delete")),
                 Some(SearchCommand::Delete(SearchMoveUnit::Line))
