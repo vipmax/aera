@@ -66,24 +66,21 @@ jobs:
     name: Build macOS (arm64)
     needs: meta
     if: needs.meta.outputs.should_release == 'true'
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v7
+
+      - name: Configure local Cargo target dir
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE%/*}/_cargo_target" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: dist-macos-arm64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - uses: taiki-e/install-action@just
-
       - name: Package macOS Apple Silicon (arm64)
-        run: just package dist - aarch64-apple-darwin
+        run: |
+          rm -rf dist
+          just package dist - aarch64-apple-darwin
 
       - name: Build aera-remote daemon (macOS arm64)
         run: just build-remote aarch64-apple-darwin dist
@@ -102,24 +99,21 @@ jobs:
     name: Build macOS (x86_64)
     needs: meta
     if: needs.meta.outputs.should_release == 'true'
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v7
+
+      - name: Configure local Cargo target dir
+        run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE%/*}/_cargo_target" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: dist-macos-x86_64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - uses: taiki-e/install-action@just
-
       - name: Package macOS Intel (x86_64)
-        run: just package dist - x86_64-apple-darwin
+        run: |
+          rm -rf dist
+          just package dist - x86_64-apple-darwin
 
       - name: Build aera-remote daemon (macOS x86_64)
         run: just build-remote x86_64-apple-darwin dist
