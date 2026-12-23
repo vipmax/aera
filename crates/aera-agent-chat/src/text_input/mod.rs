@@ -10,9 +10,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub use aera_ui::text_input::{
-    Backspace, Copy, Cut, Delete, DeleteToLineStart, DeleteToNextWord, DeleteToPrevWord, Down, End,
-    Home, Left, MoveToNextWord, MoveToPrevWord, Newline, Paste, Redo, Right, SelectAll, SelectLeft,
-    SelectRight, SelectToNextWord, SelectToPrevWord, Submit, SubmitPrompt, Undo, Up,
+    Backspace, Copy, Cut, Delete, DeleteToLineEnd, DeleteToLineStart, DeleteToNextWord,
+    DeleteToPrevWord, Down, End, Home, Left, MoveToDocEnd, MoveToDocStart, MoveToLineEnd,
+    MoveToLineStart, MoveToNextWord, MoveToPrevWord, Newline, Paste, Redo, Right, SelectAll,
+    SelectDown, SelectLeft, SelectRight, SelectToDocEnd, SelectToDocStart, SelectToLineEnd,
+    SelectToLineStart, SelectToNextWord, SelectToPrevWord, SelectUp, Submit, SubmitPrompt, Undo,
+    Up,
 };
 use aera_ui::text_input::{
     CaretBlinkState, TextEditCore, TextSelectionMode,
@@ -978,7 +981,25 @@ impl PromptInput {
         self.move_to(target, cx);
     }
 
-    fn up(&mut self, _: &Up, _window: &mut Window, cx: &mut Context<Self>) {
+    fn move_to_line_start(&mut self, _: &MoveToLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        let start = self.core.line_bounds_at(self.core.cursor_offset()).start;
+        self.move_to(start, cx);
+    }
+
+    fn move_to_line_end(&mut self, _: &MoveToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        let end = self.core.line_bounds_at(self.core.cursor_offset()).end;
+        self.move_to(end, cx);
+    }
+
+    fn move_to_doc_start(&mut self, _: &MoveToDocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, cx);
+    }
+
+    fn move_to_doc_end(&mut self, _: &MoveToDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.core.content.len(), cx);
+    }
+
+    fn up_target(&self) -> usize {
         let line_height = self.effective_line_height();
         let cur = self.core.cursor_offset();
         if let Some((cur_x, cur_y)) =
@@ -1000,24 +1021,21 @@ impl PromptInput {
                     };
                     target_y = (prev.bounds.bottom() - prev_lh * 0.5).max(prev.bounds.top());
                 } else if self.segment_layouts[0].range.start > 0 {
-                    let prev = self.core.prev_boundary(self.segment_layouts[0].range.start);
-                    self.move_to(prev, cx);
-                    return;
+                    return self.core.prev_boundary(self.segment_layouts[0].range.start);
                 }
             }
-            let next = index_for_segment_mouse_position(
+            index_for_segment_mouse_position(
                 &self.core.content,
                 &self.segment_layouts,
                 point(cur_x, target_y),
                 line_height,
-            );
-            self.move_to(next, cx);
+            )
         } else {
-            self.move_to(0, cx);
+            0
         }
     }
 
-    fn down(&mut self, _: &Down, _window: &mut Window, cx: &mut Context<Self>) {
+    fn down_target(&self) -> usize {
         let line_height = self.effective_line_height();
         let cur = self.core.cursor_offset();
         if let Some((cur_x, cur_y)) =
@@ -1040,23 +1058,30 @@ impl PromptInput {
                     target_y =
                         (next_seg.bounds.top() + next_lh * 0.5).min(next_seg.bounds.bottom());
                 } else if self.segment_layouts[seg_ix].range.end < self.core.content.len() {
-                    let next = self
+                    return self
                         .core
                         .next_boundary(self.segment_layouts[seg_ix].range.end);
-                    self.move_to(next, cx);
-                    return;
                 }
             }
-            let next = index_for_segment_mouse_position(
+            index_for_segment_mouse_position(
                 &self.core.content,
                 &self.segment_layouts,
                 point(cur_x, target_y),
                 line_height,
-            );
-            self.move_to(next, cx);
+            )
         } else {
-            self.move_to(self.core.content.len(), cx);
+            self.core.content.len()
         }
+    }
+
+    fn up(&mut self, _: &Up, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.up_target();
+        self.move_to(next, cx);
+    }
+
+    fn down(&mut self, _: &Down, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.down_target();
+        self.move_to(next, cx);
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -1066,6 +1091,16 @@ impl PromptInput {
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
         let next = self.core.next_boundary(self.core.cursor_offset());
+        self.select_to(next, cx);
+    }
+
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        let next = self.up_target();
+        self.select_to(next, cx);
+    }
+
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        let next = self.down_target();
         self.select_to(next, cx);
     }
 
@@ -1091,6 +1126,34 @@ impl PromptInput {
             .core
             .next_word_boundary(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER));
         self.select_to(next, cx);
+    }
+
+    fn select_to_line_start(
+        &mut self,
+        _: &SelectToLineStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = self.core.line_bounds_at(self.core.cursor_offset()).start;
+        self.select_to(start, cx);
+    }
+
+    fn select_to_line_end(&mut self, _: &SelectToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        let end = self.core.line_bounds_at(self.core.cursor_offset()).end;
+        self.select_to(end, cx);
+    }
+
+    fn select_to_doc_start(
+        &mut self,
+        _: &SelectToDocStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(0, cx);
+    }
+
+    fn select_to_doc_end(&mut self, _: &SelectToDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.core.content.len(), cx);
     }
 
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
@@ -1186,6 +1249,28 @@ impl PromptInput {
                 line_start
             } else {
                 self.core.prev_boundary(cursor)
+            };
+            self.select_to(target, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_to_line_end(
+        &mut self,
+        _: &DeleteToLineEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core.selected_range.is_empty() {
+            let cursor = self.core.cursor_offset();
+            if cursor >= self.core.content.len() {
+                return;
+            }
+            let line_end = self.core.line_bounds_at(cursor).end;
+            let target = if line_end > cursor {
+                line_end
+            } else {
+                self.core.next_boundary(cursor)
             };
             self.select_to(target, cx);
         }
@@ -1765,16 +1850,27 @@ impl Render for PromptInput {
             .on_action(cx.listener(Self::delete_to_prev_word))
             .on_action(cx.listener(Self::delete_to_next_word))
             .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::delete_to_line_end))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::move_to_prev_word))
             .on_action(cx.listener(Self::move_to_next_word))
+            .on_action(cx.listener(Self::move_to_line_start))
+            .on_action(cx.listener(Self::move_to_line_end))
+            .on_action(cx.listener(Self::move_to_doc_start))
+            .on_action(cx.listener(Self::move_to_doc_end))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
             .on_action(cx.listener(Self::select_to_prev_word))
             .on_action(cx.listener(Self::select_to_next_word))
+            .on_action(cx.listener(Self::select_to_line_start))
+            .on_action(cx.listener(Self::select_to_line_end))
+            .on_action(cx.listener(Self::select_to_doc_start))
+            .on_action(cx.listener(Self::select_to_doc_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))

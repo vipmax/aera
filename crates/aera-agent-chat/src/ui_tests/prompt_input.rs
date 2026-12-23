@@ -157,6 +157,214 @@ fn test_prompt_input_keyboard_editing_word_ops_and_unicode_emoji(cx: &mut TestAp
             "первая строка\n"
         );
     }
+
+    // MoveToLineStart/End and SelectToLineStart/End (Cmd+Arrow / Cmd+Shift+Arrow on macOS).
+    let multiline = "первая строка\nвторая строка";
+    let line1_end = "первая строка".len();
+    let line2_start = "первая строка\n".len();
+    let line2_mid = line2_start + "вторая ".len();
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value(multiline, cx);
+            inp.core.move_to(line2_mid);
+            cx.notify();
+        });
+    });
+    #[cfg(target_os = "macos")]
+    {
+        cx.simulate_keystrokes("cmd-left");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            line2_start..line2_start
+        );
+        cx.simulate_keystrokes("cmd-right");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            multiline.len()..multiline.len()
+        );
+        cx.simulate_keystrokes("cmd-shift-left");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            line2_start..multiline.len()
+        );
+        cx.simulate_keystrokes("cmd-left cmd-shift-right");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            line2_start..multiline.len()
+        );
+        cx.simulate_keystrokes("cmd-left left cmd-left");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            0..0
+        );
+        cx.simulate_keystrokes("cmd-right");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            line1_end..line1_end
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::text_input::MoveToLineStart), cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            line2_start..line2_start
+        );
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::text_input::SelectToLineEnd), cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            line2_start..multiline.len()
+        );
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::text_input::MoveToLineStart), cx);
+            window.dispatch_action(Box::new(crate::text_input::MoveToLineEnd), cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            multiline.len()..multiline.len()
+        );
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::text_input::SelectToLineStart), cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            line2_start..multiline.len()
+        );
+        let _ = line1_end;
+    }
+
+    // Doc edges, Shift+Up/Down, Shift+Home/End, DeleteToLineEnd, and macOS Emacs shortcuts.
+    let doc = "alpha one\nbeta two\ngamma three";
+    let doc_line1_end = "alpha one".len();
+    let doc_line2_start = "alpha one\n".len();
+    let doc_line2_end = doc_line2_start + "beta two".len();
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value(doc, cx);
+            inp.core.move_to(doc_line2_start + 4);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("shift-home");
+    assert_eq!(
+        input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+        0..(doc_line2_start + 4)
+    );
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.core.move_to(doc_line2_end);
+            cx.notify();
+        });
+    });
+    cx.simulate_keystrokes("shift-end");
+    assert_eq!(
+        input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+        doc_line2_end..doc.len()
+    );
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.core.move_to(doc_line2_start);
+            cx.notify();
+        });
+    });
+    cx.simulate_keystrokes("shift-up");
+    assert!(input.read_with(cx, |inp, _| inp.core.selected_range.start < doc_line2_start));
+    cx.update(|_, cx| {
+        input.update(cx, |inp, cx| {
+            inp.core.move_to(doc_line2_start);
+            cx.notify();
+        });
+    });
+    cx.simulate_keystrokes("shift-down");
+    assert!(input.read_with(cx, |inp, _| inp.core.selected_range.end > doc_line2_end));
+
+    #[cfg(target_os = "macos")]
+    {
+        cx.simulate_keystrokes("cmd-up");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            0..0
+        );
+        cx.simulate_keystrokes("cmd-shift-down");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            0..doc.len()
+        );
+        cx.simulate_keystrokes("cmd-down cmd-shift-up");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            0..doc.len()
+        );
+        cx.update(|_, cx| {
+            input.update(cx, |inp, cx| {
+                inp.core.move_to(doc_line2_start + 4);
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            doc_line2_start..doc_line2_start
+        );
+        cx.simulate_keystrokes("ctrl-e");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.core.selected_range.clone()),
+            doc_line2_end..doc_line2_end
+        );
+        cx.simulate_keystrokes("ctrl-p");
+        assert!(input.read_with(cx, |inp, _| inp.core.cursor_offset() <= doc_line1_end));
+        cx.simulate_keystrokes("ctrl-n");
+        assert!(input.read_with(cx, |inp, _| {
+            let off = inp.core.cursor_offset();
+            off >= doc_line2_start && off <= doc_line2_end
+        }));
+        cx.update(|_, cx| {
+            input.update(cx, |inp, cx| {
+                inp.set_value("foo bar\nbaz", cx);
+                inp.core.move_to(3);
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "foo\nbaz"
+        );
+        cx.simulate_keystrokes("cmd-delete");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "foobaz"
+        );
+        cx.simulate_keystrokes("ctrl-u");
+        assert_eq!(input.read_with(cx, |inp, _| inp.value().to_string()), "baz");
+        cx.simulate_keystrokes("ctrl-f ctrl-d");
+        assert_eq!(input.read_with(cx, |inp, _| inp.value().to_string()), "bz");
+        cx.simulate_keystrokes("ctrl-b ctrl-f ctrl-h");
+        assert_eq!(input.read_with(cx, |inp, _| inp.value().to_string()), "z");
+        cx.simulate_keystrokes("ctrl-e ctrl-w");
+        assert_eq!(input.read_with(cx, |inp, _| inp.value().to_string()), "");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = doc_line1_end;
+        cx.update(|window, cx| {
+            input.update(cx, |inp, cx| {
+                inp.set_value("foo bar\nbaz", cx);
+                inp.core.move_to(3);
+                cx.notify();
+            });
+            window.dispatch_action(Box::new(crate::text_input::DeleteToLineEnd), cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "foo\nbaz"
+        );
+    }
 }
 
 #[gpui::test]

@@ -9,14 +9,14 @@ use std::time::Duration;
 use aera_mermaid::{MermaidCache, MermaidTheme};
 use aera_syntax::{LexerState, SyntaxHighlighter, TokenType, normalize_code_language};
 use gpui::{
-    Anchor, AnyElement, App, AvailableSpace, Bounds, ClipboardItem, Context, Corners, CursorStyle,
-    Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
-    GlobalElementId, HighlightStyle, Hsla, ImageSource, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
-    Pixels, Point, Render, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString,
-    SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style, Styled, StyledText, Task,
-    UnderlineStyle, Window, actions, anchored, deferred, div, font, point,
-    prelude::FluentBuilder as _, px, size, svg,
+    Anchor, AnyElement, App, AppContext as _, AvailableSpace, Bounds, ClipboardItem, Context,
+    Corners, CursorStyle, Element, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hsla, ImageSource, InspectorElementId,
+    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, Resource, ScrollEvent,
+    ScrollHandle, SharedString, SharedUri, StatefulInteractiveElement, StrikethroughStyle, Style,
+    Styled, StyledText, Subscription, Task, UnderlineStyle, Window, actions, anchored, deferred,
+    div, font, point, prelude::FluentBuilder as _, px, size, svg,
 };
 
 use crate::image_cache::{MarkdownImageCache, MarkdownImageSource};
@@ -53,6 +53,7 @@ actions!(
 
 /// Registers key bindings for [`MarkdownPreviewView`].
 pub fn init(cx: &mut App) {
+    aera_ui::text_input::bind_keys(cx);
     cx.bind_keys([
         aera_ui::key_binding(cx, "escape", ClearSelection, Some(KEY_CONTEXT)),
         aera_ui::key_binding(cx, "escape", ClearSelection, Some(SEARCH_KEY_CONTEXT)),
@@ -191,7 +192,9 @@ pub struct MarkdownPreviewView {
     context_menu: Option<Point<Pixels>>,
 
     search_open: bool,
-    search_query: String,
+    search_input: Entity<aera_ui::TextInput>,
+    search_last_query: String,
+    _search_sub: Subscription,
     search_matches: Vec<SearchMatch>,
     current_match: Option<usize>,
 }
@@ -230,9 +233,22 @@ impl MarkdownPreviewView {
         })
         .detach();
         let image_cache = MarkdownImageCache::global(cx);
+        let search_input =
+            cx.new(|cx| aera_ui::TextInput::new("Find in preview...", cx).with_compact(true));
+        let search_focus_handle = search_input.read(cx).focus_handle(cx);
+        let search_sub = cx.observe(&search_input, |this, _, cx| {
+            if this.search_open {
+                let query = this.search_input.read(cx).value();
+                if query != this.search_last_query {
+                    this.search_last_query = query.to_owned();
+                    this.recompute_search(true);
+                    cx.notify();
+                }
+            }
+        });
         let this = Self {
             focus_handle: cx.focus_handle(),
-            search_focus_handle: cx.focus_handle(),
+            search_focus_handle,
             file_path,
             display_path,
             workspace_root,
@@ -264,7 +280,9 @@ impl MarkdownPreviewView {
             pending_inline_focus: None,
             context_menu: None,
             search_open: false,
-            search_query: String::new(),
+            search_input,
+            search_last_query: String::new(),
+            _search_sub: search_sub,
             search_matches: Vec::new(),
             current_match: None,
         };
@@ -479,6 +497,9 @@ impl MarkdownPreviewView {
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
+        self.search_input.update(cx, |input, cx| {
+            input.select_all_text(cx);
+        });
         window.focus(&self.search_focus_handle, cx);
         self.recompute_search(true);
         cx.notify();
@@ -486,7 +507,12 @@ impl MarkdownPreviewView {
 
     pub fn close_search(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.search_open = false;
-        self.search_query.clear();
+        self.search_last_query.clear();
+        self.search_input.update(cx, |input, cx| {
+            if !input.value().is_empty() {
+                input.set_value("", cx);
+            }
+        });
         self.search_matches.clear();
         self.current_match = None;
         if let Some(win) = window {
@@ -496,11 +522,14 @@ impl MarkdownPreviewView {
     }
 
     pub fn search_query(&self) -> &str {
-        &self.search_query
+        &self.search_last_query
     }
 
     pub fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
-        self.search_query = query;
+        self.search_last_query.clone_from(&query);
+        self.search_input.update(cx, |input, cx| {
+            input.set_value(query, cx);
+        });
         self.recompute_search(true);
         cx.notify();
     }
@@ -540,7 +569,7 @@ impl MarkdownPreviewView {
     }
 
     fn recompute_search(&mut self, reset_index: bool) {
-        self.search_matches = find_matches_in_blocks(&self.plain_blocks, &self.search_query);
+        self.search_matches = find_matches_in_blocks(&self.plain_blocks, &self.search_last_query);
         if self.search_matches.is_empty() {
             self.current_match = None;
         } else if reset_index {
@@ -1157,85 +1186,6 @@ impl MarkdownPreviewView {
             });
         })
         .detach();
-    }
-
-    fn handle_search_key_down(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = ev.keystroke.key.as_str();
-        let mods = &ev.keystroke.modifiers;
-        if aera_ui::is_primary_modifier(mods) && key.eq_ignore_ascii_case("v") {
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                let clean = text.replace(['\r', '\n'], " ");
-                self.search_query.push_str(&clean);
-                self.recompute_search(true);
-                cx.notify();
-                cx.stop_propagation();
-            }
-            return;
-        }
-        if key == "backspace" && aera_ui::is_primary_modifier(mods) {
-            if !self.search_query.is_empty() {
-                #[cfg(target_os = "macos")]
-                self.search_query.clear();
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let trimmed = self.search_query.trim_end();
-                    let cut = trimmed.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
-                    self.search_query.truncate(cut);
-                }
-                self.recompute_search(true);
-                cx.notify();
-            }
-            cx.stop_propagation();
-            return;
-        }
-        if mods.platform || mods.control {
-            return;
-        }
-        match key {
-            "backspace" => {
-                if !self.search_query.is_empty() {
-                    if aera_ui::is_word_modifier(mods) {
-                        let trimmed = self.search_query.trim_end();
-                        let cut = trimmed.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
-                        self.search_query.truncate(cut);
-                    } else {
-                        self.search_query.pop();
-                    }
-                    self.recompute_search(true);
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }
-            "enter" => {
-                if ev.keystroke.modifiers.shift {
-                    self.find_prev(cx);
-                } else {
-                    self.find_next(cx);
-                }
-                cx.stop_propagation();
-            }
-            "escape" => {
-                self.close_search(Some(window), cx);
-                cx.stop_propagation();
-            }
-            _ => {
-                if let Some(ref ch) = ev.keystroke.key_char
-                    && !ch.chars().any(char::is_control)
-                {
-                    self.search_query.push_str(ch);
-                    self.recompute_search(true);
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }
-        }
     }
 
     fn search_ranges_for_block(&self, block_id: usize) -> Vec<(Range<usize>, bool)> {
@@ -2193,7 +2143,7 @@ impl MarkdownPreviewView {
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let count = self.search_matches.len();
-        let status = if self.search_query.is_empty() {
+        let status = if self.search_last_query.is_empty() {
             String::new()
         } else if count == 0 {
             "0 / 0".to_string()
@@ -2202,14 +2152,71 @@ impl MarkdownPreviewView {
             format!("{cur} / {count}")
         };
 
+        let search_focus = self.search_focus_handle.clone();
         div()
             .id("md-preview-search-bar")
             .key_context(SEARCH_KEY_CONTEXT)
-            .track_focus(&self.search_focus_handle)
-            .on_key_down(cx.listener(Self::handle_search_key_down))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&search_focus, cx);
                 cx.stop_propagation();
             })
+            .capture_action(cx.listener(|this, _: &aera_ui::text_input::Up, _, cx| {
+                this.find_prev(cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &aera_ui::text_input::Down, _, cx| {
+                this.find_next(cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &aera_ui::text_input::Submit, _, cx| {
+                this.find_next(cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(
+                cx.listener(|this, _: &aera_ui::text_input::Newline, _, cx| {
+                    this.find_prev(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let ks = &ev.keystroke;
+                let no_non_shift =
+                    !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
+                let no_mods = no_non_shift && !ks.modifiers.shift;
+                if no_mods && ks.key == "escape" {
+                    this.close_search(Some(window), cx);
+                    cx.stop_propagation();
+                } else if no_non_shift && ks.key == "enter" {
+                    if ks.modifiers.shift {
+                        this.find_prev(cx);
+                    } else {
+                        this.find_next(cx);
+                    }
+                    cx.stop_propagation();
+                } else if no_mods && ks.key == "up" {
+                    this.find_prev(cx);
+                    cx.stop_propagation();
+                } else if no_mods && ks.key == "down" {
+                    this.find_next(cx);
+                    cx.stop_propagation();
+                } else if aera_ui::is_primary_modifier_only(&ks.modifiers) && ks.key == "f" {
+                    this.search_input.update(cx, |input, cx| {
+                        input.select_all_text(cx);
+                    });
+                    cx.stop_propagation();
+                } else if (aera_ui::is_primary_modifier(&ks.modifiers)
+                    && !ks.modifiers.alt
+                    && ks.key == "g")
+                    || (no_non_shift && ks.key == "f3")
+                {
+                    if ks.modifiers.shift {
+                        this.find_prev(cx);
+                    } else {
+                        this.find_next(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .w_full()
             .px(px(14.0))
             .py(px(7.0))
@@ -2229,24 +2236,7 @@ impl MarkdownPreviewView {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .text_color(if self.search_query.is_empty() {
-                                theme.fg_dim
-                            } else {
-                                theme.fg
-                            })
-                            .child(if self.search_query.is_empty() {
-                                "Find in preview...".to_string()
-                            } else {
-                                self.search_query.clone()
-                            }),
-                    )
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
                     .when(!status.is_empty(), |el| {
                         el.child(
                             div()

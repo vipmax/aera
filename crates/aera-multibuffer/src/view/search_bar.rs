@@ -232,8 +232,8 @@ impl MultiBufferView {
             SearchCommand::Backspace(unit) => {
                 text_changed = self.search.backspace(unit);
             }
-            SearchCommand::Delete => {
-                text_changed = self.search.delete_forward();
+            SearchCommand::Delete(unit) => {
+                text_changed = self.search.delete_forward(unit);
             }
             SearchCommand::Insert(ch) => {
                 self.search.replace_selection_or_insert(ch);

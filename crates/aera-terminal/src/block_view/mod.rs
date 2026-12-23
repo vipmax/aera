@@ -459,33 +459,74 @@ impl BlockViewState {
                     return true;
                 }
                 "backspace" => {
-                    if self.input_selection_range().is_some() {
-                        self.push_undo();
-                        self.delete_selection();
-                        self.refresh_completions(session);
-                    } else {
-                        #[cfg(target_os = "macos")]
-                        let start = self.line_start_at(self.cursor_pos);
-                        #[cfg(not(target_os = "macos"))]
-                        let start = self.prev_word_boundary(self.cursor_pos);
-                        let target = if start < self.cursor_pos {
-                            start
-                        } else if self.cursor_pos > 0 {
-                            self.prev_char_boundary(self.cursor_pos)
-                        } else {
-                            self.cursor_pos
-                        };
-                        if target < self.cursor_pos {
-                            self.push_undo();
-                            self.input_text.drain(target..self.cursor_pos);
-                            self.cursor_pos = target;
-                            self.goal_col = None;
-                            self.refresh_completions(session);
-                        }
-                    }
+                    self.delete_backward_primary(session);
+                    return true;
+                }
+                "delete" => {
+                    self.delete_forward_primary(session);
                     return true;
                 }
                 _ => return false,
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if mods.control && !mods.platform && !mods.alt {
+            match ks.key.as_str() {
+                "a" => {
+                    let target = self.line_start_at(self.cursor_pos);
+                    self.move_cursor_to(target, mods.shift, true);
+                    return true;
+                }
+                "e" => {
+                    let target = self.line_end_at(self.cursor_pos);
+                    self.move_cursor_to(target, mods.shift, true);
+                    return true;
+                }
+                "b" => {
+                    let target = self.prev_char_boundary(self.cursor_pos);
+                    self.move_cursor_to(target, mods.shift, true);
+                    return true;
+                }
+                "f" => {
+                    let target = self.next_char_boundary(self.cursor_pos);
+                    self.move_cursor_to(target, mods.shift, true);
+                    return true;
+                }
+                "p" => {
+                    self.step_up_or_history(mods.shift, session);
+                    return true;
+                }
+                "n" => {
+                    self.step_down_or_history(mods.shift, session);
+                    return true;
+                }
+                "k" => {
+                    self.delete_to_line_end(session);
+                    return true;
+                }
+                "u" => {
+                    self.delete_to_line_start(session);
+                    return true;
+                }
+                "w" => {
+                    self.delete_backward_word(session);
+                    return true;
+                }
+                "d" => {
+                    self.delete_forward_char(session);
+                    return true;
+                }
+                "h" => {
+                    self.delete_backward_char(session);
+                    return true;
+                }
+                "l" => {
+                    session.clear();
+                    self.scroll_state.reset_scroll();
+                    return true;
+                }
+                _ => {}
             }
         }
 
@@ -540,76 +581,26 @@ impl BlockViewState {
                 return false;
             }
             "up" => {
-                if self.suggestions_visible && !self.suggestions.is_empty() {
-                    self.user_navigated_suggestions = true;
-                    self.selected_suggestion = if self.selected_suggestion == 0 {
-                        self.suggestions.len() - 1
-                    } else {
-                        self.selected_suggestion - 1
-                    };
-                    self.suggestion_scroll_handle
-                        .scroll_to_item(self.selected_suggestion);
-                    return true;
-                }
-                if self.move_cursor_vertical(-1, mods.shift) {
-                    return true;
-                }
-                if !mods.shift {
-                    self.navigate_history_up(&session.command_history);
-                }
+                self.step_up_or_history(mods.shift, session);
                 return true;
             }
             "down" => {
-                if self.suggestions_visible && !self.suggestions.is_empty() {
-                    self.user_navigated_suggestions = true;
-                    self.selected_suggestion =
-                        (self.selected_suggestion + 1) % self.suggestions.len();
-                    self.suggestion_scroll_handle
-                        .scroll_to_item(self.selected_suggestion);
-                    return true;
-                }
-                if self.move_cursor_vertical(1, mods.shift) {
-                    return true;
-                }
-                if !mods.shift {
-                    self.navigate_history_down(&session.command_history);
-                }
+                self.step_down_or_history(mods.shift, session);
                 return true;
             }
             "backspace" => {
-                if self.input_selection_range().is_some() {
-                    self.push_undo();
-                    self.delete_selection();
-                    self.refresh_completions(session);
-                } else if self.cursor_pos > 0 {
-                    let prev = if mods.alt {
-                        self.prev_word_boundary(self.cursor_pos)
-                    } else {
-                        self.prev_char_boundary(self.cursor_pos)
-                    };
-                    self.push_undo();
-                    self.input_text.drain(prev..self.cursor_pos);
-                    self.cursor_pos = prev;
-                    self.goal_col = None;
-                    self.refresh_completions(session);
+                if mods.alt {
+                    self.delete_backward_word(session);
+                } else {
+                    self.delete_backward_char(session);
                 }
                 return true;
             }
             "delete" => {
-                if self.input_selection_range().is_some() {
-                    self.push_undo();
-                    self.delete_selection();
-                    self.refresh_completions(session);
-                } else if self.cursor_pos < self.input_text.len() {
-                    let next = if mods.alt {
-                        self.next_word_boundary(self.cursor_pos)
-                    } else {
-                        self.next_char_boundary(self.cursor_pos)
-                    };
-                    self.push_undo();
-                    self.input_text.drain(self.cursor_pos..next);
-                    self.goal_col = None;
-                    self.refresh_completions(session);
+                if mods.alt {
+                    self.delete_forward_word(session);
+                } else {
+                    self.delete_forward_char(session);
                 }
                 return true;
             }
@@ -787,6 +778,125 @@ impl BlockViewState {
         self.goal_col = None;
         self.ensure_input_cursor_visible = true;
         true
+    }
+
+    fn delete_backward_to(&mut self, target: usize, session: &BlockTerminalSession) {
+        if self.input_selection_range().is_some() {
+            self.push_undo();
+            self.delete_selection();
+            self.refresh_completions(session);
+        } else if target < self.cursor_pos {
+            self.push_undo();
+            self.input_text.drain(target..self.cursor_pos);
+            self.cursor_pos = target;
+            self.goal_col = None;
+            self.refresh_completions(session);
+        }
+    }
+
+    fn delete_forward_to(&mut self, target: usize, session: &BlockTerminalSession) {
+        if self.input_selection_range().is_some() {
+            self.push_undo();
+            self.delete_selection();
+            self.refresh_completions(session);
+        } else if target > self.cursor_pos {
+            self.push_undo();
+            self.input_text.drain(self.cursor_pos..target);
+            self.goal_col = None;
+            self.refresh_completions(session);
+        }
+    }
+
+    fn delete_backward_char(&mut self, session: &BlockTerminalSession) {
+        let prev = self.prev_char_boundary(self.cursor_pos);
+        self.delete_backward_to(prev, session);
+    }
+
+    fn delete_backward_word(&mut self, session: &BlockTerminalSession) {
+        let prev = self.prev_word_boundary(self.cursor_pos);
+        self.delete_backward_to(prev, session);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn delete_to_line_start(&mut self, session: &BlockTerminalSession) {
+        let start = self.line_start_at(self.cursor_pos);
+        let target = if start < self.cursor_pos {
+            start
+        } else {
+            self.prev_char_boundary(self.cursor_pos)
+        };
+        self.delete_backward_to(target, session);
+    }
+
+    fn delete_backward_primary(&mut self, session: &BlockTerminalSession) {
+        #[cfg(target_os = "macos")]
+        self.delete_to_line_start(session);
+        #[cfg(not(target_os = "macos"))]
+        self.delete_backward_word(session);
+    }
+
+    fn delete_forward_char(&mut self, session: &BlockTerminalSession) {
+        let next = self.next_char_boundary(self.cursor_pos);
+        self.delete_forward_to(next, session);
+    }
+
+    fn delete_forward_word(&mut self, session: &BlockTerminalSession) {
+        let next = self.next_word_boundary(self.cursor_pos);
+        self.delete_forward_to(next, session);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn delete_to_line_end(&mut self, session: &BlockTerminalSession) {
+        let end = self.line_end_at(self.cursor_pos);
+        let target = if end > self.cursor_pos {
+            end
+        } else {
+            self.next_char_boundary(self.cursor_pos)
+        };
+        self.delete_forward_to(target, session);
+    }
+
+    fn delete_forward_primary(&mut self, session: &BlockTerminalSession) {
+        #[cfg(target_os = "macos")]
+        self.delete_to_line_end(session);
+        #[cfg(not(target_os = "macos"))]
+        self.delete_forward_word(session);
+    }
+
+    fn step_up_or_history(&mut self, extend_selection: bool, session: &BlockTerminalSession) {
+        if self.suggestions_visible && !self.suggestions.is_empty() {
+            self.user_navigated_suggestions = true;
+            self.selected_suggestion = if self.selected_suggestion == 0 {
+                self.suggestions.len() - 1
+            } else {
+                self.selected_suggestion - 1
+            };
+            self.suggestion_scroll_handle
+                .scroll_to_item(self.selected_suggestion);
+            return;
+        }
+        if self.move_cursor_vertical(-1, extend_selection) {
+            return;
+        }
+        if !extend_selection {
+            self.navigate_history_up(&session.command_history);
+        }
+    }
+
+    fn step_down_or_history(&mut self, extend_selection: bool, session: &BlockTerminalSession) {
+        if self.suggestions_visible && !self.suggestions.is_empty() {
+            self.user_navigated_suggestions = true;
+            self.selected_suggestion = (self.selected_suggestion + 1) % self.suggestions.len();
+            self.suggestion_scroll_handle
+                .scroll_to_item(self.selected_suggestion);
+            return;
+        }
+        if self.move_cursor_vertical(1, extend_selection) {
+            return;
+        }
+        if !extend_selection {
+            self.navigate_history_down(&session.command_history);
+        }
     }
 
     fn move_cursor_to(&mut self, next_pos: usize, extend_selection: bool, clear_goal: bool) {

@@ -635,6 +635,126 @@ impl MultiBufferView {
         self.move_line_edge_impl(true, true, cx);
     }
 
+    pub(super) fn move_doc_edge_impl(
+        &mut self,
+        to_end: bool,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target = if to_end {
+            let Some(row) = self.last_code_line() else {
+                return;
+            };
+            let len = self.code_line_text(row).map_or(0, str::len);
+            DisplayPoint::new(row, len)
+        } else {
+            let Some(row) = self.first_code_line() else {
+                return;
+            };
+            DisplayPoint::new(row, 0)
+        };
+        self.set_cursor(target, extend, true);
+        cx.notify();
+    }
+
+    fn page_step_lines(&self) -> usize {
+        let line_h = f64::from(self.theme.line_height).max(1.0);
+        if self.last_viewport_height.is_finite() && self.last_viewport_height > 0.0 {
+            ((self.last_viewport_height / line_h).floor() as usize).max(1)
+        } else {
+            20
+        }
+    }
+
+    pub(super) fn move_page_impl(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        let Some(head) = self.current_or_first_head() else {
+            return;
+        };
+        let Some(cur_text) = self.code_line_text(head.row) else {
+            return;
+        };
+        let cur_len = cur_text.len();
+        let cur_char_col = byte_to_char_col(cur_text, head.col);
+        let goal = *self.goal_char_col.get_or_insert(cur_char_col);
+        let steps = self.page_step_lines();
+        let mut row = head.row;
+        for _ in 0..steps {
+            let next_row = if down {
+                self.next_code_line(row)
+            } else {
+                self.prev_code_line(row)
+            };
+            let Some(next_row) = next_row else {
+                break;
+            };
+            row = next_row;
+        }
+        let target = if row == head.row {
+            let col = if down { cur_len } else { 0 };
+            DisplayPoint::new(row, col)
+        } else {
+            let target_text = self.code_line_text(row).unwrap_or("");
+            DisplayPoint::new(row, char_col_to_byte(target_text, goal))
+        };
+        self.set_cursor(target, extend, false);
+        cx.notify();
+    }
+
+    pub(super) fn move_to_doc_start(
+        &mut self,
+        _: &MoveToDocStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_doc_edge_impl(false, false, cx);
+    }
+    pub(super) fn move_to_doc_end(
+        &mut self,
+        _: &MoveToDocEnd,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_doc_edge_impl(true, false, cx);
+    }
+    pub(super) fn select_to_doc_start(
+        &mut self,
+        _: &SelectToDocStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_doc_edge_impl(false, true, cx);
+    }
+    pub(super) fn select_to_doc_end(
+        &mut self,
+        _: &SelectToDocEnd,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_doc_edge_impl(true, true, cx);
+    }
+    pub(super) fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_page_impl(false, false, cx);
+    }
+    pub(super) fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_page_impl(true, false, cx);
+    }
+    pub(super) fn select_page_up(
+        &mut self,
+        _: &SelectPageUp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_page_impl(false, true, cx);
+    }
+    pub(super) fn select_page_down(
+        &mut self,
+        _: &SelectPageDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_page_impl(true, true, cx);
+    }
+
     pub(super) fn scroll_to_current_match(&mut self) {
         let Some(ref results) = self.search.results else {
             return;

@@ -167,6 +167,41 @@ impl MultiBufferView {
         }
     }
 
+    pub(super) fn delete_to_line_end(
+        &mut self,
+        _: &DeleteToLineEnd,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_editing_enabled() {
+            return;
+        }
+        let Some(sel) = self.selection else {
+            return;
+        };
+        if !sel.is_empty() {
+            let (s, e) = sel.range();
+            self.replace_display_range(s, e, "", false, cx);
+            return;
+        }
+        let head = sel.head;
+        let Some(text) = self.code_line_text(head.row) else {
+            return;
+        };
+        let col = clamp_char_boundary(text, head.col);
+        if col < text.len() {
+            self.replace_display_range(
+                DisplayPoint::new(head.row, col),
+                DisplayPoint::new(head.row, text.len()),
+                "",
+                false,
+                cx,
+            );
+        } else {
+            self.delete_forward_char(cx);
+        }
+    }
+
     pub(super) fn insert_newline(
         &mut self,
         _: &InsertNewline,

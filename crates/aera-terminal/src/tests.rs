@@ -385,6 +385,113 @@ fn interactive_key_and_mouse_encoding() {
             encode_key_event(&ev_cmd_bs, false).as_deref(),
             Some(b"\x15".as_slice())
         );
+
+        let ev_cmd_left = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                key: "left".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            encode_key_event(&ev_cmd_left, false).as_deref(),
+            Some(b"\x01".as_slice())
+        );
+
+        let ev_cmd_right = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                key: "right".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            encode_key_event(&ev_cmd_right, false).as_deref(),
+            Some(b"\x05".as_slice())
+        );
+
+        let ev_cmd_shift_left = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    platform: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                key: "left".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(encode_key_event(&ev_cmd_shift_left, false), None);
+
+        let ev_cmd_del = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                key: "delete".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            encode_key_event(&ev_cmd_del, false).as_deref(),
+            Some(b"\x0b".as_slice())
+        );
+
+        let ev_cmd_shift_del = KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    platform: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                key: "delete".to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(encode_key_event(&ev_cmd_shift_del, false), None);
+    }
+
+    for (spec, expected) in [
+        ("alt-left", b"\x1bb".as_slice()),
+        ("alt-right", b"\x1bf".as_slice()),
+        ("alt-delete", b"\x1bd".as_slice()),
+        ("ctrl-left", b"\x1b[1;5D".as_slice()),
+        ("ctrl-right", b"\x1b[1;5C".as_slice()),
+        ("shift-left", b"\x1b[1;2D".as_slice()),
+        ("shift-up", b"\x1b[1;2A".as_slice()),
+        ("ctrl-shift-right", b"\x1b[1;6C".as_slice()),
+        ("ctrl-backspace", b"\x17".as_slice()),
+        ("ctrl-delete", b"\x1b[3;5~".as_slice()),
+        ("shift-home", b"\x1b[1;2H".as_slice()),
+        ("shift-end", b"\x1b[1;2F".as_slice()),
+    ] {
+        let ev = KeyDownEvent {
+            keystroke: Keystroke::parse(spec).expect("valid keystroke"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            encode_key_event(&ev, false).as_deref(),
+            Some(expected),
+            "unexpected VT encoding for {spec}"
+        );
     }
 
     let sgr_press = encode_mouse_event(
@@ -2277,6 +2384,83 @@ fn non_macos_block_view_ctrl_c_copies_or_clears_and_ctrl_shift_f_propagates(
         // Plain Ctrl+F opens terminal search.
         assert!(view.handle_key_down(&ctrl_f, &mut session, cx));
         assert!(view.scroll_state.search_open);
+    });
+}
+
+#[gpui::test]
+fn block_view_delete_primary_and_macos_emacs_shortcuts(cx: &mut TestAppContext) {
+    let tmp = TempTestDir::new("emacs_shortcuts");
+    let mut session = BlockTerminalSession::new_headless(tmp.path().to_path_buf());
+    session.command_history.push("echo old".to_owned());
+    let mut view = BlockViewState {
+        input_text: "alpha beta\ngamma".to_owned(),
+        cursor_pos: 6,
+        ..Default::default()
+    };
+
+    let press = |view: &mut BlockViewState,
+                 session: &mut BlockTerminalSession,
+                 spec: &'static str,
+                 cx: &mut gpui::App| {
+        let ev = KeyDownEvent {
+            keystroke: Keystroke::parse(spec).expect("valid keystroke"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(view.handle_key_down(&ev, session, cx), "unhandled {spec}");
+    };
+
+    cx.update(|cx| {
+        #[cfg(not(target_os = "macos"))]
+        {
+            press(&mut view, &mut session, "ctrl-delete", cx);
+            assert_eq!(view.input_text, "alpha \ngamma");
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            press(&mut view, &mut session, "cmd-delete", cx);
+            assert_eq!(view.input_text, "alpha \ngamma");
+            press(&mut view, &mut session, "ctrl-k", cx);
+            assert_eq!(view.input_text, "alpha gamma");
+            press(&mut view, &mut session, "ctrl-a", cx);
+            assert_eq!(view.cursor_pos, 0);
+            press(&mut view, &mut session, "ctrl-e", cx);
+            assert_eq!(view.cursor_pos, view.input_text.len());
+            press(&mut view, &mut session, "ctrl-b", cx);
+            assert_eq!(view.cursor_pos, view.input_text.len() - 1);
+            press(&mut view, &mut session, "ctrl-f", cx);
+            assert_eq!(view.cursor_pos, view.input_text.len());
+            press(&mut view, &mut session, "ctrl-h", cx);
+            assert_eq!(view.input_text, "alpha gamm");
+            press(&mut view, &mut session, "ctrl-b", cx);
+            press(&mut view, &mut session, "ctrl-d", cx);
+            assert_eq!(view.input_text, "alpha gam");
+            press(&mut view, &mut session, "ctrl-w", cx);
+            assert_eq!(view.input_text, "alpha ");
+            press(&mut view, &mut session, "ctrl-u", cx);
+            assert_eq!(view.input_text, "");
+            press(&mut view, &mut session, "ctrl-p", cx);
+            assert_eq!(view.input_text, "echo old");
+            press(&mut view, &mut session, "ctrl-n", cx);
+            assert_eq!(view.input_text, "");
+            session.blocks.push(TerminalBlock {
+                id: 1,
+                command: "cmd".into(),
+                working_directory: PathBuf::from("."),
+                git_branch: None,
+                start_time: Instant::now(),
+                end_time: None,
+                exit_code: Some(0),
+                status: BlockStatus::Success,
+                lines: VecDeque::new(),
+                version: 0,
+                is_collapsed: false,
+                is_alternate_buffer: false,
+            });
+            press(&mut view, &mut session, "ctrl-l", cx);
+            assert!(session.blocks.is_empty());
+        }
     });
 }
 

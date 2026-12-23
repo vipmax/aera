@@ -1549,10 +1549,13 @@ fn inline_quote_code_block_lines_and_context_menu_escape(cx: &mut TestAppContext
         other => panic!("expected InlineQuoteRequested, got {other:?}"),
     }
 
-    // Search bar supports word/line deletion via Alt+Backspace / Cmd+Backspace.
+    // Search bar uses TextInput: full cursor nav, selection, word/line ops, and undo.
     view.update_in(cx, |v, window, cx| {
         v.open_search(window, cx);
         v.set_search_query("alpha beta gamma".to_string(), cx);
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
     });
     cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("alt-backspace"));
     assert_eq!(
@@ -1562,7 +1565,19 @@ fn inline_quote_code_block_lines_and_context_menu_escape(cx: &mut TestAppContext
 
     #[cfg(target_os = "macos")]
     {
-        cx.simulate_keystrokes("cmd-backspace");
+        cx.simulate_keystrokes("cmd-left right shift-right cmd-x");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.search_query().to_string()),
+            "apha beta "
+        );
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.search_query().to_string()),
+            "alpha beta "
+        );
+        cx.simulate_keystrokes("cmd-left ctrl-f ctrl-k");
+        assert_eq!(view.read_with(cx, |v, _| v.search_query().to_string()), "a");
+        cx.simulate_keystrokes("ctrl-e cmd-backspace");
         assert_eq!(view.read_with(cx, |v, _| v.search_query().to_string()), "");
     }
 }

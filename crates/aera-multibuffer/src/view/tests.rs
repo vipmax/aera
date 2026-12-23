@@ -1182,6 +1182,215 @@ fn test_editable_backspace_delete_word_tab_enter_and_line_joining(cx: &mut gpui:
 }
 
 #[gpui::test]
+fn test_doc_edge_page_nav_delete_to_line_end_and_emacs_bindings(cx: &mut gpui::TestAppContext) {
+    use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
+
+    cx.update(crate::init);
+
+    let lines: Vec<String> = (0..40).map(|i| format!("line {i:02} alpha beta")).collect();
+    let mut mb = MultiBuffer::new();
+    let id = mb.add_buffer(Buffer::from_disk_lines(
+        "src/nav.rs",
+        lines,
+        true,
+        None,
+        None,
+    ));
+    mb.add_excerpt(Excerpt::new(
+        id,
+        "src/nav.rs",
+        FileDiffStatus::Unmodified,
+        0..40,
+        None,
+        true,
+    ));
+    let dm = Arc::new(DisplayMap::new(mb));
+    let theme = Arc::new(MultiBufferTheme::default());
+    let (view, cx) =
+        cx.add_window_view(|_, cx| MultiBufferView::new(dm, theme, cx).with_editable(true));
+
+    cx.update(|window, cx| {
+        let focus = view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        view.update(cx, |v, _| {
+            let first = v.first_code_line().expect("first");
+            v.selection = Some(Selection::caret(DisplayPoint::new(first, 7)));
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // PageDown / PageUp and Shift+PageDown / Shift+PageUp.
+    let start_row = view.read_with(cx, |v, _| v.selection.expect("sel").head.row);
+    cx.simulate_keystrokes("pagedown");
+    let after_pd = view.read_with(cx, |v, _| v.selection.expect("sel").head.row);
+    assert!(after_pd > start_row);
+    cx.simulate_keystrokes("pageup");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.selection.expect("sel").head.row),
+        start_row
+    );
+    cx.simulate_keystrokes("shift-pagedown");
+    assert!(view.read_with(cx, |v, _| !v.selection.expect("sel").is_empty()));
+    cx.simulate_keystrokes("shift-pageup");
+    assert!(view.read_with(cx, |v, _| v.selection.expect("sel").is_empty()));
+
+    // Doc edges (Cmd+Up/Down & Shift on macOS, Ctrl+Home/End on non-macOS).
+    let (first_row, last_row, last_len) = view.read_with(cx, |v, _| {
+        let f = v.first_code_line().expect("first");
+        let l = v.last_code_line().expect("last");
+        let len = v.code_line_text(l).expect("text").len();
+        (f, l, len)
+    });
+    #[cfg(target_os = "macos")]
+    {
+        cx.simulate_keystrokes("cmd-down");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").head),
+            DisplayPoint::new(last_row, last_len)
+        );
+        cx.simulate_keystrokes("cmd-up");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").head),
+            DisplayPoint::new(first_row, 0)
+        );
+        cx.simulate_keystrokes("cmd-shift-down");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").range()),
+            (
+                DisplayPoint::new(first_row, 0),
+                DisplayPoint::new(last_row, last_len)
+            )
+        );
+        cx.simulate_keystrokes("cmd-down cmd-shift-up");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").range()),
+            (
+                DisplayPoint::new(first_row, 0),
+                DisplayPoint::new(last_row, last_len)
+            )
+        );
+
+        // Emacs bindings + Cmd+Delete on line 0.
+        cx.simulate_keystrokes("cmd-up ctrl-e ctrl-b ctrl-f");
+        let line0_len = "line 00 alpha beta".len();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").head),
+            DisplayPoint::new(first_row, line0_len)
+        );
+        cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").head),
+            DisplayPoint::new(first_row, 0)
+        );
+        cx.simulate_keystrokes("ctrl-n");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").head.row),
+            first_row + 1
+        );
+        cx.simulate_keystrokes("ctrl-p");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").head.row),
+            first_row
+        );
+        cx.simulate_keystrokes("ctrl-d ctrl-f ctrl-h");
+        assert_eq!(
+            view.read_with(cx, |v, _| {
+                v.display_map
+                    .multi_buffer
+                    .buffer(id)
+                    .expect("buf")
+                    .line(0)
+                    .map(str::to_owned)
+            }),
+            Some("ne 00 alpha beta".to_owned())
+        );
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                let row = v.selection.expect("sel").head.row;
+                v.selection = Some(Selection::caret(DisplayPoint::new(row, 5)));
+            });
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(
+            view.read_with(cx, |v, _| {
+                v.display_map
+                    .multi_buffer
+                    .buffer(id)
+                    .expect("buf")
+                    .line(0)
+                    .map(str::to_owned)
+            }),
+            Some("ne 00".to_owned())
+        );
+        cx.simulate_keystrokes("cmd-delete");
+        assert_eq!(
+            view.read_with(cx, |v, _| {
+                v.display_map
+                    .multi_buffer
+                    .buffer(id)
+                    .expect("buf")
+                    .line(0)
+                    .map(str::to_owned)
+            }),
+            Some("ne 00line 01 alpha beta".to_owned())
+        );
+        cx.simulate_keystrokes("ctrl-w");
+        assert_eq!(
+            view.read_with(cx, |v, _| {
+                v.display_map
+                    .multi_buffer
+                    .buffer(id)
+                    .expect("buf")
+                    .line(0)
+                    .map(str::to_owned)
+            }),
+            Some("ne line 01 alpha beta".to_owned())
+        );
+        cx.simulate_keystrokes("ctrl-e ctrl-u");
+        assert_eq!(
+            view.read_with(cx, |v, _| {
+                v.display_map
+                    .multi_buffer
+                    .buffer(id)
+                    .expect("buf")
+                    .line(0)
+                    .map(str::to_owned)
+            }),
+            Some(String::new())
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.simulate_keystrokes("ctrl-end");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").head),
+            DisplayPoint::new(last_row, last_len)
+        );
+        cx.simulate_keystrokes("ctrl-home");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").head),
+            DisplayPoint::new(first_row, 0)
+        );
+        cx.simulate_keystrokes("ctrl-shift-end");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").range()),
+            (
+                DisplayPoint::new(first_row, 0),
+                DisplayPoint::new(last_row, last_len)
+            )
+        );
+        cx.simulate_keystrokes("ctrl-end ctrl-shift-home");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selection.expect("sel").range()),
+            (
+                DisplayPoint::new(first_row, 0),
+                DisplayPoint::new(last_row, last_len)
+            )
+        );
+    }
+}
+
+#[gpui::test]
 fn test_editable_unicode_and_read_only_guard(cx: &mut gpui::TestAppContext) {
     use crate::multibuffer::{Buffer, Excerpt, FileDiffStatus, MultiBuffer};
 

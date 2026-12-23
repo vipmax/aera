@@ -38,6 +38,7 @@ actions!(
         DeleteWordBackward,
         DeleteWordForward,
         DeleteToLineStart,
+        DeleteToLineEnd,
         InsertNewline,
         InsertTab,
         SelectAll,
@@ -58,6 +59,14 @@ actions!(
         MoveToLineEnd,
         SelectToLineStart,
         SelectToLineEnd,
+        MoveToDocStart,
+        MoveToDocEnd,
+        SelectToDocStart,
+        SelectToDocEnd,
+        PageUp,
+        PageDown,
+        SelectPageUp,
+        SelectPageDown,
         Find,
         FindNext,
         FindPrev,
@@ -83,6 +92,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", MoveToLineEnd, Some("MultiBuffer")),
         KeyBinding::new("shift-home", SelectToLineStart, Some("MultiBuffer")),
         KeyBinding::new("shift-end", SelectToLineEnd, Some("MultiBuffer")),
+        KeyBinding::new("pageup", PageUp, Some("MultiBuffer")),
+        KeyBinding::new("pagedown", PageDown, Some("MultiBuffer")),
+        KeyBinding::new("shift-pageup", SelectPageUp, Some("MultiBuffer")),
+        KeyBinding::new("shift-pagedown", SelectPageDown, Some("MultiBuffer")),
         aera_ui::key_binding(cx, "secondary-f", Find, Some("MultiBuffer")),
         aera_ui::key_binding(cx, "secondary-g", FindNext, Some("MultiBuffer")),
         aera_ui::key_binding(cx, "secondary-shift-g", FindPrev, Some("MultiBuffer")),
@@ -102,6 +115,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-backspace", DeleteWordBackward, Some("MultiBuffer")),
         KeyBinding::new("alt-delete", DeleteWordForward, Some("MultiBuffer")),
         KeyBinding::new("cmd-backspace", DeleteToLineStart, Some("MultiBuffer")),
+        KeyBinding::new("cmd-delete", DeleteToLineEnd, Some("MultiBuffer")),
         KeyBinding::new("alt-left", MoveToPrevWord, Some("MultiBuffer")),
         KeyBinding::new("alt-right", MoveToNextWord, Some("MultiBuffer")),
         KeyBinding::new("alt-shift-left", SelectToPrevWord, Some("MultiBuffer")),
@@ -110,6 +124,21 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-right", MoveToLineEnd, Some("MultiBuffer")),
         KeyBinding::new("cmd-shift-left", SelectToLineStart, Some("MultiBuffer")),
         KeyBinding::new("cmd-shift-right", SelectToLineEnd, Some("MultiBuffer")),
+        KeyBinding::new("cmd-up", MoveToDocStart, Some("MultiBuffer")),
+        KeyBinding::new("cmd-down", MoveToDocEnd, Some("MultiBuffer")),
+        KeyBinding::new("cmd-shift-up", SelectToDocStart, Some("MultiBuffer")),
+        KeyBinding::new("cmd-shift-down", SelectToDocEnd, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-a", MoveToLineStart, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-e", MoveToLineEnd, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-k", DeleteToLineEnd, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-u", DeleteToLineStart, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-w", DeleteWordBackward, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-d", Delete, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-h", Backspace, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-b", MoveLeft, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-f", MoveRight, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-p", MoveUp, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-n", MoveDown, Some("MultiBuffer")),
     ]);
 
     #[cfg(not(target_os = "macos"))]
@@ -125,6 +154,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-right", MoveToNextWord, Some("MultiBuffer")),
         KeyBinding::new("ctrl-shift-left", SelectToPrevWord, Some("MultiBuffer")),
         KeyBinding::new("ctrl-shift-right", SelectToNextWord, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-home", MoveToDocStart, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-end", MoveToDocEnd, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-shift-home", SelectToDocStart, Some("MultiBuffer")),
+        KeyBinding::new("ctrl-shift-end", SelectToDocEnd, Some("MultiBuffer")),
     ]);
 }
 
@@ -1479,6 +1512,7 @@ impl Render for MultiBufferView {
                     .on_action(cx.listener(Self::delete_word_backward))
                     .on_action(cx.listener(Self::delete_word_forward))
                     .on_action(cx.listener(Self::delete_to_line_start))
+                    .on_action(cx.listener(Self::delete_to_line_end))
                     .on_action(cx.listener(Self::insert_newline))
                     .on_action(cx.listener(Self::insert_tab))
                     .on_action(cx.listener(Self::select_all))
@@ -1499,6 +1533,14 @@ impl Render for MultiBufferView {
                     .on_action(cx.listener(Self::move_to_line_end))
                     .on_action(cx.listener(Self::select_to_line_start))
                     .on_action(cx.listener(Self::select_to_line_end))
+                    .on_action(cx.listener(Self::move_to_doc_start))
+                    .on_action(cx.listener(Self::move_to_doc_end))
+                    .on_action(cx.listener(Self::select_to_doc_start))
+                    .on_action(cx.listener(Self::select_to_doc_end))
+                    .on_action(cx.listener(Self::page_up))
+                    .on_action(cx.listener(Self::page_down))
+                    .on_action(cx.listener(Self::select_page_up))
+                    .on_action(cx.listener(Self::select_page_down))
                     .on_key_down(cx.listener(Self::on_key_down))
                     .child(MultiBufferElement {
                         view: cx.entity().clone(),

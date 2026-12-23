@@ -1,5 +1,6 @@
 use crate::view::{
-    clamp_char_boundary, next_char_boundary, prev_char_boundary, prev_word_boundary,
+    clamp_char_boundary, next_char_boundary, next_word_boundary, prev_char_boundary,
+    prev_word_boundary,
 };
 use gpui::{Bounds, Keystroke, Pixels, ShapedLine, px};
 use std::cell::{Cell, RefCell};
@@ -141,7 +142,7 @@ impl SearchState {
         true
     }
 
-    pub fn delete_forward(&mut self) -> bool {
+    pub(crate) fn delete_forward(&mut self, unit: SearchMoveUnit) -> bool {
         if self.selection_range().is_some() {
             self.replace_selection_or_insert("");
             return true;
@@ -149,9 +150,13 @@ impl SearchState {
         if self.cursor >= self.query.len() {
             return false;
         }
-        let next = next_char_boundary(&self.query, self.cursor);
+        let end = match unit {
+            SearchMoveUnit::Line => self.query.len(),
+            SearchMoveUnit::Word => next_word_boundary(&self.query, self.cursor),
+            SearchMoveUnit::Char => next_char_boundary(&self.query, self.cursor),
+        };
         self.push_undo();
-        self.query.replace_range(self.cursor..next, "");
+        self.query.replace_range(self.cursor..end, "");
         true
     }
 
@@ -195,7 +200,7 @@ pub(crate) enum SearchCommand<'a> {
     Redo,
     Consume,
     Backspace(SearchMoveUnit),
-    Delete,
+    Delete(SearchMoveUnit),
     Insert(&'a str),
 }
 
@@ -227,7 +232,21 @@ pub(crate) fn parse_search_command(ks: &Keystroke) -> Option<SearchCommand<'_>> 
                 extend: ks.modifiers.shift,
             }),
             #[cfg(target_os = "macos")]
+            "up" => Some(SearchCommand::Move {
+                forward: false,
+                unit: SearchMoveUnit::Line,
+                extend: ks.modifiers.shift,
+            }),
+            #[cfg(target_os = "macos")]
+            "down" => Some(SearchCommand::Move {
+                forward: true,
+                unit: SearchMoveUnit::Line,
+                extend: ks.modifiers.shift,
+            }),
+            #[cfg(target_os = "macos")]
             "backspace" => Some(SearchCommand::Backspace(SearchMoveUnit::Line)),
+            #[cfg(target_os = "macos")]
+            "delete" => Some(SearchCommand::Delete(SearchMoveUnit::Line)),
             #[cfg(not(target_os = "macos"))]
             "left" => Some(SearchCommand::Move {
                 forward: false,
@@ -242,6 +261,42 @@ pub(crate) fn parse_search_command(ks: &Keystroke) -> Option<SearchCommand<'_>> 
             }),
             #[cfg(not(target_os = "macos"))]
             "backspace" => Some(SearchCommand::Backspace(SearchMoveUnit::Word)),
+            #[cfg(not(target_os = "macos"))]
+            "delete" => Some(SearchCommand::Delete(SearchMoveUnit::Word)),
+            _ => None,
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    if ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt {
+        return match ks.key.as_str() {
+            "a" => Some(SearchCommand::Move {
+                forward: false,
+                unit: SearchMoveUnit::Line,
+                extend: ks.modifiers.shift,
+            }),
+            "e" => Some(SearchCommand::Move {
+                forward: true,
+                unit: SearchMoveUnit::Line,
+                extend: ks.modifiers.shift,
+            }),
+            "k" => Some(SearchCommand::Delete(SearchMoveUnit::Line)),
+            "u" => Some(SearchCommand::Backspace(SearchMoveUnit::Line)),
+            "w" => Some(SearchCommand::Backspace(SearchMoveUnit::Word)),
+            "d" => Some(SearchCommand::Delete(SearchMoveUnit::Char)),
+            "h" => Some(SearchCommand::Backspace(SearchMoveUnit::Char)),
+            "b" => Some(SearchCommand::Move {
+                forward: false,
+                unit: SearchMoveUnit::Char,
+                extend: ks.modifiers.shift,
+            }),
+            "f" => Some(SearchCommand::Move {
+                forward: true,
+                unit: SearchMoveUnit::Char,
+                extend: ks.modifiers.shift,
+            }),
+            "p" => Some(SearchCommand::Step { forward: false }),
+            "n" => Some(SearchCommand::Step { forward: true }),
             _ => None,
         };
     }
@@ -280,7 +335,7 @@ pub(crate) fn parse_search_command(ks: &Keystroke) -> Option<SearchCommand<'_>> 
             extend: ks.modifiers.shift,
         }),
         "backspace" => Some(SearchCommand::Backspace(unit)),
-        "delete" => Some(SearchCommand::Delete),
+        "delete" => Some(SearchCommand::Delete(unit)),
         _ if !ks.modifiers.control => ks
             .key_char
             .as_deref()
@@ -364,7 +419,7 @@ mod tests {
     fn test_search_state_editing_and_history() {
         let mut s = SearchState::default();
         assert!(!s.backspace(SearchMoveUnit::Char));
-        assert!(!s.delete_forward());
+        assert!(!s.delete_forward(SearchMoveUnit::Char));
 
         s.replace_selection_or_insert("hello world");
         assert_eq!(s.query, "hello world");
@@ -380,7 +435,85 @@ mod tests {
         assert_eq!(s.query, "hello ");
 
         s.move_cursor(0, false);
-        assert!(s.delete_forward());
+        assert!(s.delete_forward(SearchMoveUnit::Char));
         assert_eq!(s.query, "ello ");
+        assert!(s.delete_forward(SearchMoveUnit::Word));
+        assert_eq!(s.query, " ");
+        s.replace_selection_or_insert("one two");
+        s.move_cursor(0, false);
+        assert!(s.delete_forward(SearchMoveUnit::Line));
+        assert_eq!(s.query, "");
+
+        let alt_del = Keystroke::parse("alt-delete").expect("alt-delete");
+        assert!(matches!(
+            parse_search_command(&alt_del),
+            Some(SearchCommand::Delete(SearchMoveUnit::Word))
+        ));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("cmd-delete").expect("cmd-delete")),
+                Some(SearchCommand::Delete(SearchMoveUnit::Line))
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("cmd-up").expect("cmd-up")),
+                Some(SearchCommand::Move {
+                    forward: false,
+                    unit: SearchMoveUnit::Line,
+                    extend: false
+                })
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("cmd-down").expect("cmd-down")),
+                Some(SearchCommand::Move {
+                    forward: true,
+                    unit: SearchMoveUnit::Line,
+                    extend: false
+                })
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("ctrl-a").expect("ctrl-a")),
+                Some(SearchCommand::Move {
+                    forward: false,
+                    unit: SearchMoveUnit::Line,
+                    extend: false
+                })
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("ctrl-e").expect("ctrl-e")),
+                Some(SearchCommand::Move {
+                    forward: true,
+                    unit: SearchMoveUnit::Line,
+                    extend: false
+                })
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("ctrl-k").expect("ctrl-k")),
+                Some(SearchCommand::Delete(SearchMoveUnit::Line))
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("ctrl-u").expect("ctrl-u")),
+                Some(SearchCommand::Backspace(SearchMoveUnit::Line))
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("ctrl-w").expect("ctrl-w")),
+                Some(SearchCommand::Backspace(SearchMoveUnit::Word))
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("ctrl-p").expect("ctrl-p")),
+                Some(SearchCommand::Step { forward: false })
+            ));
+            assert!(matches!(
+                parse_search_command(&Keystroke::parse("ctrl-n").expect("ctrl-n")),
+                Some(SearchCommand::Step { forward: true })
+            ));
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        assert!(matches!(
+            parse_search_command(&Keystroke::parse("ctrl-delete").expect("ctrl-delete")),
+            Some(SearchCommand::Delete(SearchMoveUnit::Word))
+        ));
     }
 }

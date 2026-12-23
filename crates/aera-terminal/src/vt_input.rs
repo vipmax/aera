@@ -87,11 +87,18 @@ pub fn encode_key_event(event: &KeyDownEvent, application_cursor_keys: bool) -> 
     let mods = &ks.modifiers;
 
     // Let Cmd+ shortcuts be handled by the view (copy/paste/clear/etc.), except
-    // macOS Cmd+Backspace which kills to the beginning of the line (Ctrl+U).
+    // macOS line-editing shortcuts: Cmd+Backspace (Ctrl+U), Cmd+Delete (Ctrl+K),
+    // Cmd+Left (Ctrl+A), and Cmd+Right (Ctrl+E).
     if mods.platform {
         #[cfg(target_os = "macos")]
-        if !mods.control && !mods.alt && !mods.shift && ks.key == "backspace" {
-            return Some(vec![0x15]);
+        if !mods.control && !mods.alt && !mods.shift {
+            match ks.key.as_str() {
+                "backspace" => return Some(vec![0x15]),
+                "delete" => return Some(vec![0x0b]),
+                "left" => return Some(vec![0x01]),
+                "right" => return Some(vec![0x05]),
+                _ => {}
+            }
         }
         return None;
     }
@@ -115,8 +122,13 @@ pub fn encode_key_event(event: &KeyDownEvent, application_cursor_keys: bool) -> 
         }
     }
 
+    let mod_param =
+        1 + u8::from(mods.shift) + (u8::from(mods.alt) << 1) + (u8::from(mods.control) << 2);
+
     let ss3_or_csi = |ch: u8| -> Vec<u8> {
-        if application_cursor_keys {
+        if mod_param > 1 {
+            format!("\x1b[1;{mod_param}{}", ch as char).into_bytes()
+        } else if application_cursor_keys {
             vec![0x1b, b'O', ch]
         } else {
             vec![0x1b, b'[', ch]
@@ -126,6 +138,9 @@ pub fn encode_key_event(event: &KeyDownEvent, application_cursor_keys: bool) -> 
     match ks.key.as_str() {
         "enter" => return Some(vec![b'\r']),
         "backspace" => {
+            if mods.control && !mods.alt {
+                return Some(vec![0x17]);
+            }
             if mods.alt {
                 return Some(vec![0x1b, 0x7f]);
             }
@@ -140,11 +155,39 @@ pub fn encode_key_event(event: &KeyDownEvent, application_cursor_keys: bool) -> 
         "escape" => return Some(vec![0x1b]),
         "up" => return Some(ss3_or_csi(b'A')),
         "down" => return Some(ss3_or_csi(b'B')),
-        "right" => return Some(ss3_or_csi(b'C')),
-        "left" => return Some(ss3_or_csi(b'D')),
-        "home" => return Some(b"\x1b[H".to_vec()),
-        "end" => return Some(b"\x1b[F".to_vec()),
-        "delete" => return Some(b"\x1b[3~".to_vec()),
+        "right" => {
+            if mods.alt && !mods.control && !mods.shift {
+                return Some(b"\x1bf".to_vec());
+            }
+            return Some(ss3_or_csi(b'C'));
+        }
+        "left" => {
+            if mods.alt && !mods.control && !mods.shift {
+                return Some(b"\x1bb".to_vec());
+            }
+            return Some(ss3_or_csi(b'D'));
+        }
+        "home" => {
+            if mod_param > 1 {
+                return Some(format!("\x1b[1;{mod_param}H").into_bytes());
+            }
+            return Some(b"\x1b[H".to_vec());
+        }
+        "end" => {
+            if mod_param > 1 {
+                return Some(format!("\x1b[1;{mod_param}F").into_bytes());
+            }
+            return Some(b"\x1b[F".to_vec());
+        }
+        "delete" => {
+            if mods.alt && !mods.control && !mods.shift {
+                return Some(b"\x1bd".to_vec());
+            }
+            if mod_param > 1 {
+                return Some(format!("\x1b[3;{mod_param}~").into_bytes());
+            }
+            return Some(b"\x1b[3~".to_vec());
+        }
         "pageup" => return Some(b"\x1b[5~".to_vec()),
         "pagedown" => return Some(b"\x1b[6~".to_vec()),
         "space" => {

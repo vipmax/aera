@@ -77,16 +77,27 @@ actions!(
         DeleteToPrevWord,
         DeleteToNextWord,
         DeleteToLineStart,
+        DeleteToLineEnd,
         Left,
         Right,
         MoveToPrevWord,
         MoveToNextWord,
+        MoveToLineStart,
+        MoveToLineEnd,
+        MoveToDocStart,
+        MoveToDocEnd,
         Up,
         Down,
         SelectLeft,
         SelectRight,
+        SelectUp,
+        SelectDown,
         SelectToPrevWord,
         SelectToNextWord,
+        SelectToLineStart,
+        SelectToLineEnd,
+        SelectToDocStart,
+        SelectToDocEnd,
         SelectAll,
         Home,
         End,
@@ -115,8 +126,12 @@ pub fn bind_keys_for_context(cx: &mut App, key_context: &'static str) {
         KeyBinding::new("down", Down, Some(key_context)),
         KeyBinding::new("shift-left", SelectLeft, Some(key_context)),
         KeyBinding::new("shift-right", SelectRight, Some(key_context)),
+        KeyBinding::new("shift-up", SelectUp, Some(key_context)),
+        KeyBinding::new("shift-down", SelectDown, Some(key_context)),
         KeyBinding::new("home", Home, Some(key_context)),
         KeyBinding::new("end", End, Some(key_context)),
+        KeyBinding::new("shift-home", SelectToDocStart, Some(key_context)),
+        KeyBinding::new("shift-end", SelectToDocEnd, Some(key_context)),
         KeyBinding::new("enter", Submit, Some(key_context)),
         KeyBinding::new("shift-enter", Newline, Some(key_context)),
         KeyBinding::new("alt-enter", Newline, Some(key_context)),
@@ -133,10 +148,30 @@ pub fn bind_keys_for_context(cx: &mut App, key_context: &'static str) {
         KeyBinding::new("alt-backspace", DeleteToPrevWord, Some(key_context)),
         KeyBinding::new("alt-delete", DeleteToNextWord, Some(key_context)),
         KeyBinding::new("cmd-backspace", DeleteToLineStart, Some(key_context)),
+        KeyBinding::new("cmd-delete", DeleteToLineEnd, Some(key_context)),
         KeyBinding::new("alt-left", MoveToPrevWord, Some(key_context)),
         KeyBinding::new("alt-right", MoveToNextWord, Some(key_context)),
         KeyBinding::new("alt-shift-left", SelectToPrevWord, Some(key_context)),
         KeyBinding::new("alt-shift-right", SelectToNextWord, Some(key_context)),
+        KeyBinding::new("cmd-left", MoveToLineStart, Some(key_context)),
+        KeyBinding::new("cmd-right", MoveToLineEnd, Some(key_context)),
+        KeyBinding::new("cmd-shift-left", SelectToLineStart, Some(key_context)),
+        KeyBinding::new("cmd-shift-right", SelectToLineEnd, Some(key_context)),
+        KeyBinding::new("cmd-up", MoveToDocStart, Some(key_context)),
+        KeyBinding::new("cmd-down", MoveToDocEnd, Some(key_context)),
+        KeyBinding::new("cmd-shift-up", SelectToDocStart, Some(key_context)),
+        KeyBinding::new("cmd-shift-down", SelectToDocEnd, Some(key_context)),
+        KeyBinding::new("ctrl-a", MoveToLineStart, Some(key_context)),
+        KeyBinding::new("ctrl-e", MoveToLineEnd, Some(key_context)),
+        KeyBinding::new("ctrl-k", DeleteToLineEnd, Some(key_context)),
+        KeyBinding::new("ctrl-u", DeleteToLineStart, Some(key_context)),
+        KeyBinding::new("ctrl-w", DeleteToPrevWord, Some(key_context)),
+        KeyBinding::new("ctrl-d", Delete, Some(key_context)),
+        KeyBinding::new("ctrl-h", Backspace, Some(key_context)),
+        KeyBinding::new("ctrl-b", Left, Some(key_context)),
+        KeyBinding::new("ctrl-f", Right, Some(key_context)),
+        KeyBinding::new("ctrl-p", Up, Some(key_context)),
+        KeyBinding::new("ctrl-n", Down, Some(key_context)),
     ]);
 
     #[cfg(not(target_os = "macos"))]
@@ -147,6 +182,10 @@ pub fn bind_keys_for_context(cx: &mut App, key_context: &'static str) {
         KeyBinding::new("ctrl-right", MoveToNextWord, Some(key_context)),
         KeyBinding::new("ctrl-shift-left", SelectToPrevWord, Some(key_context)),
         KeyBinding::new("ctrl-shift-right", SelectToNextWord, Some(key_context)),
+        KeyBinding::new("ctrl-home", MoveToDocStart, Some(key_context)),
+        KeyBinding::new("ctrl-end", MoveToDocEnd, Some(key_context)),
+        KeyBinding::new("ctrl-shift-home", SelectToDocStart, Some(key_context)),
+        KeyBinding::new("ctrl-shift-end", SelectToDocEnd, Some(key_context)),
         KeyBinding::new("ctrl-y", Redo, Some(key_context)),
     ]);
 }
@@ -726,6 +765,12 @@ impl<E: Clone> TextEditCore<E> {
     #[inline]
     pub fn next_boundary(&self, offset: usize) -> usize {
         aera_text::next_char_boundary(&self.content, offset)
+    }
+
+    /// Byte range of the `\n`-delimited line containing `offset` (excluding the newline).
+    #[inline]
+    pub fn line_bounds_at(&self, offset: usize) -> Range<usize> {
+        line_bounds_at(&self.content, offset)
     }
 
     /// Previous word/punctuation run boundary before `offset`, stopping at `stop_char` if provided.
@@ -1362,42 +1407,68 @@ impl TextInput {
         self.move_to(target, cx);
     }
 
-    fn up(&mut self, _: &Up, _window: &mut Window, cx: &mut Context<Self>) {
+    fn move_to_line_start(&mut self, _: &MoveToLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        let start = self.core.line_bounds_at(self.core.cursor_offset()).start;
+        self.move_to(start, cx);
+    }
+
+    fn move_to_line_end(&mut self, _: &MoveToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        let end = self.core.line_bounds_at(self.core.cursor_offset()).end;
+        self.move_to(end, cx);
+    }
+
+    fn move_to_doc_start(&mut self, _: &MoveToDocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, cx);
+    }
+
+    fn move_to_doc_end(&mut self, _: &MoveToDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.core.content.len(), cx);
+    }
+
+    fn up_target(&self) -> usize {
         let line_height = self.effective_line_height();
         let cur = self.core.cursor_offset();
         if let Some((cur_x, cur_y)) =
             cursor_screen_pos_in_segments(self.layouts_slice(), cur, line_height)
         {
             let target_y = cur_y - line_height * 0.5;
-            let next = index_for_segment_mouse_position(
+            index_for_segment_mouse_position(
                 &self.core.content,
                 self.layouts_slice(),
                 point(cur_x, target_y),
                 line_height,
-            );
-            self.move_to(next, cx);
+            )
         } else {
-            self.move_to(0, cx);
+            0
         }
     }
 
-    fn down(&mut self, _: &Down, _window: &mut Window, cx: &mut Context<Self>) {
+    fn down_target(&self) -> usize {
         let line_height = self.effective_line_height();
         let cur = self.core.cursor_offset();
         if let Some((cur_x, cur_y)) =
             cursor_screen_pos_in_segments(self.layouts_slice(), cur, line_height)
         {
             let target_y = cur_y + line_height * 1.5;
-            let next = index_for_segment_mouse_position(
+            index_for_segment_mouse_position(
                 &self.core.content,
                 self.layouts_slice(),
                 point(cur_x, target_y),
                 line_height,
-            );
-            self.move_to(next, cx);
+            )
         } else {
-            self.move_to(self.core.content.len(), cx);
+            self.core.content.len()
         }
+    }
+
+    fn up(&mut self, _: &Up, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.up_target();
+        self.move_to(next, cx);
+    }
+
+    fn down(&mut self, _: &Down, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.down_target();
+        self.move_to(next, cx);
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -1407,6 +1478,16 @@ impl TextInput {
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
         let next = self.core.next_boundary(self.core.cursor_offset());
+        self.select_to(next, cx);
+    }
+
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        let next = self.up_target();
+        self.select_to(next, cx);
+    }
+
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        let next = self.down_target();
         self.select_to(next, cx);
     }
 
@@ -1432,6 +1513,34 @@ impl TextInput {
             .core
             .next_word_boundary(self.core.cursor_offset(), None);
         self.select_to(next, cx);
+    }
+
+    fn select_to_line_start(
+        &mut self,
+        _: &SelectToLineStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = self.core.line_bounds_at(self.core.cursor_offset()).start;
+        self.select_to(start, cx);
+    }
+
+    fn select_to_line_end(&mut self, _: &SelectToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        let end = self.core.line_bounds_at(self.core.cursor_offset()).end;
+        self.select_to(end, cx);
+    }
+
+    fn select_to_doc_start(
+        &mut self,
+        _: &SelectToDocStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(0, cx);
+    }
+
+    fn select_to_doc_end(&mut self, _: &SelectToDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.core.content.len(), cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -1522,6 +1631,28 @@ impl TextInput {
                 line_start
             } else {
                 self.core.prev_boundary(cursor)
+            };
+            self.select_to(target, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_to_line_end(
+        &mut self,
+        _: &DeleteToLineEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core.selected_range.is_empty() {
+            let cursor = self.core.cursor_offset();
+            if cursor >= self.core.content.len() {
+                return;
+            }
+            let line_end = self.core.line_bounds_at(cursor).end;
+            let target = if line_end > cursor {
+                line_end
+            } else {
+                self.core.next_boundary(cursor)
             };
             self.select_to(target, cx);
         }
@@ -1907,16 +2038,27 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::delete_to_prev_word))
             .on_action(cx.listener(Self::delete_to_next_word))
             .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::delete_to_line_end))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::move_to_prev_word))
             .on_action(cx.listener(Self::move_to_next_word))
+            .on_action(cx.listener(Self::move_to_line_start))
+            .on_action(cx.listener(Self::move_to_line_end))
+            .on_action(cx.listener(Self::move_to_doc_start))
+            .on_action(cx.listener(Self::move_to_doc_end))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
             .on_action(cx.listener(Self::select_to_prev_word))
             .on_action(cx.listener(Self::select_to_next_word))
+            .on_action(cx.listener(Self::select_to_line_start))
+            .on_action(cx.listener(Self::select_to_line_end))
+            .on_action(cx.listener(Self::select_to_doc_start))
+            .on_action(cx.listener(Self::select_to_doc_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
@@ -2085,6 +2227,312 @@ mod blink_tests {
                 "first line"
             );
             cx.simulate_keystrokes("cmd-backspace");
+            assert_eq!(input.read_with(cx, |inp, _| inp.value().to_string()), "");
+        }
+    }
+
+    #[gpui::test]
+    fn move_and_select_line_bounds_respect_newlines_and_cmd_arrows(cx: &mut gpui::TestAppContext) {
+        use super::{
+            MoveToLineEnd, MoveToLineStart, SelectToLineEnd, SelectToLineStart, TextInput,
+            bind_keys,
+        };
+        use gpui::Focusable as _;
+
+        cx.update(bind_keys);
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        let text = "первая строка\nвторая строка";
+        let line2_start = "первая строка\n".len();
+        let mid = line2_start + "вторая ".len();
+
+        cx.update(|window, cx| {
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            input.update(cx, |inp, cx| {
+                inp.set_value(text, cx);
+                inp.move_to(mid, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to_line_start(&MoveToLineStart, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            line2_start..line2_start
+        );
+
+        // Calling MoveToLineStart again at col 0 of line 2 stays on line 2.
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to_line_start(&MoveToLineStart, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            line2_start..line2_start
+        );
+
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to_line_end(&MoveToLineEnd, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            text.len()..text.len()
+        );
+
+        input.update_in(cx, |inp, window, cx| {
+            inp.select_to_line_start(&SelectToLineStart, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            line2_start..text.len()
+        );
+
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to(line2_start, cx);
+            inp.select_to_line_end(&SelectToLineEnd, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            line2_start..text.len()
+        );
+
+        // Line 1 end stops before '\n'.
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to(0, cx);
+            inp.move_to_line_end(&MoveToLineEnd, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            "первая строка".len().."первая строка".len()
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            input.update_in(cx, |inp, _, cx| {
+                inp.move_to(mid, cx);
+            });
+            cx.simulate_keystrokes("cmd-left");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                line2_start..line2_start
+            );
+            cx.simulate_keystrokes("cmd-right");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                text.len()..text.len()
+            );
+            cx.simulate_keystrokes("cmd-shift-left");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                line2_start..text.len()
+            );
+            cx.simulate_keystrokes("cmd-left cmd-shift-right");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                line2_start..text.len()
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn doc_edges_vertical_select_delete_to_line_end_and_emacs_bindings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{
+            DeleteToLineEnd, MoveToDocEnd, MoveToDocStart, SelectDown, SelectToDocEnd,
+            SelectToDocStart, SelectUp, TextInput, Undo, bind_keys,
+        };
+        use gpui::Focusable as _;
+
+        cx.update(bind_keys);
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("Search", cx));
+        let text = "line one\nline two\nline three";
+        let line2_start = "line one\n".len();
+        let line2_end = line2_start + "line two".len();
+
+        cx.update(|window, cx| {
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            input.update(cx, |inp, cx| {
+                inp.set_value(text, cx);
+                inp.move_to(line2_start + 5, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        // Doc edge move & select actions + Shift+Home / Shift+End.
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to_doc_start(&MoveToDocStart, window, cx);
+        });
+        assert_eq!(input.read_with(cx, |inp, _| inp.selected_range()), 0..0);
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to_doc_end(&MoveToDocEnd, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            text.len()..text.len()
+        );
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to(line2_start, cx);
+            inp.select_to_doc_start(&SelectToDocStart, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            0..line2_start
+        );
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to(line2_end, cx);
+            inp.select_to_doc_end(&SelectToDocEnd, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            line2_end..text.len()
+        );
+
+        cx.simulate_keystrokes("shift-home");
+        assert!(input.read_with(cx, |inp, _| inp.selected_range().start == 0));
+        input.update_in(cx, |inp, _, cx| inp.move_to(line2_start, cx));
+        cx.simulate_keystrokes("shift-end");
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.selected_range()),
+            line2_start..text.len()
+        );
+
+        // SelectUp / SelectDown.
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to(line2_start, cx);
+            inp.select_up(&SelectUp, window, cx);
+        });
+        assert!(input.read_with(cx, |inp, _| inp.selected_range().start < line2_start));
+        input.update_in(cx, |inp, window, cx| {
+            inp.move_to(line2_start, cx);
+            inp.select_down(&SelectDown, window, cx);
+        });
+        assert!(input.read_with(cx, |inp, _| inp.selected_range().end > line2_end));
+
+        // DeleteToLineEnd deletes to '\n', then joins next line, and supports undo.
+        input.update_in(cx, |inp, window, cx| {
+            inp.set_value("alpha beta\ngamma", cx);
+            inp.move_to(5, cx);
+            inp.delete_to_line_end(&DeleteToLineEnd, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "alpha\ngamma"
+        );
+        input.update_in(cx, |inp, window, cx| {
+            inp.delete_to_line_end(&DeleteToLineEnd, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "alphagamma"
+        );
+        input.update_in(cx, |inp, window, cx| {
+            inp.undo(&Undo, window, cx);
+            inp.undo(&Undo, window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |inp, _| inp.value().to_string()),
+            "alpha beta\ngamma"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            input.update_in(cx, |inp, _, cx| {
+                inp.set_value(text, cx);
+                inp.move_to(line2_start + 5, cx);
+            });
+            cx.simulate_keystrokes("cmd-up");
+            assert_eq!(input.read_with(cx, |inp, _| inp.selected_range()), 0..0);
+            cx.simulate_keystrokes("cmd-down");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                text.len()..text.len()
+            );
+            cx.simulate_keystrokes("cmd-shift-up");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                0..text.len()
+            );
+            cx.simulate_keystrokes("cmd-up cmd-shift-down");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                0..text.len()
+            );
+
+            // Shift+Up / Shift+Down.
+            input.update_in(cx, |inp, _, cx| inp.move_to(line2_start, cx));
+            cx.simulate_keystrokes("shift-up");
+            assert!(input.read_with(cx, |inp, _| inp.selected_range().start < line2_start));
+            input.update_in(cx, |inp, _, cx| inp.move_to(line2_start, cx));
+            cx.simulate_keystrokes("shift-down");
+            assert!(input.read_with(cx, |inp, _| inp.selected_range().end > line2_end));
+
+            // Emacs shortcuts: Ctrl+A/E/B/F/P/N/H/D/W/K/U + Cmd+Delete.
+            input.update_in(cx, |inp, _, cx| {
+                inp.set_value(text, cx);
+                inp.move_to(line2_start + 4, cx);
+            });
+            cx.simulate_keystrokes("ctrl-a");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                line2_start..line2_start
+            );
+            cx.simulate_keystrokes("ctrl-e");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                line2_end..line2_end
+            );
+            cx.simulate_keystrokes("ctrl-b");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                (line2_end - 1)..(line2_end - 1)
+            );
+            cx.simulate_keystrokes("ctrl-f");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                line2_end..line2_end
+            );
+            cx.simulate_keystrokes("ctrl-p");
+            let line1_end = "line one".len();
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.selected_range()),
+                line1_end..line1_end
+            );
+            cx.simulate_keystrokes("ctrl-n");
+            assert!(input.read_with(cx, |inp, _| {
+                let off = inp.selected_range().start;
+                off >= line2_start && off <= line2_end
+            }));
+
+            input.update_in(cx, |inp, _, cx| {
+                inp.set_value("ab cd ef\ngh", cx);
+                inp.move_to(2, cx);
+            });
+            cx.simulate_keystrokes("ctrl-d");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.value().to_string()),
+                "abcd ef\ngh"
+            );
+            cx.simulate_keystrokes("ctrl-h");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.value().to_string()),
+                "acd ef\ngh"
+            );
+            cx.simulate_keystrokes("ctrl-e ctrl-w");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.value().to_string()),
+                "acd \ngh"
+            );
+            cx.simulate_keystrokes("ctrl-u");
+            assert_eq!(
+                input.read_with(cx, |inp, _| inp.value().to_string()),
+                "\ngh"
+            );
+            cx.simulate_keystrokes("ctrl-k");
+            assert_eq!(input.read_with(cx, |inp, _| inp.value().to_string()), "gh");
+            cx.simulate_keystrokes("cmd-delete");
             assert_eq!(input.read_with(cx, |inp, _| inp.value().to_string()), "");
         }
     }
