@@ -1080,20 +1080,42 @@ pub fn repo_relative_path<'a>(
     Cow::Borrowed(tree_relative_path)
 }
 
-/// Reads an unmodified file from disk into a `(Buffer, Excerpt)` pair ready for `MultiBuffer`.
-pub fn load_clean_file_buffer(full_path: &Path, relative_path: &str) -> Option<(Buffer, Excerpt)> {
-    let meta = std::fs::metadata(full_path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_CLEAN_FILE_BYTES {
-        return None;
+/// Outcome of attempting to load an unmodified file from disk for display in `MultiBuffer`.
+#[derive(Debug)]
+pub enum CleanFileLoad {
+    /// Text file loaded successfully and ready for `MultiBuffer`.
+    Loaded(Box<Buffer>, Excerpt),
+    /// Regular file that cannot be opened inside the text editor (binary bytes,
+    /// invalid UTF-8, or exceeds [`MAX_CLEAN_FILE_BYTES`]).
+    UnsupportedFile,
+    /// Missing path, non-regular file (such as a directory), or unreadable file.
+    Unavailable,
+}
+
+/// Reads an unmodified file from disk into a `(Buffer, Excerpt)` pair, distinguishing
+/// unsupported regular files from missing or unreadable paths.
+pub fn try_load_clean_file_buffer(full_path: &Path, relative_path: &str) -> CleanFileLoad {
+    let Ok(meta) = std::fs::metadata(full_path) else {
+        return CleanFileLoad::Unavailable;
+    };
+    if !meta.is_file() {
+        return CleanFileLoad::Unavailable;
+    }
+    if meta.len() > MAX_CLEAN_FILE_BYTES {
+        return CleanFileLoad::UnsupportedFile;
     }
 
-    let bytes = std::fs::read(full_path).ok()?;
+    let Ok(bytes) = std::fs::read(full_path) else {
+        return CleanFileLoad::Unavailable;
+    };
     let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
     if bytes[..probe_len].contains(&0) {
-        return None;
+        return CleanFileLoad::UnsupportedFile;
     }
 
-    let text = String::from_utf8(bytes).ok()?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return CleanFileLoad::UnsupportedFile;
+    };
     let disk_state = aera_multibuffer::FileDiskState::query(full_path);
     let path_arc: std::sync::Arc<str> = std::sync::Arc::from(relative_path);
     let buffer = Buffer::from_disk_text(
@@ -1111,7 +1133,15 @@ pub fn load_clean_file_buffer(full_path: &Path, relative_path: &str) -> Option<(
         None,
         true,
     );
-    Some((buffer, excerpt))
+    CleanFileLoad::Loaded(Box::new(buffer), excerpt)
+}
+
+/// Reads an unmodified file from disk into a `(Buffer, Excerpt)` pair ready for `MultiBuffer`.
+pub fn load_clean_file_buffer(full_path: &Path, relative_path: &str) -> Option<(Buffer, Excerpt)> {
+    match try_load_clean_file_buffer(full_path, relative_path) {
+        CleanFileLoad::Loaded(buffer, excerpt) => Some((*buffer, excerpt)),
+        CleanFileLoad::UnsupportedFile | CleanFileLoad::Unavailable => None,
+    }
 }
 
 #[cfg(test)]
@@ -1257,6 +1287,55 @@ mod tests {
         let bin_path = root.join("binary.dat");
         std::fs::write(&bin_path, [0_u8, 1, 2, 3]).expect("write binary");
         assert!(load_clean_file_buffer(&bin_path, "binary.dat").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn try_load_clean_file_buffer_classifies_unsupported_and_unavailable() {
+        let root = make_temp_tree("try-clean-buf");
+
+        let drawio_path = root.join("diagram.drawio");
+        std::fs::write(&drawio_path, "<mxfile><diagram/></mxfile>\n").expect("write drawio");
+        assert!(matches!(
+            try_load_clean_file_buffer(&drawio_path, "diagram.drawio"),
+            CleanFileLoad::Loaded(_, _)
+        ));
+
+        let nul_path = root.join("doc.docx");
+        std::fs::write(&nul_path, b"PK\x03\x04\x14\x00\x06\x00").expect("write docx");
+        assert!(matches!(
+            try_load_clean_file_buffer(&nul_path, "doc.docx"),
+            CleanFileLoad::UnsupportedFile
+        ));
+
+        // PDF with invalid UTF-8 bytes and no NUL byte.
+        let pdf_path = root.join("report.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n%%EOF\n").expect("write pdf");
+        assert!(matches!(
+            try_load_clean_file_buffer(&pdf_path, "report.pdf"),
+            CleanFileLoad::UnsupportedFile
+        ));
+
+        // Oversized regular file (> MAX_CLEAN_FILE_BYTES) falls back to UnsupportedFile.
+        let big_path = root.join("huge.bin");
+        let big_file = std::fs::File::create(&big_path).expect("create big");
+        big_file
+            .set_len(MAX_CLEAN_FILE_BYTES + 1)
+            .expect("extend big");
+        assert!(matches!(
+            try_load_clean_file_buffer(&big_path, "huge.bin"),
+            CleanFileLoad::UnsupportedFile
+        ));
+
+        assert!(matches!(
+            try_load_clean_file_buffer(&root.join("missing.pdf"), "missing.pdf"),
+            CleanFileLoad::Unavailable
+        ));
+        assert!(matches!(
+            try_load_clean_file_buffer(&root.join("src"), "src"),
+            CleanFileLoad::Unavailable
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }

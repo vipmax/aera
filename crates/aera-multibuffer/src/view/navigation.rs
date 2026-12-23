@@ -329,6 +329,7 @@ impl MultiBufferView {
 
     pub fn scroll_to_excerpt(&mut self, excerpt_idx: usize, cx: &mut Context<Self>) {
         if let Some(loc) = self.display_map.excerpt_locations.get(excerpt_idx) {
+            self.pending_reveal_row = None;
             let target = self.display_map.y_for_line(
                 loc.display_range.start,
                 self.theme.line_height,

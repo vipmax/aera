@@ -1664,6 +1664,300 @@ fn chat_image_file_link_opens_image_viewer_instead_of_multibuffer(cx: &mut gpui:
 }
 
 #[gpui::test]
+fn unsupported_files_open_with_system_without_opening_empty_editor(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-open-with-system-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let sub_dir = dir.join("docs");
+    std::fs::create_dir_all(&sub_dir).expect("temp dir");
+
+    // Non-UTF-8 PDF without NUL bytes.
+    let pdf_path = sub_dir.join("report.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n%%EOF\n").expect("write pdf");
+    // Binary DOCX with NUL bytes.
+    let docx_path = sub_dir.join("spec.docx");
+    std::fs::write(&docx_path, b"PK\x03\x04\x14\x00\x06\x00").expect("write docx");
+    // Corrupted raster image that the in-app decoder cannot load.
+    let bad_png_path = sub_dir.join("broken.png");
+    std::fs::write(&bad_png_path, b"not a valid png").expect("write bad png");
+    // Valid UTF-8 .drawio XML file should still open inside MultiBuffer.
+    let drawio_path = sub_dir.join("arch.drawio");
+    std::fs::write(&drawio_path, "<mxfile><diagram/></mxfile>\n").expect("write drawio");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Files, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+        app.workspace.clear_content(PanelId::Right);
+        if app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        app
+    });
+    cx.run_until_parked();
+
+    let assert_no_editor_opened = |cx: &mut gpui::TestAppContext| {
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    PanelId::ALL
+                        .into_iter()
+                        .all(|id| app.workspace.panel(id).content != Some(PanelContent::Editor)),
+                    "must not open or switch to an empty Editor panel"
+                );
+                assert!(
+                    app.multi_buffer.excerpts.is_empty(),
+                    "unsupported/missing files must not enter multi_buffer"
+                );
+                assert!(
+                    app.files.tree.selected_file_path.is_none(),
+                    "unsupported/missing files must not steal selected_file_path"
+                );
+            })
+            .expect("read window");
+    };
+
+    // 1. Missing path and directory must neither open an empty Editor nor call open_with_system.
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_in_multibuffer(&sub_dir.join("missing.pdf"), "docs/missing.pdf", cx);
+            app.open_file_in_multibuffer(&sub_dir, "docs", cx);
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(cx.opened_path(), None);
+    assert_no_editor_opened(cx);
+
+    // 2. Non-UTF-8 PDF opens with the system app without creating an empty Editor panel.
+    let pdf_for_open = pdf_path.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_in_multibuffer(&pdf_for_open, "docs/report.pdf", cx);
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(cx.opened_path(), Some(pdf_path));
+    assert_no_editor_opened(cx);
+
+    // 3. Binary DOCX link from Agent chat also opens with the system app.
+    let docx_str = docx_path.to_string_lossy().to_string();
+    window
+        .update(cx, |app, _, cx| {
+            app.agent_store.update(cx, |_, cx| {
+                cx.emit(aera_agent_chat::OpenFileRequested {
+                    path: docx_str.clone(),
+                    line: None,
+                });
+            });
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(cx.opened_path(), Some(docx_path));
+    assert_no_editor_opened(cx);
+
+    // 4. Undecodable local raster image falls back to the system app.
+    let bad_png_for_open = bad_png_path.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_in_multibuffer(&bad_png_for_open, "docs/broken.png", cx);
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(cx.opened_path(), Some(bad_png_path.clone()));
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.image_viewer.is_none());
+        })
+        .expect("read window");
+    assert_no_editor_opened(cx);
+
+    // 5. Valid UTF-8 .drawio XML file still opens inside MultiBuffer (no extra system open).
+    let drawio_for_open = drawio_path.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_in_multibuffer(&drawio_for_open, "docs/arch.drawio", cx);
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(cx.opened_path(), Some(bad_png_path));
+    window
+        .read_with(cx, |app, _| {
+            assert!(
+                app.multi_buffer
+                    .excerpts
+                    .iter()
+                    .any(|ex| ex.file_path.as_ref() == "docs/arch.drawio"),
+                "UTF-8 .drawio file should still open inside multi_buffer"
+            );
+        })
+        .expect("read window");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn file_context_menu_shows_reveal_and_system_open_actions(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::{Modifiers, point, px};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-file-ctx-menu-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let sub_dir = dir.join("docs");
+    std::fs::create_dir_all(&sub_dir).expect("temp dir");
+    let md_path = sub_dir.join("README.md");
+    std::fs::write(&md_path, "# Hi\n").expect("write md");
+    let pdf_path = sub_dir.join("report.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n%%EOF\n").expect("write pdf");
+    let bad_png_path = sub_dir.join("broken.png");
+    std::fs::write(&bad_png_path, b"not a valid png").expect("write png");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Files, cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let (md_for_open, pdf_for_open, png_for_open, dir_for_open) = (
+        md_path.clone(),
+        pdf_path.clone(),
+        bad_png_path.clone(),
+        sub_dir.clone(),
+    );
+
+    // 1. Local Markdown file: Preview + Open in Editor + Open with Default App + Reveal.
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                md_for_open,
+                "docs/README.md".to_string(),
+                false,
+                true,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("file-ctx-preview-markdown").is_some());
+    assert!(vcx.debug_bounds("file-ctx-open-editor").is_some());
+    assert!(vcx.debug_bounds("file-ctx-open-system").is_some());
+    assert!(vcx.debug_bounds("file-ctx-reveal-path").is_some());
+
+    // 2. Local non-Markdown file: Open in Editor + Open with Default App + Reveal (no Preview).
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                pdf_for_open,
+                "docs/report.pdf".to_string(),
+                false,
+                false,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("file-ctx-preview-markdown").is_none());
+    assert!(vcx.debug_bounds("file-ctx-open-editor").is_some());
+    assert!(vcx.debug_bounds("file-ctx-open-system").is_some());
+    assert!(vcx.debug_bounds("file-ctx-reveal-path").is_some());
+
+    // Clicking Open with Default App closes the context menu and invokes open_with_system.
+    let system_bounds = vcx
+        .debug_bounds("file-ctx-open-system")
+        .expect("open-system menu item bounds");
+    vcx.simulate_click(system_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.file_context_menu.is_none());
+        })
+        .expect("read window");
+    assert_eq!(cx.opened_path(), Some(pdf_path));
+
+    // 3. Local folder: only Reveal is shown.
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                dir_for_open,
+                "docs".to_string(),
+                true,
+                false,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("file-ctx-preview-markdown").is_none());
+    assert!(vcx.debug_bounds("file-ctx-open-editor").is_none());
+    assert!(vcx.debug_bounds("file-ctx-open-system").is_none());
+    assert!(vcx.debug_bounds("file-ctx-reveal-path").is_some());
+
+    // 4. Clicking Open in Editor on a local raster image closes the context menu cleanly.
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                png_for_open,
+                "docs/broken.png".to_string(),
+                false,
+                false,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let editor_bounds = vcx
+        .debug_bounds("file-ctx-open-editor")
+        .expect("open-editor menu item bounds");
+    vcx.simulate_click(editor_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.file_context_menu.is_none());
+        })
+        .expect("read window");
+    assert!(vcx.debug_bounds("file-ctx-open-editor").is_none());
+    assert_eq!(cx.opened_path(), Some(bad_png_path));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn settings_popup_toggles_without_replacing_panels_and_closes_on_escape(
     cx: &mut gpui::TestAppContext,
 ) {

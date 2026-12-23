@@ -183,7 +183,9 @@ async fn fetch_archive_to_path(url: &str, dest: &Path) -> Result<(), RemoteError
     }
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Duration::from_secs(30))
         .user_agent("aera-remote/0.1")
         .build()
         .map_err(|err| {

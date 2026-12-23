@@ -461,9 +461,23 @@ where
         .map_err(|_| "Tokio worker task exited before sending result".to_string())
 }
 
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
+        .user_agent("aera/0.1")
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))
+}
+
+fn download_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_READ_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(30))
         .user_agent("aera/0.1")
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
@@ -537,6 +551,21 @@ pub async fn install_agent(
             install_binary(base_bin_dir, &entry.id, &entry.version, target, progress_tx).await?;
         Ok(entry.to_installed_agent(Some(&exe_path)))
     } else if entry.distribution.npx.is_some() {
+        let env = entry
+            .distribution
+            .npx
+            .as_ref()
+            .and_then(|npx| npx.env.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let npx_found = tokio::task::spawn_blocking(move || {
+            crate::shell_env::find_executable_with_login_path("npx", &env).is_some()
+        })
+        .await
+        .unwrap_or(false);
+        if !npx_found {
+            return Err(crate::shell_env::npx_install_error(&entry.name));
+        }
         if let Some(tx) = &progress_tx {
             let _ = tx.try_send(1.0);
         }
@@ -563,14 +592,13 @@ pub async fn install_binary(
         .map_err(|e| format!("Failed to create target directory: {e}"))?;
 
     let archive_name = target.archive.rsplit('/').next().unwrap_or("archive.bin");
-    let temp_archive = std::env::temp_dir().join(format!(
-        "aera-acp-{}-{}-{}",
+    let temp_archive = target_dir.join(format!(
+        ".aera-acp-{}-{}.part",
         std::process::id(),
-        sanitize_segment(agent_id),
-        archive_name
+        sanitize_segment(archive_name),
     ));
 
-    let client = http_client(Duration::from_secs(120))?;
+    let client = download_http_client()?;
     let mut response = client
         .get(&target.archive)
         .send()
@@ -585,12 +613,18 @@ pub async fn install_binary(
         let mut out_file = tokio::fs::File::create(&temp_archive)
             .await
             .map_err(|e| format!("Failed to create temp file: {e}"))?;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("Failed to stream archive: {e}"))?
-        {
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) => {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&temp_archive).await;
+                    return Err(format!("Failed to stream archive: {err}"));
+                }
+            };
             if let Err(err) = out_file.write_all(&chunk).await {
+                drop(out_file);
                 let _ = tokio::fs::remove_file(&temp_archive).await;
                 return Err(format!("Failed to write downloaded archive: {err}"));
             }
@@ -654,8 +688,17 @@ pub async fn install_binary(
                 .map_err(|e| format!("Failed to extract zip: {e}"))?;
         } else {
             let dest = target_dir_clone.join(sanitize_cmd(&target_clone.cmd));
-            fs::copy(&temp_for_extract, &dest)
-                .map_err(|e| format!("Failed to copy binary: {e}"))?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create binary parent directory: {e}"))?;
+            }
+            if dest.exists() {
+                let _ = fs::remove_file(&dest);
+            }
+            if fs::rename(&temp_for_extract, &dest).is_err() {
+                fs::copy(&temp_for_extract, &dest)
+                    .map_err(|e| format!("Failed to copy binary: {e}"))?;
+            }
         }
 
         let exe_path = find_executable(&target_dir_clone, &target_clone.cmd).ok_or_else(|| {

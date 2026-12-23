@@ -32,8 +32,9 @@ use gpui::{
 
 use crate::content::PanelContent;
 use crate::files::{
-    FileEntry, FileSearchRequest, FileTreeState, RepoPathMode, VisibleFileRow,
+    CleanFileLoad, FileEntry, FileSearchRequest, FileTreeState, RepoPathMode, VisibleFileRow,
     load_clean_file_buffer, load_directories_batch, repo_relative_path, search_project_files,
+    try_load_clean_file_buffer,
 };
 use crate::git::{ComparisonTarget, GitBranchMetadata, GitChangeStatus, GitChangedFile};
 use crate::global_search::GlobalSearchState;
@@ -1943,6 +1944,8 @@ impl Render for AeraApp {
             let app_dismiss = cx.entity().clone();
             let app_editor = cx.entity().clone();
             let app_preview = cx.entity().clone();
+            let app_system = cx.entity().clone();
+            let app_reveal = cx.entity().clone();
             let callbacks = Rc::new(FileContextMenuCallbacks {
                 on_dismiss: Box::new(move |cx| {
                     app_dismiss.update(cx, AeraApp::close_file_context_menu);
@@ -1951,6 +1954,7 @@ impl Render for AeraApp {
                     let full = full_path.to_path_buf();
                     let rel = rel_path.to_string();
                     app_editor.update(cx, |this, cx| {
+                        this.close_file_context_menu(cx);
                         this.open_file_in_multibuffer(&full, &rel, cx);
                     });
                 }),
@@ -1959,6 +1963,24 @@ impl Render for AeraApp {
                     let rel = rel_path.to_string();
                     app_preview.update(cx, |this, cx| {
                         this.open_markdown_preview(full, rel, cx);
+                    });
+                }),
+                on_open_system: Box::new(move |full_path, cx| {
+                    let full = full_path.to_path_buf();
+                    app_system.update(cx, |this, cx| {
+                        this.close_file_context_menu(cx);
+                        if this.active_remote_project.is_none() {
+                            cx.open_with_system(&full);
+                        }
+                    });
+                }),
+                on_reveal_path: Box::new(move |full_path, cx| {
+                    let full = full_path.to_path_buf();
+                    app_reveal.update(cx, |this, cx| {
+                        this.close_file_context_menu(cx);
+                        if this.active_remote_project.is_none() {
+                            cx.reveal_path(&full);
+                        }
                     });
                 }),
             });

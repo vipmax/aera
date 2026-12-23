@@ -322,6 +322,7 @@ pub struct MultiBufferView {
     pub target_scroll_y: f64,
     pub max_code_width: f64,
     pub last_viewport_height: f64,
+    pub(crate) pending_reveal_row: Option<usize>,
     pub cache: Rc<RefCell<ShapeCache>>,
     pub last_event_time: Option<Instant>,
     pub last_frame_time: Option<Instant>,
@@ -403,6 +404,7 @@ impl MultiBufferView {
             target_scroll_y: 0.0,
             max_code_width: 0.0,
             last_viewport_height: 0.0,
+            pending_reveal_row: None,
             cache: Rc::new(RefCell::new(ShapeCache::new())),
             last_event_time: None,
             last_frame_time: None,
@@ -973,8 +975,10 @@ impl MultiBufferView {
 
     pub fn ensure_display_line_visible(&mut self, row: usize) {
         if self.last_viewport_height <= 0.0 {
+            self.pending_reveal_row = Some(row);
             return;
         }
+        self.pending_reveal_row = None;
         let line_h = f64::from(self.theme.line_height);
         let header_h = self.theme.header_height();
         let total_h = self
@@ -1019,6 +1023,7 @@ impl MultiBufferView {
             Arc::new(display_map.with_inline_blocks(blocks))
         };
         self.cache.borrow_mut().clear();
+        self.pending_reveal_row = None;
         self.hovered_close_file = None;
         self.hovered_preview_file = None;
         self.hovered_expand_line = None;
@@ -1052,6 +1057,7 @@ impl MultiBufferView {
         self.current_scroll_y = 0.0;
         self.target_scroll_y = 0.0;
         self.max_code_width = 0.0;
+        self.pending_reveal_row = None;
         self.last_frame_time = None;
         self.hovered_close_file = None;
         self.hovered_preview_file = None;
@@ -1154,6 +1160,7 @@ impl MultiBufferView {
             Arc::new(display_map.with_inline_blocks(blocks))
         };
         self.cache.borrow_mut().clear();
+        self.pending_reveal_row = None;
         self.hovered_close_file = None;
         self.hovered_preview_file = None;
         self.hovered_expand_line = None;

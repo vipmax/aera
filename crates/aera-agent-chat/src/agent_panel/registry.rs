@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::acp_registry::{ACPRegistryAgentEntry, InstalledAgent};
 
-use super::{AgentPanel, REFRESH_ICON_SVG, SEARCH_ICON_SVG};
+use super::{ALERT_SVG, AgentPanel, CLOSE_SVG, REFRESH_ICON_SVG, SEARCH_ICON_SVG};
 
 pub(super) struct RegistryEntryRow<'a> {
     pub(super) entry: &'a ACPRegistryAgentEntry,
@@ -139,6 +139,7 @@ impl AgentPanel {
         let scrollbar_color = theme.scrollbar;
         let is_loading = store.registry_loading;
         let error_msg = store.registry_error.clone();
+        let install_error = store.registry_install_error.clone();
         let installing_id = store.installing_agent_id.clone();
         let install_progress = store.install_progress;
         let query = if self.registry_search_open {
@@ -339,15 +340,58 @@ impl AgentPanel {
             .when_some(error_msg, |d, err| {
                 d.child(
                     div()
+                        .id("registry-error-banner")
+                        .debug_selector(|| "registry-error-banner".to_string())
                         .w_full()
                         .px(px(14.))
-                        .py(px(8.))
+                        .py(px(9.))
                         .bg(theme.danger_bg)
                         .border_b_1()
                         .border_color(theme.danger_border)
-                        .text_size(aera_ui::rem_px(11.5))
-                        .text_color(theme.danger)
-                        .child(SharedString::from(err)),
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(
+                            svg()
+                                .data(ALERT_SVG)
+                                .size(aera_ui::icon_px(14.))
+                                .mt(px(1.))
+                                .flex_shrink_0()
+                                .text_color(theme.danger),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(aera_ui::rem_px(11.5))
+                                .text_color(theme.danger)
+                                .child(SharedString::from(err)),
+                        )
+                        .child(
+                            div()
+                                .id("registry-error-dismiss")
+                                .debug_selector(|| "registry-error-dismiss".to_string())
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded(px(5.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| {
+                                        store.clear_registry_error(cx);
+                                    });
+                                }))
+                                .child(
+                                    svg()
+                                        .data(CLOSE_SVG)
+                                        .size(aera_ui::icon_px(11.))
+                                        .text_color(theme.danger),
+                                ),
+                        ),
                 )
             })
             .child(
@@ -389,6 +433,10 @@ impl AgentPanel {
                                     installing_id.as_deref() == Some(entry.id.as_str());
                                 let is_updating = store.is_agent_updating(&entry.id);
                                 let icon_path = store.registry_icon_path(&entry.id);
+                                let row_install_error = install_error
+                                    .as_ref()
+                                    .filter(|(failed_id, _)| failed_id == &entry.id)
+                                    .map(|(_, msg)| msg.clone());
                                 let is_supported = entry.is_supported_on_current_platform();
                                 let dist_label = entry.distribution_label();
                                 let name = SharedString::from(entry.name.clone());
@@ -786,6 +834,41 @@ impl AgentPanel {
                                                         .w(gpui::relative(fill_frac))
                                                         .rounded_full()
                                                         .bg(theme.accent),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(row_install_error, |d, err| {
+                                        d.child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "registry-agent-install-error".to_string()
+                                                })
+                                                .w_full()
+                                                .mt(px(2.))
+                                                .px(px(8.))
+                                                .py(px(6.))
+                                                .rounded(px(6.))
+                                                .bg(theme.danger_bg)
+                                                .border_1()
+                                                .border_color(theme.danger_border)
+                                                .flex()
+                                                .items_start()
+                                                .gap(px(6.))
+                                                .child(
+                                                    svg()
+                                                        .data(ALERT_SVG)
+                                                        .size(aera_ui::icon_px(12.))
+                                                        .mt(px(1.))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme.danger),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(aera_ui::rem_px(11.))
+                                                        .text_color(theme.danger)
+                                                        .child(SharedString::from(err)),
                                                 ),
                                         )
                                     })

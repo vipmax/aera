@@ -1,6 +1,7 @@
 use gpui::{img, pulsating_between};
 
 use crate::aura::{AURA_BREATHE_DURATION_MS, synced_pulse_element};
+use crate::theme::ALERT_SVG;
 
 use super::{
     AcpAuthState, AnyElement, ChatView, ClipboardItem, Context, Duration, FluentBuilder,
@@ -14,7 +15,6 @@ const KEY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const BUILDING_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13.5V3.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v10"/><path d="M10 6.5h2a1 1 0 0 1 1 1v6"/><path d="M2 13.5h12"/><path d="M5.5 5.25h1.5M5.5 8h1.5M5.5 10.75h1.5"/></svg>"#;
 const ARROW_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8h9"/><path d="M8.75 4.25L12.5 8l-3.75 3.75"/></svg>"#;
 const EXTERNAL_LINK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7.5 8.5"/></svg>"#;
-const ALERT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5"/><circle cx="8" cy="11.2" r="0.6" fill="currentColor"/></svg>"#;
 
 fn auth_method_svg(method_id: &str) -> &'static [u8] {
     let lower = method_id.to_ascii_lowercase();
@@ -573,6 +573,7 @@ impl ChatView {
     pub(crate) fn render_disconnected_top_banner(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let accent_hover = t.accent_hover;
+        let has_error = self.acp.disconnect_error.is_some();
         let subtitle: SharedString = self.acp.disconnect_error.as_deref().map_or_else(
             || SharedString::new_static("Connection lost. Reconnect or send a message to retry."),
             |err| SharedString::from(err.to_string()),
@@ -622,8 +623,7 @@ impl ChatView {
                             .child(
                                 div()
                                     .text_size(aera_ui::rem_px(11.))
-                                    .text_color(t.muted)
-                                    .truncate()
+                                    .text_color(if has_error { t.danger } else { t.muted })
                                     .child(subtitle),
                             ),
                     ),

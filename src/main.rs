@@ -202,6 +202,7 @@ fn main() {
         cx.background_executor()
             .spawn(async move {
                 http_client.warmup();
+                aera_agent_chat::warm_login_shell_path();
             })
             .detach();
 

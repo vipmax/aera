@@ -831,7 +831,8 @@ impl ChatView {
                 self.model.status_text = format!("Reconnecting… ({attempt})");
             }
             AcpEvent::Error(err) => {
-                let was_resuming_saved = self.acp.is_connecting && self.acp.pending_replay_clear;
+                let was_connecting = self.acp.is_connecting;
+                let was_resuming_saved = was_connecting && self.acp.pending_replay_clear;
                 self.acp.pending_replay_clear = false;
                 self.acp.awaiting_attach_replay = false;
                 self.acp.replay_buffer.clear();
@@ -854,6 +855,10 @@ impl ChatView {
                     self.acp.disconnect_error = Some(err);
                     self.model.status_text = "Failed to resume session".to_string();
                 } else {
+                    if was_connecting {
+                        self.acp.disconnect_error = Some(err.clone());
+                        self.model.status_text = "Failed to connect".to_string();
+                    }
                     let ops = self.model.push_system_error(&err);
                     self.apply_ops(ops);
                 }

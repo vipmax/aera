@@ -428,6 +428,7 @@ pub struct AgentSessionStore {
     registry_fetched_at: u64,
     pub(super) registry_loading: bool,
     pub(super) registry_error: Option<String>,
+    pub(super) registry_install_error: Option<(String, String)>,
     pub(super) installing_agent_id: Option<String>,
     pub(super) install_progress: f32,
     pub(super) updating_agent_ids: BTreeSet<String>,
@@ -556,6 +557,7 @@ impl AgentSessionStore {
             registry_fetched_at,
             registry_loading: false,
             registry_error: None,
+            registry_install_error: None,
             installing_agent_id: None,
             install_progress: 0.0,
             updating_agent_ids: BTreeSet::new(),
@@ -2139,6 +2141,11 @@ impl AgentSessionStore {
         &self.registry_agents
     }
 
+    #[cfg(test)]
+    pub(super) fn set_registry_agents_for_test(&mut self, agents: Vec<ACPRegistryAgentEntry>) {
+        self.registry_agents = agents;
+    }
+
     pub fn registry_icon_path(&self, agent_id: &str) -> Option<SharedString> {
         self.registry_icon_paths.get(agent_id).cloned()
     }
@@ -3427,6 +3434,7 @@ impl AgentSessionStore {
         }
         self.registry_loading = true;
         self.registry_error = None;
+        self.registry_install_error = None;
         cx.notify();
 
         let cached = self.registry_agents.clone();
@@ -3445,6 +3453,7 @@ impl AgentSessionStore {
                         store.registry_agents = agents;
                         store.registry_fetched_at = u64::try_from(unix_now_secs()).unwrap_or(0);
                         store.registry_error = None;
+                        store.registry_install_error = None;
                         store.save_registry();
                         store.sync_registry_icons(cx);
                     }
@@ -3458,14 +3467,23 @@ impl AgentSessionStore {
         .detach();
     }
 
+    /// Clears any visible ACP registry fetch or install error.
+    pub(super) fn clear_registry_error(&mut self, cx: &mut Context<Self>) {
+        self.registry_error = None;
+        self.registry_install_error = None;
+        cx.notify();
+    }
+
     /// Installs an agent from the ACP Registry (npx or native binary download).
     pub fn install_from_registry(&mut self, entry: ACPRegistryAgentEntry, cx: &mut Context<Self>) {
         if self.installing_agent_id.is_some() {
             return;
         }
-        self.installing_agent_id = Some(entry.id.clone());
+        let entry_id = entry.id.clone();
+        self.installing_agent_id = Some(entry_id.clone());
         self.install_progress = 0.0;
         self.registry_error = None;
+        self.registry_install_error = None;
         self.install_tasks.clear();
         cx.notify();
 
@@ -3497,9 +3515,11 @@ impl AgentSessionStore {
                     Ok(installed) => {
                         store.apply_installed_agent_update(installed);
                         store.registry_error = None;
+                        store.registry_install_error = None;
                     }
                     Err(err) => {
-                        store.registry_error = Some(err);
+                        store.registry_error = Some(err.clone());
+                        store.registry_install_error = Some((entry_id, err));
                     }
                 }
                 cx.notify();
@@ -3564,6 +3584,14 @@ impl AgentSessionStore {
         });
 
         self.installed_agents.retain(|a| a.id != agent_id);
+        if self
+            .registry_install_error
+            .as_ref()
+            .is_some_and(|(failed_id, _)| failed_id == agent_id)
+        {
+            self.registry_install_error = None;
+            self.registry_error = None;
+        }
         if !remaining_with_same_root {
             remove_agent_bin(&default_bin_dir(), agent_id);
         }

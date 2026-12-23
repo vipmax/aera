@@ -1536,6 +1536,7 @@ impl AeraApp {
             .map(|s| gpui::SharedString::from(s.to_string()));
         let img_path = full_path.to_path_buf();
         let backend = self.active_project_backend();
+        let is_remote = backend.as_ref().is_some_and(ProjectBackend::is_remote);
         let root_gen = self.files.tree.root_generation();
         cx.spawn(async move |this, cx| {
             let loaded = match backend {
@@ -1545,11 +1546,12 @@ impl AeraApp {
                         .await
                     {
                         Ok(bytes) => {
+                            let decode_path = img_path.clone();
                             cx.background_executor()
                                 .spawn(async move {
                                     aera_agent_chat::decode_image_bytes(
                                         bytes,
-                                        Some(&img_path),
+                                        Some(&decode_path),
                                         None,
                                     )
                                 })
@@ -1559,12 +1561,28 @@ impl AeraApp {
                     }
                 }
                 _ => {
+                    let load_path = img_path.clone();
                     cx.background_executor()
-                        .spawn(async move { aera_agent_chat::load_local_image(&img_path) })
+                        .spawn(async move { aera_agent_chat::load_local_image(&load_path) })
                         .await
                 }
             };
             let Ok((image, width, height)) = loaded else {
+                if !is_remote {
+                    let fallback_path = img_path.clone();
+                    let is_file = cx
+                        .background_executor()
+                        .spawn(async move { fallback_path.is_file() })
+                        .await;
+                    if is_file {
+                        let _ = this.update(cx, |app, cx| {
+                            if app.files.tree.root_generation() != root_gen {
+                                return;
+                            }
+                            cx.open_with_system(&img_path);
+                        });
+                    }
+                }
                 return;
             };
             let _ = this.update(cx, |app, cx| {
@@ -1587,12 +1605,7 @@ impl AeraApp {
         target_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        if aera_agent_chat::is_raster_image_path(full_path) {
-            self.open_image_file(full_path, cx);
-            return;
-        }
-        let panel_id = self.target_editor_panel(cx);
-        self.open_file_in_multibuffer_in_panel(panel_id, full_path, rel_path, target_line, cx);
+        self.open_file_in_multibuffer_inner(None, full_path, rel_path, target_line, cx);
     }
 
     pub(super) fn open_file_in_multibuffer_in_panel(
@@ -1603,13 +1616,17 @@ impl AeraApp {
         target_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        if aera_agent_chat::is_raster_image_path(full_path) {
-            self.open_image_file(full_path, cx);
-            return;
-        }
-        self.file_context_menu = None;
+        self.open_file_in_multibuffer_inner(Some(panel_id), full_path, rel_path, target_line, cx);
+    }
+
+    fn activate_editor_panel_for_file(
+        &mut self,
+        panel_id: PanelId,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
         let idx = panel_id.index();
-        self.clear_markdown_preview_in_panel(panel_id, cx);
+        let cleared_preview = self.clear_markdown_preview_in_panel(panel_id, cx);
         if let Some(gs) = self.slots[idx].global_search.as_mut()
             && gs.active
         {
@@ -1628,6 +1645,39 @@ impl AeraApp {
             self.workspace.toggle(panel_id);
             self.workspace.save();
         }
+        if cleared_preview
+            && let Some(target) = self.active_editor_focus_handle_in_panel(panel_id, cx)
+        {
+            self.pending_focus = Some(target);
+        }
+    }
+
+    fn open_file_in_multibuffer_inner(
+        &mut self,
+        preferred_panel: Option<PanelId>,
+        full_path: &Path,
+        rel_path: &str,
+        target_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        enum OpenFileOutcome {
+            Loaded {
+                rel_path: String,
+                buffer: Box<aera_multibuffer::Buffer>,
+                excerpt: aera_multibuffer::Excerpt,
+                sha256: Option<[u8; 32]>,
+            },
+            OpenWithSystem(PathBuf),
+            Unavailable,
+        }
+
+        if self.file_context_menu.take().is_some() {
+            cx.notify();
+        }
+        if aera_agent_chat::is_raster_image_path(full_path) {
+            self.open_image_file(full_path, cx);
+            return;
+        }
 
         let already_in_mb = self
             .multi_buffer
@@ -1636,6 +1686,8 @@ impl AeraApp {
             .any(|ex| ex.file_path.as_ref() == rel_path);
 
         if already_in_mb {
+            let panel_id = preferred_panel.unwrap_or_else(|| self.target_editor_panel(cx));
+            self.activate_editor_panel_for_file(panel_id, rel_path, cx);
             self.scroll_panel_editor_to_file_at(panel_id, rel_path, target_line, cx);
             cx.notify();
             return;
@@ -1645,60 +1697,83 @@ impl AeraApp {
         let full_path_buf = full_path.to_path_buf();
         let rel_path_owned = rel_path.to_string();
         let backend = self.active_project_backend();
-        cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let loaded: Option<(
-                String,
-                (
-                    aera_multibuffer::Buffer,
-                    aera_multibuffer::Excerpt,
-                    Option<[u8; 32]>,
-                ),
-            )> = match backend {
+            let outcome = match backend {
                 Some(ref backend) if backend.is_remote() => {
-                    backend.read_file_text(&full_path_buf).await.map(|f| {
-                        let sha = f.sha256;
-                        let (buf, ex) = f.into_buffer_excerpt(&rel_path_owned);
-                        (rel_path_owned, (buf, ex, sha))
-                    })
+                    match backend.read_file_text(&full_path_buf).await {
+                        Some(f) => {
+                            let sha256 = f.sha256;
+                            let (buffer, excerpt) = f.into_buffer_excerpt(&rel_path_owned);
+                            OpenFileOutcome::Loaded {
+                                rel_path: rel_path_owned,
+                                buffer: Box::new(buffer),
+                                excerpt,
+                                sha256,
+                            }
+                        }
+                        None => OpenFileOutcome::Unavailable,
+                    }
                 }
                 _ => {
                     cx.background_executor()
                         .spawn(async move {
-                            load_clean_file_buffer(&full_path_buf, &rel_path_owned)
-                                .map(|(buf, ex)| (rel_path_owned, (buf, ex, None)))
+                            match try_load_clean_file_buffer(&full_path_buf, &rel_path_owned) {
+                                CleanFileLoad::Loaded(buffer, excerpt) => OpenFileOutcome::Loaded {
+                                    rel_path: rel_path_owned,
+                                    buffer,
+                                    excerpt,
+                                    sha256: None,
+                                },
+                                CleanFileLoad::UnsupportedFile => {
+                                    OpenFileOutcome::OpenWithSystem(full_path_buf)
+                                }
+                                CleanFileLoad::Unavailable => OpenFileOutcome::Unavailable,
+                            }
                         })
                         .await
                 }
             };
 
-            let Some((rel_path, (buffer, excerpt, sha_opt))) = loaded else {
-                return;
-            };
             let _ = this.update(cx, |app, cx| {
                 if app.files.tree.root_generation() != root_gen {
                     return;
                 }
-                if let Some(sha) = sha_opt {
-                    app.remote_file_hashes.insert(rel_path.clone(), sha);
+                match outcome {
+                    OpenFileOutcome::OpenWithSystem(path) => {
+                        cx.open_with_system(&path);
+                    }
+                    OpenFileOutcome::Unavailable => {}
+                    OpenFileOutcome::Loaded {
+                        rel_path,
+                        buffer,
+                        excerpt,
+                        sha256,
+                    } => {
+                        let panel_id =
+                            preferred_panel.unwrap_or_else(|| app.target_editor_panel(cx));
+                        app.activate_editor_panel_for_file(panel_id, &rel_path, cx);
+                        if let Some(sha) = sha256 {
+                            app.remote_file_hashes.insert(rel_path.clone(), sha);
+                        }
+                        let already = app
+                            .multi_buffer
+                            .excerpts
+                            .iter()
+                            .any(|ex| ex.file_path.as_ref() == rel_path.as_str());
+                        if !already {
+                            Arc::make_mut(&mut app.multi_buffer).replace_file(
+                                &rel_path,
+                                vec![*buffer],
+                                vec![excerpt],
+                            );
+                            app.files.manually_opened.insert(rel_path.clone());
+                            app.refresh_display_map(cx);
+                        }
+                        app.scroll_panel_editor_to_file_at(panel_id, &rel_path, target_line, cx);
+                        cx.notify();
+                    }
                 }
-                let already = app
-                    .multi_buffer
-                    .excerpts
-                    .iter()
-                    .any(|ex| ex.file_path.as_ref() == rel_path.as_str());
-                if !already {
-                    Arc::make_mut(&mut app.multi_buffer).replace_file(
-                        &rel_path,
-                        vec![buffer],
-                        vec![excerpt],
-                    );
-                    app.files.manually_opened.insert(rel_path.clone());
-                    app.refresh_display_map(cx);
-                }
-                app.scroll_panel_editor_to_file_at(panel_id, &rel_path, target_line, cx);
-                cx.notify();
             });
         })
         .detach();

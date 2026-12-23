@@ -20,7 +20,7 @@ pub const DEFAULT_RELEASE_REPO_URL: &str = "https://github.com/vipmax/aera";
 
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const LOCAL_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const LOCAL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
+const LOCAL_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[must_use]
 pub fn default_release_base_url() -> String {
@@ -494,7 +494,8 @@ async fn download_release_bytes_locally(
 
     let client = reqwest::Client::builder()
         .connect_timeout(LOCAL_DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(LOCAL_DOWNLOAD_TIMEOUT)
+        .read_timeout(LOCAL_DOWNLOAD_READ_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(30))
         .user_agent("aera/0.1")
         .build()?;
 

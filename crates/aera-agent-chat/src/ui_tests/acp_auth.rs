@@ -1141,3 +1141,53 @@ fn test_remote_delta_attach_mid_turn_continues_existing_tool_group_and_streaming
         assert_eq!(v.model.counts().1, 5);
     });
 }
+
+#[gpui::test]
+fn test_acp_initial_connect_error_shows_in_disconnected_banner(cx: &mut TestAppContext) {
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded::<AcpCommand>();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model = ChatSessionModel::default();
+        v.acp.is_acp = true;
+        v.acp.is_connecting = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.launch_config = Some(crate::acp_client::AcpLaunchConfig {
+            agent_id: Some("codex-acp".to_string()),
+            agent_version: Some("2.17.0".to_string()),
+            command: "npx".to_string(),
+            args: vec![
+                "-y".to_string(),
+                "@agentclientprotocol/codex-acp@2.17.0".to_string(),
+            ],
+            env: BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            remote_cwd: None,
+            resume_session_id: None,
+            attach_session_id: None,
+            system_prompt: None,
+            transport: crate::acp_client::AcpTransport::Local,
+        });
+        v
+    });
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::Error(crate::shell_env::NPX_NOT_FOUND_MESSAGE.to_string()),
+                cx,
+            );
+            v.handle_acp_event(AcpEvent::Disconnected, cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.acp.is_disconnected());
+        assert_eq!(
+            v.acp.disconnect_error.as_deref(),
+            Some(crate::shell_env::NPX_NOT_FOUND_MESSAGE)
+        );
+    });
+    assert!(cx.debug_bounds("acp-disconnected-top-banner").is_some());
+}

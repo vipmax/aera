@@ -427,6 +427,11 @@ impl Element for MultiBufferElement {
         // within a frame (no 1-frame overlap when an embedded multibuffer grows).
         let (max_scroll_x, prev_max_code_w) = self.view.update(cx, |this, _| {
             this.last_viewport_height = viewport_h;
+            if viewport_h > 0.0
+                && let Some(row) = this.pending_reveal_row.take()
+            {
+                this.ensure_display_line_visible(row);
+            }
             this.target_scroll_y = clamp_finite_f64(this.target_scroll_y, 0.0, max_scroll);
             this.current_scroll_y = clamp_finite_f64(this.current_scroll_y, 0.0, max_scroll);
             let max_x = if this.max_code_width.is_finite() {

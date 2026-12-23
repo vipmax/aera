@@ -183,14 +183,25 @@ impl AeraApp {
         &mut self,
         full_path: PathBuf,
         rel_path: String,
+        is_dir: bool,
+        is_markdown: bool,
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
         self.history.context_menu = None;
         self.projects_panel.context_menu = None;
+        let is_local = self.active_remote_project.is_none();
+        if is_dir && !is_local {
+            self.file_context_menu = None;
+            cx.notify();
+            return;
+        }
         self.file_context_menu = Some(FileContextMenuState {
             full_path,
             rel_path,
+            is_dir,
+            is_markdown,
+            is_local,
             position,
         });
         cx.notify();
@@ -669,11 +680,12 @@ fn render_file_tree_row(
     let full_path = Arc::clone(&entry.full_path);
     let name = gpui::SharedString::from(Arc::clone(&entry.name));
     let can_preview_md = !is_dir && is_markdown_path(&entry.name);
-    let (md_rel_path, click_rel_path) = if can_preview_md {
-        let shared = rel_path.into_shared();
-        (Some(Arc::clone(&shared)), RowRelPath::Shared(shared))
+    let (md_rel_path, ctx_rel_path, click_rel_path) = if is_dir {
+        (None, Arc::clone(&entry.relative_path), rel_path)
     } else {
-        (None, rel_path)
+        let shared = rel_path.into_shared();
+        let md = can_preview_md.then(|| Arc::clone(&shared));
+        (md, Arc::clone(&shared), RowRelPath::Shared(shared))
     };
     let row_item_id = panel_id.index() * 100_000 + row_idx;
 
@@ -768,20 +780,22 @@ fn render_file_tree_row(
                     )
                 },
             )
-            .when_some(md_rel_path, |el, ctx_rel_path| {
+            .on_mouse_down(MouseButton::Right, {
                 let ctx_app = app_handle.clone();
                 let ctx_full_path = Arc::clone(&full_path);
-                el.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                move |ev, _, cx| {
                     cx.stop_propagation();
                     ctx_app.update(cx, |this, cx| {
                         this.open_file_context_menu(
                             ctx_full_path.to_path_buf(),
                             ctx_rel_path.to_string(),
+                            is_dir,
+                            can_preview_md,
                             ev.position,
                             cx,
                         );
                     });
-                })
+                }
             })
             .on_click(move |_, _, cx| {
                 app_handle.update(cx, |this, cx| {

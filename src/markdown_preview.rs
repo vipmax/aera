@@ -31,6 +31,9 @@ pub(crate) struct ActiveMarkdownPreview {
 pub(crate) struct FileContextMenuState {
     pub(crate) full_path: PathBuf,
     pub(crate) rel_path: String,
+    pub(crate) is_dir: bool,
+    pub(crate) is_markdown: bool,
+    pub(crate) is_local: bool,
     pub(crate) position: Point<Pixels>,
 }
 
@@ -38,6 +41,18 @@ pub(crate) struct FileContextMenuCallbacks {
     pub(crate) on_dismiss: Box<dyn Fn(&mut App)>,
     pub(crate) on_open_editor: Box<dyn Fn(&Path, &str, &mut App)>,
     pub(crate) on_preview_markdown: Box<dyn Fn(&Path, &str, &mut App)>,
+    pub(crate) on_open_system: Box<dyn Fn(&Path, &mut App)>,
+    pub(crate) on_reveal_path: Box<dyn Fn(&Path, &mut App)>,
+}
+
+const fn reveal_in_file_manager_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Reveal in Explorer"
+    } else {
+        "Open in File Manager"
+    }
 }
 
 pub(crate) fn render_file_context_menu(
@@ -50,11 +65,21 @@ pub(crate) fn render_file_context_menu(
     let cb_right = Rc::clone(callbacks);
     let cb_editor = Rc::clone(callbacks);
     let cb_preview = Rc::clone(callbacks);
+    let cb_system = Rc::clone(callbacks);
+    let cb_reveal = Rc::clone(callbacks);
 
     let full_for_editor = menu.full_path.clone();
     let rel_for_editor = menu.rel_path.clone();
     let full_for_preview = menu.full_path.clone();
     let rel_for_preview = menu.rel_path.clone();
+    let full_for_system = menu.full_path.clone();
+    let full_for_reveal = menu.full_path.clone();
+
+    let show_preview = !menu.is_dir && menu.is_markdown;
+    let show_open_editor = !menu.is_dir;
+    let show_open_system = !menu.is_dir && menu.is_local;
+    let show_reveal = menu.is_local;
+    let show_divider = (show_preview || show_open_editor) && (show_open_system || show_reveal);
 
     div()
         .id("file-context-menu-backdrop")
@@ -75,7 +100,7 @@ pub(crate) fn render_file_context_menu(
                 .child(
                     div()
                         .id("file-context-menu-card")
-                        .w(px(196.0))
+                        .w(px(208.0))
                         .p(px(4.0))
                         .rounded(px(8.0))
                         .bg(theme.card_bg())
@@ -87,54 +112,119 @@ pub(crate) fn render_file_context_menu(
                         .gap(px(2.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .id("file-ctx-preview-markdown")
-                                .w_full()
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .text_size(aera_ui::rem_px(12.0))
-                                .text_color(theme.foreground)
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(|s| s.bg(theme.button_hover_bg()))
-                                .child(render_icon(Icon::Eye, 13.0, theme.accent))
-                                .child("Preview Markdown")
-                                .on_click(move |_, _, cx| {
-                                    (cb_preview.on_preview_markdown)(
-                                        &full_for_preview,
-                                        &rel_for_preview,
-                                        cx,
-                                    );
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("file-ctx-open-editor")
-                                .w_full()
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .text_size(aera_ui::rem_px(12.0))
-                                .text_color(theme.foreground)
-                                .cursor(CursorStyle::PointingHand)
-                                .hover(|s| s.bg(theme.button_hover_bg()))
-                                .child(render_icon(Icon::Editor, 13.0, theme.gutter_foreground))
-                                .child("Open in Editor")
-                                .on_click(move |_, _, cx| {
-                                    (cb_editor.on_open_editor)(
-                                        &full_for_editor,
-                                        &rel_for_editor,
-                                        cx,
-                                    );
-                                }),
-                        ),
+                        .when(show_preview, |card| {
+                            card.child(
+                                div()
+                                    .id("file-ctx-preview-markdown")
+                                    .debug_selector(|| "file-ctx-preview-markdown".to_string())
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(aera_ui::rem_px(12.0))
+                                    .text_color(theme.foreground)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .child(render_icon(Icon::Eye, 13.0, theme.accent))
+                                    .child("Preview Markdown")
+                                    .on_click(move |_, _, cx| {
+                                        (cb_preview.on_preview_markdown)(
+                                            &full_for_preview,
+                                            &rel_for_preview,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
+                        .when(show_open_editor, |card| {
+                            card.child(
+                                div()
+                                    .id("file-ctx-open-editor")
+                                    .debug_selector(|| "file-ctx-open-editor".to_string())
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(aera_ui::rem_px(12.0))
+                                    .text_color(theme.foreground)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .child(render_icon(Icon::Editor, 13.0, theme.gutter_foreground))
+                                    .child("Open in Editor")
+                                    .on_click(move |_, _, cx| {
+                                        (cb_editor.on_open_editor)(
+                                            &full_for_editor,
+                                            &rel_for_editor,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
+                        .when(show_divider, |card| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .my(px(2.0))
+                                    .bg(theme.gutter_foreground.alpha(0.18)),
+                            )
+                        })
+                        .when(show_open_system, |card| {
+                            card.child(
+                                div()
+                                    .id("file-ctx-open-system")
+                                    .debug_selector(|| "file-ctx-open-system".to_string())
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(aera_ui::rem_px(12.0))
+                                    .text_color(theme.foreground)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .child(render_icon(Icon::Files, 13.0, theme.gutter_foreground))
+                                    .child("Open with Default App")
+                                    .on_click(move |_, _, cx| {
+                                        (cb_system.on_open_system)(&full_for_system, cx);
+                                    }),
+                            )
+                        })
+                        .when(show_reveal, |card| {
+                            card.child(
+                                div()
+                                    .id("file-ctx-reveal-path")
+                                    .debug_selector(|| "file-ctx-reveal-path".to_string())
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(aera_ui::rem_px(12.0))
+                                    .text_color(theme.foreground)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .child(render_icon(
+                                        Icon::FolderOpen,
+                                        13.0,
+                                        theme.gutter_foreground,
+                                    ))
+                                    .child(reveal_in_file_manager_label())
+                                    .on_click(move |_, _, cx| {
+                                        (cb_reveal.on_reveal_path)(&full_for_reveal, cx);
+                                    }),
+                            )
+                        }),
                 ),
         ))
         .into_any_element()

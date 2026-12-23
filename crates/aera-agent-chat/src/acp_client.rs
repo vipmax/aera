@@ -121,15 +121,10 @@ impl AcpLaunchConfig {
         );
     }
 
-    fn into_local_agent_config(mut self) -> AcpAgentConfig {
+    fn into_local_agent_config(mut self) -> Result<AcpAgentConfig, String> {
         self.resolve_profile_launch();
-        #[cfg(windows)]
-        let command = which::which(&self.command)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or(self.command);
-        #[cfg(not(windows))]
-        let command = self.command;
-        AcpAgentConfig::new(command).args(self.args).envs(self.env)
+        let command = crate::shell_env::resolve_command_and_env(&self.command, &mut self.env)?;
+        Ok(AcpAgentConfig::new(command).args(self.args).envs(self.env))
     }
 }
 
@@ -833,7 +828,14 @@ pub async fn run_acp_connection(
         return;
     }
 
-    let agent_cfg = config.clone().into_local_agent_config();
+    let agent_cfg = match config.clone().into_local_agent_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let _ = event_tx.send(AcpEvent::Error(err)).await;
+            let _ = event_tx.send(AcpEvent::Disconnected).await;
+            return;
+        }
+    };
     let auth_active = Arc::new(AtomicBool::new(false));
     let auth_active_dbg = Arc::clone(&auth_active);
     let dbg_tx = event_tx.clone();

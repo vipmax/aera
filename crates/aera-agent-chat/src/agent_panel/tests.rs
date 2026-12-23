@@ -3329,3 +3329,68 @@ fn composer_draft_persists_across_quit_and_restore_with_text_images_and_zero_msg
         "clearing the draft on a 0-message session must delete its empty saved record"
     );
 }
+
+#[gpui::test]
+fn test_registry_install_error_renders_banner_and_inline_card_and_dismisses(
+    cx: &mut TestAppContext,
+) {
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    window.update(|_, cx| {
+        store.update(cx, |s, cx| {
+            s.set_registry_agents_for_test(vec![crate::acp_registry::ACPRegistryAgentEntry {
+                id: "codex-acp".to_string(),
+                name: "Codex".to_string(),
+                version: "2.17.0".to_string(),
+                description: "OpenAI Codex via ACP".to_string(),
+                authors: Some(vec!["OpenAI".to_string()]),
+                distribution: crate::acp_registry::ACPRegistryDistribution {
+                    npx: Some(crate::acp_registry::ACPRegistryNpxDistribution {
+                        package: "@agentclientprotocol/codex-acp@2.17.0".to_string(),
+                        args: None,
+                        env: None,
+                    }),
+                    binary: None,
+                },
+                ..Default::default()
+            }]);
+            let msg = crate::shell_env::npx_install_error("Codex");
+            s.registry_error = Some(msg.clone());
+            s.registry_install_error = Some(("codex-acp".to_string(), msg));
+            cx.notify();
+        });
+        panel.update(cx, |p, cx| {
+            p.empty_tab = super::EmptyTab::Registry;
+            cx.notify();
+        });
+    });
+
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(window.debug_bounds("registry-error-banner").is_some());
+    assert!(
+        window
+            .debug_bounds("registry-agent-install-error")
+            .is_some()
+    );
+
+    let dismiss_bounds = window
+        .debug_bounds("registry-error-dismiss")
+        .expect("dismiss button bounds");
+    window.simulate_click(dismiss_bounds.center(), gpui::Modifiers::default());
+    window.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let s = store.read(cx);
+        assert!(s.registry_error.is_none());
+        assert!(s.registry_install_error.is_none());
+    });
+    assert!(window.debug_bounds("registry-error-banner").is_none());
+    assert!(
+        window
+            .debug_bounds("registry-agent-install-error")
+            .is_none()
+    );
+}

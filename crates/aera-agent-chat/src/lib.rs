@@ -24,6 +24,7 @@ pub mod model;
 mod quote;
 pub mod roles;
 mod selection;
+pub mod shell_env;
 mod text_input;
 mod theme;
 mod theme_vesper;
@@ -87,6 +88,7 @@ pub use roles::{
     AgentRole, compose_system_prompt, default_agent_roles, normalize_agent_roles,
     sanitize_role_slug, unique_role_id,
 };
+pub use shell_env::warm_login_shell_path;
 pub use text_input::OpenImageRequested;
 pub use theme::ChatTheme;
 pub use turn_diff::{
