@@ -378,6 +378,20 @@ pub(crate) struct ChangesPanelState {
     pub(crate) search_input: Entity<TextInput>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FilesInlineEdit {
+    CreateFile {
+        parent_dir: PathBuf,
+    },
+    CreateFolder {
+        parent_dir: PathBuf,
+    },
+    Rename {
+        target_path: Arc<Path>,
+        is_dir: bool,
+    },
+}
+
 pub(crate) struct FilesPanelState {
     pub(crate) tree: FileTreeState,
     pub(crate) search_open: bool,
@@ -386,6 +400,13 @@ pub(crate) struct FilesPanelState {
     pub(crate) manually_opened: HashSet<String>,
     pub(crate) reload_in_flight: bool,
     pub(crate) reload_pending: bool,
+    pub(crate) inline_edit: Option<Box<FilesInlineEdit>>,
+    pub(crate) inline_input: Entity<TextInput>,
+    pub(crate) inline_focus_sub: Option<gpui::Subscription>,
+    pub(crate) selected_target_dir: Option<PathBuf>,
+    pub(crate) error_message: Option<gpui::SharedString>,
+    #[cfg(test)]
+    pub(crate) test_trash_dir: Option<PathBuf>,
 }
 
 pub struct AeraApp {
@@ -426,7 +447,7 @@ pub struct AeraApp {
     last_focused_agent_panel: Option<PanelId>,
     pub(crate) is_editing_locked: bool,
     autosave_task: Option<gpui::Task<()>>,
-    file_context_menu: Option<FileContextMenuState>,
+    file_context_menu: Option<Box<FileContextMenuState>>,
     pending_focus: Option<FocusHandle>,
     review_state: Option<ReviewState>,
     image_viewer: Option<Entity<aera_agent_chat::ImageViewerModal>>,
@@ -935,6 +956,13 @@ impl AeraApp {
         })
         .detach();
 
+        let files_inline_input = cx.new(|cx| TextInput::new("File name...", cx).with_compact(true));
+        observe_text_notify(&files_inline_input, cx);
+        cx.subscribe(&files_inline_input, |this, _, _: &SubmitPrompt, cx| {
+            this.commit_files_inline_edit(cx);
+        })
+        .detach();
+
         let files_search_input = cx.new(|cx| TextInput::new("Filter files...", cx));
         let mut last_files_search_rev = files_search_input.read(cx).content_revision();
         cx.observe(&files_search_input, move |this, input, cx| {
@@ -1256,6 +1284,13 @@ impl AeraApp {
                 manually_opened: HashSet::new(),
                 reload_in_flight: false,
                 reload_pending: false,
+                inline_edit: None,
+                inline_input: files_inline_input,
+                inline_focus_sub: None,
+                selected_target_dir: None,
+                error_message: None,
+                #[cfg(test)]
+                test_trash_dir: None,
             },
             projects_panel: ProjectsPanelState::new(
                 projects_search_input,
@@ -1577,6 +1612,21 @@ impl AeraApp {
                 manually_opened: HashSet::new(),
                 reload_in_flight: false,
                 reload_pending: false,
+                inline_edit: None,
+                inline_input: {
+                    let inline_input =
+                        cx.new(|cx| TextInput::new("File name...", cx).with_compact(true));
+                    cx.subscribe(&inline_input, |this, _, _: &SubmitPrompt, cx| {
+                        this.commit_files_inline_edit(cx);
+                    })
+                    .detach();
+                    inline_input
+                },
+                inline_focus_sub: None,
+                selected_target_dir: None,
+                error_message: None,
+                #[cfg(test)]
+                test_trash_dir: None,
             },
             projects_panel: ProjectsPanelState::new(
                 cx.new(|cx| TextInput::new("Filter projects & agents...", cx)),
@@ -1986,10 +2036,14 @@ impl Render for AeraApp {
             render_commit_context_menu(menu, self.theme, &callbacks)
         });
 
-        let file_context_menu_element = self.file_context_menu.as_ref().map(|menu| {
+        let file_context_menu_element = self.file_context_menu.as_deref().map(|menu| {
             let app_dismiss = cx.entity().clone();
             let app_editor = cx.entity().clone();
             let app_preview = cx.entity().clone();
+            let app_new_file = cx.entity().clone();
+            let app_new_folder = cx.entity().clone();
+            let app_rename = cx.entity().clone();
+            let app_trash = cx.entity().clone();
             let app_system = cx.entity().clone();
             let app_reveal = cx.entity().clone();
             let callbacks = Rc::new(FileContextMenuCallbacks {
@@ -2009,6 +2063,30 @@ impl Render for AeraApp {
                     let rel = rel_path.to_string();
                     app_preview.update(cx, |this, cx| {
                         this.open_markdown_preview(full, rel, cx);
+                    });
+                }),
+                on_new_file: Box::new(move |parent_dir, window, cx| {
+                    let dir = parent_dir.to_path_buf();
+                    app_new_file.update(cx, |this, cx| {
+                        this.start_create_file(dir, window, cx);
+                    });
+                }),
+                on_new_folder: Box::new(move |parent_dir, window, cx| {
+                    let dir = parent_dir.to_path_buf();
+                    app_new_folder.update(cx, |this, cx| {
+                        this.start_create_folder(dir, window, cx);
+                    });
+                }),
+                on_rename: Box::new(move |full_path, is_dir, window, cx| {
+                    let path = full_path.to_path_buf();
+                    app_rename.update(cx, |this, cx| {
+                        this.start_rename_entry(path, is_dir, window, cx);
+                    });
+                }),
+                on_trash: Box::new(move |full_path, cx| {
+                    let path = full_path.to_path_buf();
+                    app_trash.update(cx, |this, cx| {
+                        this.trash_file_entry(path, cx);
                     });
                 }),
                 on_open_system: Box::new(move |full_path, cx| {
@@ -2132,6 +2210,18 @@ impl Render for AeraApp {
                         cx.stop_propagation();
                     } else if this.file_context_menu.is_some() {
                         this.close_file_context_menu(cx);
+                        cx.stop_propagation();
+                    } else if this.files.inline_edit.is_some() {
+                        let had_focus = this
+                            .files
+                            .inline_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        this.cancel_files_inline_edit(cx);
+                        if had_focus {
+                            window.focus(&this.focus_handle, cx);
+                        }
                         cx.stop_propagation();
                     } else if this.projects_panel.renaming_target.is_some() {
                         let had_focus = this

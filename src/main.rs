@@ -8,6 +8,7 @@
 mod app;
 mod content;
 mod empty_panel;
+mod file_ops;
 mod files;
 mod git;
 mod global_search;

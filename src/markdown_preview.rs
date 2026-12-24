@@ -32,6 +32,7 @@ pub(crate) struct FileContextMenuState {
     pub(crate) full_path: PathBuf,
     pub(crate) rel_path: String,
     pub(crate) is_dir: bool,
+    pub(crate) is_root: bool,
     pub(crate) is_markdown: bool,
     pub(crate) is_local: bool,
     pub(crate) position: Point<Pixels>,
@@ -41,6 +42,10 @@ pub(crate) struct FileContextMenuCallbacks {
     pub(crate) on_dismiss: Box<dyn Fn(&mut App)>,
     pub(crate) on_open_editor: Box<dyn Fn(&Path, &str, &mut App)>,
     pub(crate) on_preview_markdown: Box<dyn Fn(&Path, &str, &mut App)>,
+    pub(crate) on_new_file: Box<dyn Fn(&Path, &mut Window, &mut App)>,
+    pub(crate) on_new_folder: Box<dyn Fn(&Path, &mut Window, &mut App)>,
+    pub(crate) on_rename: Box<dyn Fn(&Path, bool, &mut Window, &mut App)>,
+    pub(crate) on_trash: Box<dyn Fn(&Path, &mut App)>,
     pub(crate) on_open_system: Box<dyn Fn(&Path, &mut App)>,
     pub(crate) on_reveal_path: Box<dyn Fn(&Path, &mut App)>,
 }
@@ -55,6 +60,14 @@ const fn reveal_in_file_manager_label() -> &'static str {
     }
 }
 
+const fn move_to_trash_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Move to Recycle Bin"
+    } else {
+        "Move to Trash"
+    }
+}
+
 pub(crate) fn render_file_context_menu(
     menu: &FileContextMenuState,
     theme: &'static Theme,
@@ -65,6 +78,10 @@ pub(crate) fn render_file_context_menu(
     let cb_right = Rc::clone(callbacks);
     let cb_editor = Rc::clone(callbacks);
     let cb_preview = Rc::clone(callbacks);
+    let cb_new_file = Rc::clone(callbacks);
+    let cb_new_folder = Rc::clone(callbacks);
+    let cb_rename = Rc::clone(callbacks);
+    let cb_trash = Rc::clone(callbacks);
     let cb_system = Rc::clone(callbacks);
     let cb_reveal = Rc::clone(callbacks);
 
@@ -72,14 +89,37 @@ pub(crate) fn render_file_context_menu(
     let rel_for_editor = menu.rel_path.clone();
     let full_for_preview = menu.full_path.clone();
     let rel_for_preview = menu.rel_path.clone();
+    let create_parent = if menu.is_dir {
+        menu.full_path.clone()
+    } else {
+        menu.full_path
+            .parent()
+            .map_or_else(|| menu.full_path.clone(), Path::to_path_buf)
+    };
+    let parent_for_new_file = create_parent.clone();
+    let parent_for_new_folder = create_parent;
+    let full_for_rename = menu.full_path.clone();
+    let is_dir_for_rename = menu.is_dir;
+    let full_for_trash = menu.full_path.clone();
     let full_for_system = menu.full_path.clone();
     let full_for_reveal = menu.full_path.clone();
 
     let show_preview = !menu.is_dir && menu.is_markdown;
     let show_open_editor = !menu.is_dir;
+    let show_create = menu.is_local;
+    let show_rename = menu.is_local && !menu.is_root;
     let show_open_system = !menu.is_dir && menu.is_local;
     let show_reveal = menu.is_local;
-    let show_divider = (show_preview || show_open_editor) && (show_open_system || show_reveal);
+    let show_trash = menu.is_local && !menu.is_root;
+
+    let has_open_section = show_preview || show_open_editor;
+    let has_edit_section = show_create || show_rename;
+    let has_system_section = show_open_system || show_reveal;
+    let show_divider_after_open = has_open_section && (has_edit_section || has_system_section);
+    let show_divider_after_edit = has_edit_section && has_system_section;
+    let show_divider_before_trash =
+        show_trash && (has_open_section || has_edit_section || has_system_section);
+    let danger_color = theme.diff_deleted_gutter;
 
     div()
         .id("file-context-menu-backdrop")
@@ -100,7 +140,7 @@ pub(crate) fn render_file_context_menu(
                 .child(
                     div()
                         .id("file-context-menu-card")
-                        .w(px(208.0))
+                        .w(px(216.0))
                         .p(px(4.0))
                         .rounded(px(8.0))
                         .bg(theme.card_bg())
@@ -166,7 +206,100 @@ pub(crate) fn render_file_context_menu(
                                     }),
                             )
                         })
-                        .when(show_divider, |card| {
+                        .when(show_divider_after_open, |card| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .my(px(2.0))
+                                    .bg(theme.gutter_foreground.alpha(0.18)),
+                            )
+                        })
+                        .when(show_create, |card| {
+                            card.child(
+                                div()
+                                    .id("file-ctx-new-file")
+                                    .debug_selector(|| "file-ctx-new-file".to_string())
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(aera_ui::rem_px(12.0))
+                                    .text_color(theme.foreground)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .child(render_icon(
+                                        Icon::FilePlus,
+                                        13.0,
+                                        theme.gutter_foreground,
+                                    ))
+                                    .child("New File")
+                                    .on_click(move |_, window, cx| {
+                                        (cb_new_file.on_new_file)(&parent_for_new_file, window, cx);
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("file-ctx-new-folder")
+                                    .debug_selector(|| "file-ctx-new-folder".to_string())
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(aera_ui::rem_px(12.0))
+                                    .text_color(theme.foreground)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .child(render_icon(
+                                        Icon::FolderPlus,
+                                        13.0,
+                                        theme.gutter_foreground,
+                                    ))
+                                    .child("New Folder")
+                                    .on_click(move |_, window, cx| {
+                                        (cb_new_folder.on_new_folder)(
+                                            &parent_for_new_folder,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
+                        .when(show_rename, |card| {
+                            card.child(
+                                div()
+                                    .id("file-ctx-rename")
+                                    .debug_selector(|| "file-ctx-rename".to_string())
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(aera_ui::rem_px(12.0))
+                                    .text_color(theme.foreground)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.bg(theme.button_hover_bg()))
+                                    .child(render_icon(Icon::Pencil, 13.0, theme.gutter_foreground))
+                                    .child("Rename")
+                                    .on_click(move |_, window, cx| {
+                                        (cb_rename.on_rename)(
+                                            &full_for_rename,
+                                            is_dir_for_rename,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
+                        .when(show_divider_after_edit, |card| {
                             card.child(
                                 div()
                                     .w_full()
@@ -222,6 +355,38 @@ pub(crate) fn render_file_context_menu(
                                     .child(reveal_in_file_manager_label())
                                     .on_click(move |_, _, cx| {
                                         (cb_reveal.on_reveal_path)(&full_for_reveal, cx);
+                                    }),
+                            )
+                        })
+                        .when(show_divider_before_trash, |card| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .my(px(2.0))
+                                    .bg(theme.gutter_foreground.alpha(0.18)),
+                            )
+                        })
+                        .when(show_trash, |card| {
+                            card.child(
+                                div()
+                                    .id("file-ctx-trash")
+                                    .debug_selector(|| "file-ctx-trash".to_string())
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(aera_ui::rem_px(12.0))
+                                    .text_color(danger_color)
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(danger_color.alpha(0.14)))
+                                    .child(render_icon(Icon::Trash, 13.0, danger_color))
+                                    .child(move_to_trash_label())
+                                    .on_click(move |_, _, cx| {
+                                        (cb_trash.on_trash)(&full_for_trash, cx);
                                     }),
                             )
                         }),

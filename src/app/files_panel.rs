@@ -1,4 +1,57 @@
+use gpui::ScrollStrategy;
+
 use super::*;
+use crate::file_ops;
+use crate::files::VisibleFilesSnapshot;
+
+/// Payload carried while dragging a file or folder row inside the Files tree.
+/// Uses `Arc<Path>` so initiating or cloning drags incurs zero path heap allocations
+/// and fits within a single 64-byte L1 cache line.
+#[derive(Clone, Debug)]
+pub(super) struct DraggedFileEntry {
+    pub(super) full_path: Arc<Path>,
+    pub(super) name: gpui::SharedString,
+    pub(super) is_dir: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<DraggedFileEntry>() <= 64);
+
+/// Floating drag preview chip rendered under the cursor during a Files tree drag.
+struct DraggedFilePreview {
+    name: gpui::SharedString,
+    is_dir: bool,
+    theme: &'static Theme,
+}
+
+impl gpui::Render for DraggedFilePreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let icon: gpui::AnyElement = if self.is_dir {
+            crate::icons::render_icon(Icon::Folder, 13.0, self.theme.accent).into_any_element()
+        } else {
+            aera_file_icons::render_file_icon(&self.name, 13.0, self.theme.gutter_foreground)
+        };
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(self.theme.card_bg())
+            .border_1()
+            .border_color(self.theme.accent.alpha(0.65))
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(icon)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(self.theme.foreground)
+                    .whitespace_nowrap()
+                    .child(self.name.clone()),
+            )
+    }
+}
 
 impl AeraApp {
     pub(super) fn toggle_files_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -91,6 +144,10 @@ impl AeraApp {
         self.files.search_task = None;
         self.files.reload_in_flight = false;
         self.files.reload_pending = false;
+        self.files.inline_edit = None;
+        self.files.inline_focus_sub = None;
+        self.files.selected_target_dir = None;
+        self.files.error_message = None;
         if let Some(root_to_load) = self.files.tree.set_root(dir) {
             self.spawn_load_file_dirs(vec![root_to_load], cx);
         } else {
@@ -102,6 +159,10 @@ impl AeraApp {
         self.files.search_task = None;
         self.files.reload_in_flight = false;
         self.files.reload_pending = false;
+        self.files.inline_edit = None;
+        self.files.inline_focus_sub = None;
+        self.files.selected_target_dir = None;
+        self.files.error_message = None;
         if let Some(root_to_load) = self.files.tree.set_remote_root(dir) {
             self.spawn_load_file_dirs(vec![root_to_load], cx);
         } else {
@@ -110,6 +171,7 @@ impl AeraApp {
     }
 
     pub(super) fn toggle_files_dir(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.files.selected_target_dir = Some(path.to_path_buf());
         if let Some(dir_to_load) = self.files.tree.toggle_expand(path) {
             self.spawn_load_file_dirs(vec![dir_to_load], cx);
         }
@@ -196,14 +258,20 @@ impl AeraApp {
             cx.notify();
             return;
         }
-        self.file_context_menu = Some(FileContextMenuState {
+        let is_root = self
+            .files
+            .tree
+            .root_dir()
+            .is_some_and(|root| root == full_path.as_path());
+        self.file_context_menu = Some(Box::new(FileContextMenuState {
             full_path,
             rel_path,
             is_dir,
+            is_root,
             is_markdown,
             is_local,
             position,
-        });
+        }));
         cx.notify();
     }
 
@@ -213,14 +281,537 @@ impl AeraApp {
         }
     }
 
+    fn default_create_target_dir(&self) -> Option<PathBuf> {
+        let root = self.files.tree.root_dir()?;
+        if let Some(selected) = &self.files.selected_target_dir
+            && selected.starts_with(root)
+            && selected.is_dir()
+        {
+            return Some(selected.clone());
+        }
+        Some(root.to_path_buf())
+    }
+
+    fn clear_files_search_for_inline_edit(&mut self, cx: &mut Context<Self>) {
+        if !self.files.tree.search_query().trim().is_empty() {
+            self.files.search_task = None;
+            self.files
+                .search_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            let _ = self.files.tree.set_search_query("");
+        }
+    }
+
+    fn scroll_files_panels_to_row(&self, row_idx: usize) {
+        for panel_id in PanelId::ALL {
+            let panel = self.workspace.panel(panel_id);
+            if panel.visible && panel.content == Some(PanelContent::Files) {
+                panel
+                    .scroll_handle
+                    .scroll_to_item(row_idx, ScrollStrategy::Nearest);
+            }
+        }
+    }
+
+    pub(super) fn start_create_file(
+        &mut self,
+        parent_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_inline_create(parent_dir, false, window, cx);
+    }
+
+    pub(super) fn start_create_folder(
+        &mut self,
+        parent_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_inline_create(parent_dir, true, window, cx);
+    }
+
+    fn start_inline_create(
+        &mut self,
+        parent_dir: PathBuf,
+        is_folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_remote_project.is_some() {
+            return;
+        }
+        self.file_context_menu = None;
+        self.files.error_message = None;
+        self.files.inline_focus_sub = None;
+        self.clear_files_search_for_inline_edit(cx);
+
+        let dirs_to_load = self.files.tree.expand_ancestors(&parent_dir);
+        if !dirs_to_load.is_empty() {
+            self.spawn_load_file_dirs(dirs_to_load, cx);
+        }
+
+        let placeholder = if is_folder {
+            "New folder name..."
+        } else {
+            "New file name..."
+        };
+        self.files.inline_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, cx);
+            input.set_value("", cx);
+        });
+
+        let snapshot = self.files.tree.visible_snapshot();
+        let insert_idx =
+            inline_create_insert_index(&snapshot, &parent_dir).map_or(0, |(idx, _)| idx);
+
+        let edit = if is_folder {
+            FilesInlineEdit::CreateFolder { parent_dir }
+        } else {
+            FilesInlineEdit::CreateFile { parent_dir }
+        };
+        self.files.inline_edit = Some(Box::new(edit));
+        self.scroll_files_panels_to_row(insert_idx);
+
+        let focus = self.files.inline_input.focus_handle(cx);
+        self.files.inline_focus_sub = Some(cx.on_focus_out(&focus, window, |this, _, _, cx| {
+            this.files.inline_focus_sub = None;
+            if this.files.inline_edit.is_some() {
+                this.commit_files_inline_edit(cx);
+            }
+        }));
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn start_rename_entry(
+        &mut self,
+        target_path: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_remote_project.is_some() {
+            return;
+        }
+        if self
+            .files
+            .tree
+            .root_dir()
+            .is_some_and(|root| root == target_path.as_path())
+        {
+            return;
+        }
+        self.file_context_menu = None;
+        self.files.error_message = None;
+        self.files.inline_focus_sub = None;
+
+        let current_name = target_path
+            .file_name()
+            .map_or_default(|n| n.to_string_lossy().into_owned());
+        let select_range = file_ops::rename_selection_range(&current_name, is_dir);
+        self.files.inline_input.update(cx, |input, cx| {
+            input.set_placeholder("New name...", cx);
+            input.set_value(current_name, cx);
+            input.select_range(select_range, cx);
+        });
+        self.files.inline_edit = Some(Box::new(FilesInlineEdit::Rename {
+            target_path: Arc::from(target_path),
+            is_dir,
+        }));
+
+        let focus = self.files.inline_input.focus_handle(cx);
+        self.files.inline_focus_sub = Some(cx.on_focus_out(&focus, window, |this, _, _, cx| {
+            this.files.inline_focus_sub = None;
+            if this.files.inline_edit.is_some() {
+                this.commit_files_inline_edit(cx);
+            }
+        }));
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_files_inline_edit(&mut self, cx: &mut Context<Self>) {
+        self.files.inline_focus_sub = None;
+        if self.files.inline_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn commit_files_inline_edit(&mut self, cx: &mut Context<Self>) {
+        self.files.inline_focus_sub = None;
+        let Some(edit) = self.files.inline_edit.take() else {
+            return;
+        };
+        let raw_name = self.files.inline_input.read(cx).value().trim().to_string();
+        if raw_name.is_empty() {
+            cx.notify();
+            return;
+        }
+
+        match *edit {
+            FilesInlineEdit::CreateFile { parent_dir } => {
+                match file_ops::create_file(&parent_dir, &raw_name) {
+                    Ok(created_path) => {
+                        self.files.error_message = None;
+                        if let Some(created_parent) = created_path.parent() {
+                            self.files.selected_target_dir = Some(created_parent.to_path_buf());
+                            let _ = self.files.tree.expand_ancestors(created_parent);
+                        }
+                        let rel_path = relative_display_path(
+                            &created_path,
+                            self.repo_root.as_deref(),
+                            self.project_path.as_deref(),
+                            self.files.tree.root_dir(),
+                        );
+                        self.files.tree.selected_file_path = Some(rel_path);
+                        self.reload_files_tree(true, cx);
+                        self.reload_repo(cx);
+                    }
+                    Err(err) => {
+                        self.files.error_message = Some(err.to_string().into());
+                        cx.notify();
+                    }
+                }
+            }
+            FilesInlineEdit::CreateFolder { parent_dir } => {
+                match file_ops::create_folder(&parent_dir, &raw_name) {
+                    Ok(created_dir) => {
+                        self.files.error_message = None;
+                        self.files.selected_target_dir = Some(created_dir.clone());
+                        let _ = self.files.tree.expand_ancestors(&created_dir);
+                        self.reload_files_tree(true, cx);
+                    }
+                    Err(err) => {
+                        self.files.error_message = Some(err.to_string().into());
+                        cx.notify();
+                    }
+                }
+            }
+            FilesInlineEdit::Rename {
+                target_path,
+                is_dir,
+            } => match file_ops::rename_entry(&target_path, &raw_name) {
+                Ok(new_path) => {
+                    self.files.error_message = None;
+                    if new_path.as_path() != target_path.as_ref() {
+                        self.handle_path_relocated(&target_path, &new_path, is_dir, cx);
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.files.error_message = Some(err.to_string().into());
+                    cx.notify();
+                }
+            },
+        }
+    }
+
+    pub(super) fn move_file_entry(
+        &mut self,
+        source: &Path,
+        target_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_remote_project.is_some() {
+            return;
+        }
+        self.file_context_menu = None;
+        self.files.error_message = None;
+        if self
+            .files
+            .tree
+            .root_dir()
+            .is_some_and(|root| root == source)
+        {
+            return;
+        }
+        let is_dir = std::fs::symlink_metadata(source).is_ok_and(|m| m.is_dir());
+        match file_ops::move_entry(source, &target_dir) {
+            Ok(dest) => {
+                let _ = self.files.tree.expand_ancestors(&target_dir);
+                self.files.selected_target_dir = Some(target_dir);
+                self.handle_path_relocated(source, &dest, is_dir, cx);
+            }
+            Err(err) => {
+                self.files.error_message = Some(err.to_string().into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn import_external_paths(
+        &mut self,
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_remote_project.is_some() || sources.is_empty() {
+            return;
+        }
+        self.file_context_menu = None;
+        self.files.error_message = None;
+        let root_gen = self.files.tree.root_generation();
+        let target_for_bg = target_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { file_ops::copy_external_entries(&sources, &target_for_bg) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.files.tree.root_generation() != root_gen {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        app.files.error_message = None;
+                        let _ = app.files.tree.expand_ancestors(&target_dir);
+                        app.files.selected_target_dir = Some(target_dir);
+                        app.reload_files_tree(true, cx);
+                        app.reload_repo(cx);
+                    }
+                    Err(err) => {
+                        app.files.error_message = Some(err.to_string().into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn trash_file_entry(&mut self, target_path: PathBuf, cx: &mut Context<Self>) {
+        if self.active_remote_project.is_some() {
+            return;
+        }
+        self.file_context_menu = None;
+        self.files.error_message = None;
+        if self
+            .files
+            .tree
+            .root_dir()
+            .is_some_and(|root| root == target_path.as_path())
+        {
+            return;
+        }
+        let root_gen = self.files.tree.root_generation();
+        let target_for_bg = target_path.clone();
+        #[cfg(test)]
+        let test_trash_dir = self.files.test_trash_dir.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(test)]
+                    if let Some(trash_dir) = test_trash_dir {
+                        return file_ops::move_to_trash_directory(&target_for_bg, &trash_dir)
+                            .map(|_| ());
+                    }
+                    file_ops::move_to_trash(&target_for_bg)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.files.tree.root_generation() != root_gen {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        app.files.error_message = None;
+                        app.handle_path_trashed(&target_path, cx);
+                    }
+                    Err(err) => {
+                        app.files.error_message = Some(err.to_string().into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_path_relocated(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if is_dir {
+            self.files.tree.remap_expanded_prefix(old_path, new_path);
+        }
+        if let Some(sel) = self.files.selected_target_dir.clone()
+            && let Ok(rel) = sel.strip_prefix(old_path)
+        {
+            self.files.selected_target_dir = Some(new_path.join(rel));
+        }
+
+        let old_rel = relative_display_path(
+            old_path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files.tree.root_dir(),
+        );
+        let new_rel = relative_display_path(
+            new_path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files.tree.root_dir(),
+        );
+        let old_prefix = format!("{old_rel}/");
+
+        // Reconcile Markdown previews referencing the old path.
+        let mut preview_reopened_for_target = false;
+        for panel_id in PanelId::ALL {
+            let preview_match = self.slots[panel_id.index()]
+                .markdown_preview
+                .as_ref()
+                .and_then(|p| {
+                    if p.full_path == old_path {
+                        Some((new_path.to_path_buf(), new_rel.clone()))
+                    } else if let Ok(suffix) = p.full_path.strip_prefix(old_path) {
+                        let updated_full = new_path.join(suffix);
+                        let updated_rel = relative_display_path(
+                            &updated_full,
+                            self.repo_root.as_deref(),
+                            self.project_path.as_deref(),
+                            self.files.tree.root_dir(),
+                        );
+                        Some((updated_full, updated_rel))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((updated_full, updated_rel)) = preview_match {
+                if is_markdown_path(&updated_rel) {
+                    preview_reopened_for_target = true;
+                    self.open_markdown_preview_in_panel(panel_id, updated_full, updated_rel, cx);
+                } else {
+                    self.clear_markdown_preview_in_panel(panel_id, cx);
+                }
+            }
+        }
+
+        // Reconcile open clean files in MultiBuffer.
+        let affected_manual: Vec<String> = self
+            .files
+            .manually_opened
+            .iter()
+            .filter(|p| p.as_str() == old_rel || p.starts_with(&old_prefix))
+            .cloned()
+            .collect();
+        let was_open_single_file = !is_dir && affected_manual.iter().any(|p| p == &old_rel);
+        let mut removed_any = false;
+        for stale in affected_manual {
+            self.files.manually_opened.remove(&stale);
+            if Arc::make_mut(&mut self.multi_buffer).remove_file(&stale) {
+                removed_any = true;
+            }
+        }
+        if let Some(sel) = self.files.tree.selected_file_path.as_deref() {
+            if sel == old_rel {
+                self.files.tree.selected_file_path = (!is_dir).then(|| new_rel.clone());
+            } else if let Some(suffix) = sel.strip_prefix(&old_prefix) {
+                self.files.tree.selected_file_path = Some(format!("{new_rel}/{suffix}"));
+            }
+        }
+        if removed_any {
+            self.refresh_display_map(cx);
+        }
+        if was_open_single_file && !preview_reopened_for_target {
+            self.open_file_in_multibuffer(new_path, &new_rel, cx);
+        }
+
+        self.reload_files_tree(true, cx);
+        self.reload_repo(cx);
+    }
+
+    fn handle_path_trashed(&mut self, trashed_path: &Path, cx: &mut Context<Self>) {
+        self.files.tree.remove_expanded_prefix(trashed_path);
+        if self
+            .files
+            .selected_target_dir
+            .as_deref()
+            .is_some_and(|dir| dir.starts_with(trashed_path))
+        {
+            self.files.selected_target_dir = None;
+        }
+        if matches!(
+            self.files.inline_edit.as_deref(),
+            Some(
+                FilesInlineEdit::CreateFile { parent_dir }
+                    | FilesInlineEdit::CreateFolder { parent_dir }
+            ) if parent_dir.starts_with(trashed_path)
+        ) || matches!(
+            self.files.inline_edit.as_deref(),
+            Some(FilesInlineEdit::Rename { target_path, .. }) if target_path.starts_with(trashed_path)
+        ) {
+            self.files.inline_edit = None;
+            self.files.inline_focus_sub = None;
+        }
+
+        let trashed_rel = relative_display_path(
+            trashed_path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files.tree.root_dir(),
+        );
+        let trashed_prefix = format!("{trashed_rel}/");
+
+        for panel_id in PanelId::ALL {
+            let should_close = self.slots[panel_id.index()]
+                .markdown_preview
+                .as_ref()
+                .is_some_and(|p| p.full_path.starts_with(trashed_path));
+            if should_close {
+                self.clear_markdown_preview_in_panel(panel_id, cx);
+            }
+        }
+
+        let affected_manual: Vec<String> = self
+            .files
+            .manually_opened
+            .iter()
+            .filter(|p| p.as_str() == trashed_rel || p.starts_with(&trashed_prefix))
+            .cloned()
+            .collect();
+        let mut removed_any = false;
+        for stale in affected_manual {
+            self.files.manually_opened.remove(&stale);
+            if Arc::make_mut(&mut self.multi_buffer).remove_file(&stale) {
+                removed_any = true;
+            }
+        }
+        if self
+            .files
+            .tree
+            .selected_file_path
+            .as_deref()
+            .is_some_and(|sel| sel == trashed_rel || sel.starts_with(&trashed_prefix))
+        {
+            self.files.tree.selected_file_path = None;
+        }
+        if removed_any {
+            self.refresh_display_map(cx);
+        }
+
+        self.reload_files_tree(true, cx);
+        self.reload_repo(cx);
+    }
+
     pub(super) fn render_files_header_extra(
         &self,
         panel_id: PanelId,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let root_label = self.files.tree.root_name().unwrap_or("").to_string();
+        let root_label = self.files.tree.root_name_arc().map_or_else(
+            || gpui::SharedString::new_static(""),
+            gpui::SharedString::from,
+        );
         let can_collapse = self.files.tree.can_collapse_all();
+        let can_mutate_local =
+            self.active_remote_project.is_none() && self.files.tree.root_dir().is_some();
         let search_color = if self.files.search_open {
             theme.accent
         } else {
@@ -251,6 +842,51 @@ impl AeraApp {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .when(can_mutate_local, |actions| {
+                        actions
+                            .child(
+                                div()
+                                    .debug_selector(|| "files-header-new-file".to_string())
+                                    .child(
+                                        IconButton::new(
+                                            ("files-new-file", panel_id.index()),
+                                            Icon::FilePlus,
+                                            theme.gutter_foreground,
+                                            theme,
+                                            cx.listener(|this, _, window, cx| {
+                                                if let Some(dir) = this.default_create_target_dir()
+                                                {
+                                                    this.start_create_file(dir, window, cx);
+                                                }
+                                            }),
+                                        )
+                                        .icon_size(13.0)
+                                        .frame(22.0, 22.0, 5.0)
+                                        .tooltip("New File", theme),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "files-header-new-folder".to_string())
+                                    .child(
+                                        IconButton::new(
+                                            ("files-new-folder", panel_id.index()),
+                                            Icon::FolderPlus,
+                                            theme.gutter_foreground,
+                                            theme,
+                                            cx.listener(|this, _, window, cx| {
+                                                if let Some(dir) = this.default_create_target_dir()
+                                                {
+                                                    this.start_create_folder(dir, window, cx);
+                                                }
+                                            }),
+                                        )
+                                        .icon_size(13.0)
+                                        .frame(22.0, 22.0, 5.0)
+                                        .tooltip("New Folder", theme),
+                                    ),
+                            )
+                    })
                     .when(can_collapse, |actions| {
                         actions.child(
                             IconButton::new(
@@ -264,7 +900,8 @@ impl AeraApp {
                                 }),
                             )
                             .icon_size(13.0)
-                            .frame(22.0, 22.0, 5.0),
+                            .frame(22.0, 22.0, 5.0)
+                            .tooltip("Collapse All", theme),
                         )
                     })
                     .child(
@@ -278,7 +915,8 @@ impl AeraApp {
                             }),
                         )
                         .icon_size(13.0)
-                        .frame(22.0, 22.0, 5.0),
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Refresh", theme),
                     )
                     .child(
                         IconButton::new(
@@ -291,7 +929,8 @@ impl AeraApp {
                             }),
                         )
                         .icon_size(13.0)
-                        .frame(22.0, 22.0, 5.0),
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Filter Files", theme),
                     ),
             )
     }
@@ -349,6 +988,54 @@ impl AeraApp {
             .into_any_element()
     }
 
+    fn render_files_error_banner(
+        &self,
+        panel_id: PanelId,
+        message: gpui::SharedString,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = self.theme;
+        let danger = theme.diff_deleted_gutter;
+        div()
+            .w_full()
+            .px_2()
+            .py_1()
+            .bg(danger.alpha(0.14))
+            .border_b_1()
+            .border_color(danger.alpha(0.32))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .debug_selector(|| "files-error-banner".to_string())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(aera_ui::rem_px(11.0))
+                    .text_color(danger)
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(message),
+            )
+            .child(
+                IconButton::new(
+                    ("files-error-dismiss", panel_id.index()),
+                    Icon::Close,
+                    danger,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.files.error_message = None;
+                        cx.notify();
+                    }),
+                )
+                .icon_size(10.0)
+                .frame(16.0, 16.0, 4.0),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_files_tree(
         &self,
         panel_id: PanelId,
@@ -356,17 +1043,45 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
+        let is_local = self.active_remote_project.is_none();
+        let root_dir = self.files.tree.root_path_arc();
         let search_bar = self
             .files
             .search_open
             .then(|| self.render_files_search_bar(panel_id, cx));
+        let error_banner = self
+            .files
+            .error_message
+            .clone()
+            .map(|msg| self.render_files_error_banner(panel_id, msg, cx));
         let snapshot = self.files.tree.visible_snapshot();
         let is_searching = !self.files.tree.search_query().trim().is_empty();
 
-        let list_body = if snapshot.is_empty() {
-            render_files_empty_state(self.files.tree.root_dir().is_none(), is_searching, theme)
+        let inline_create = match self.files.inline_edit.as_deref() {
+            Some(FilesInlineEdit::CreateFile { parent_dir }) => Some((
+                inline_create_insert_index(&snapshot, parent_dir).unwrap_or((0, 0)),
+                false,
+            )),
+            Some(FilesInlineEdit::CreateFolder { parent_dir }) => Some((
+                inline_create_insert_index(&snapshot, parent_dir).unwrap_or((0, 0)),
+                true,
+            )),
+            _ => None,
+        };
+        let rename_target = match self.files.inline_edit.as_deref() {
+            Some(FilesInlineEdit::Rename { target_path, .. }) => Some(Arc::clone(target_path)),
+            _ => None,
+        };
+        let inline_input = self.files.inline_input.clone();
+        let inline_draft_name = inline_create
+            .is_some()
+            .then(|| self.files.inline_input.read(cx).value().trim().to_string());
+
+        let total_rows = snapshot.len() + usize::from(inline_create.is_some());
+
+        let list_body = if snapshot.is_empty() && inline_create.is_none() {
+            render_files_empty_state(root_dir.is_none(), is_searching, theme)
         } else {
-            let count = snapshot.len();
             let app_entity = cx.entity().clone();
             let scroll_for_canvas = scroll_handle.clone();
             let git_status_map: HashMap<Arc<str>, GitChangeStatus> = self
@@ -397,6 +1112,7 @@ impl AeraApp {
                 .files
                 .tree
                 .repo_path_mode(repo_root.as_deref(), canonical_repo_root.as_deref());
+            let tree_root_for_rows = root_dir.clone();
 
             div()
                 .relative()
@@ -406,13 +1122,38 @@ impl AeraApp {
                 .child(
                     uniform_list(
                         ("files-tree", panel_id.index()),
-                        count,
+                        total_rows,
                         move |range, _window, _cx| {
                             range
-                                .filter_map(|row_idx| {
+                                .filter_map(|visual_idx| {
+                                    if let Some(((insert_idx, level), is_folder)) = inline_create
+                                        && visual_idx == insert_idx
+                                    {
+                                        return Some(render_inline_create_row(
+                                            level,
+                                            is_folder,
+                                            inline_draft_name.as_deref().unwrap_or(""),
+                                            inline_input.clone(),
+                                            theme,
+                                        ));
+                                    }
+                                    let row_idx = match inline_create {
+                                        Some(((insert_idx, _), _)) if visual_idx > insert_idx => {
+                                            visual_idx - 1
+                                        }
+                                        _ => visual_idx,
+                                    };
                                     let row = *snapshot.rows().get(row_idx)?;
                                     let entry = snapshot.entry(row.entry)?;
                                     let is_dir = row.is_directory();
+                                    let is_root = row.level == 0
+                                        && is_dir
+                                        && tree_root_for_rows
+                                            .as_deref()
+                                            .is_some_and(|root| root == entry.full_path.as_ref());
+                                    let is_renaming = rename_target
+                                        .as_deref()
+                                        .is_some_and(|t| t == entry.full_path.as_ref());
                                     let rel_path = if is_dir {
                                         RowRelPath::None
                                     } else {
@@ -460,6 +1201,16 @@ impl AeraApp {
                                         !is_dir && previewed_file_paths.contains(rel_str);
                                     let is_selected =
                                         !is_dir && selected_file_path.as_deref() == Some(rel_str);
+                                    let mut visual_flags = FileRowVisualFlags::EMPTY;
+                                    visual_flags.set(FileRowVisualFlags::IS_OPEN, is_open);
+                                    visual_flags
+                                        .set(FileRowVisualFlags::IS_PREVIEWED, is_previewed);
+                                    visual_flags.set(FileRowVisualFlags::IS_SELECTED, is_selected);
+                                    visual_flags
+                                        .set(FileRowVisualFlags::IS_SEARCHING, is_searching);
+                                    visual_flags.set(FileRowVisualFlags::IS_LOCAL, is_local);
+                                    visual_flags.set(FileRowVisualFlags::IS_ROOT, is_root);
+                                    visual_flags.set(FileRowVisualFlags::IS_RENAMING, is_renaming);
                                     Some(render_file_tree_row(
                                         panel_id,
                                         row_idx,
@@ -468,11 +1219,9 @@ impl AeraApp {
                                         rel_path,
                                         FileRowVisuals {
                                             git_status,
-                                            is_open,
-                                            is_previewed,
-                                            is_selected,
-                                            is_searching,
+                                            flags: visual_flags,
                                         },
+                                        is_renaming.then(|| inline_input.clone()),
                                         theme,
                                         app_entity.clone(),
                                     ))
@@ -492,14 +1241,166 @@ impl AeraApp {
                 .into_any_element()
         };
 
+        let container_root = root_dir.filter(|_| is_local);
+        let accent = theme.accent;
+
         div()
+            .id(("files-panel-drop-root", panel_id.index()))
             .size_full()
             .flex()
             .flex_col()
+            .when_some(container_root, |container, drop_root| {
+                let can_drop_root = Arc::clone(&drop_root);
+                let drag_over_root = Arc::clone(&drop_root);
+                let drop_internal_root = Arc::clone(&drop_root);
+                let drop_external_root = Arc::clone(&drop_root);
+                let ctx_root = drop_root;
+                container
+                    .can_drop(move |dragged, _, _| {
+                        if let Some(entry) = dragged.downcast_ref::<DraggedFileEntry>() {
+                            return file_ops::can_move_entry_fast(&entry.full_path, &can_drop_root);
+                        }
+                        if let Some(external) = dragged.downcast_ref::<ExternalPaths>() {
+                            // Let dropping a single directory onto the empty window/panel background
+                            // continue to open it as a project; copy files or multi-selections into root.
+                            return accepts_external_root_drop(external.paths());
+                        }
+                        false
+                    })
+                    .drag_over::<DraggedFileEntry>(move |style, dragged, _, _| {
+                        if file_ops::can_move_entry_fast(&dragged.full_path, &drag_over_root) {
+                            style.bg(accent.alpha(0.06))
+                        } else {
+                            style
+                        }
+                    })
+                    .drag_over::<ExternalPaths>(move |style, external, _, _| {
+                        if accepts_external_root_drop(external.paths()) {
+                            style.bg(accent.alpha(0.06))
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedFileEntry, _, cx| {
+                        cx.stop_propagation();
+                        this.move_file_entry(
+                            &dragged.full_path,
+                            drop_internal_root.to_path_buf(),
+                            cx,
+                        );
+                    }))
+                    .on_drop(cx.listener(move |this, external: &ExternalPaths, _, cx| {
+                        if !accepts_external_root_drop(external.paths()) {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        this.import_external_paths(
+                            external.paths().to_vec(),
+                            drop_external_root.to_path_buf(),
+                            cx,
+                        );
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_file_context_menu(
+                                ctx_root.to_path_buf(),
+                                String::new(),
+                                true,
+                                false,
+                                ev.position,
+                                cx,
+                            );
+                        }),
+                    )
+            })
             .when_some(search_bar, gpui::ParentElement::child)
+            .when_some(error_banner, gpui::ParentElement::child)
             .child(list_body)
             .into_any_element()
     }
+}
+
+fn accepts_external_root_drop(paths: &[PathBuf]) -> bool {
+    !(paths.is_empty() || (paths.len() == 1 && paths[0].is_dir()))
+}
+
+fn inline_create_insert_index(
+    snapshot: &VisibleFilesSnapshot,
+    parent_dir: &Path,
+) -> Option<(usize, u16)> {
+    for (idx, row) in snapshot.rows().iter().enumerate() {
+        if let Some(entry) = snapshot.entry(row.entry)
+            && entry.is_directory
+            && entry.full_path.as_ref() == parent_dir
+        {
+            return Some((idx + 1, row.level.saturating_add(1)));
+        }
+    }
+    None
+}
+
+fn render_inline_create_row(
+    level: u16,
+    is_folder: bool,
+    draft_name: &str,
+    inline_input: Entity<TextInput>,
+    theme: &'static Theme,
+) -> gpui::Div {
+    let indent_px = f32::from(level.min(32)) * 14.0;
+    let file_leaf = draft_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let has_known_file_icon = !file_leaf.is_empty()
+        && !matches!(
+            aera_file_icons::resolve_file_icon(file_leaf).kind,
+            aera_file_icons::FileIconKind::Mono {
+                icon: aera_file_icons::MonoIcon::File,
+                color: None,
+            }
+        );
+    let row_icon: gpui::AnyElement = if is_folder {
+        crate::icons::render_icon(Icon::Folder, 14.0, theme.accent.alpha(0.85)).into_any_element()
+    } else if has_known_file_icon {
+        aera_file_icons::render_file_icon(file_leaf, 14.0, theme.gutter_foreground)
+    } else {
+        crate::icons::render_icon(Icon::FilePlus, 14.0, theme.accent.alpha(0.85)).into_any_element()
+    };
+    let selector = if is_folder {
+        "files-inline-create-folder"
+    } else {
+        "files-inline-create-file"
+    };
+
+    div().w_full().px(px(4.0)).child(
+        div()
+            .id("files-inline-create-row")
+            .debug_selector(move || selector.to_string())
+            .h(aera_ui::rem_px(26.0))
+            .w_full()
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .bg(theme.row_selected_bg())
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .when(indent_px > 0.0, |el| {
+                el.child(div().w(px(indent_px)).flex_shrink_0())
+            })
+            .child(row_icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(theme.row_alt_bg())
+                    .border_1()
+                    .border_color(theme.accent.alpha(0.65))
+                    .child(inline_input),
+            ),
+    )
 }
 
 enum RowRelPath {
@@ -527,13 +1428,72 @@ impl RowRelPath {
     }
 }
 
+/// Compact bitflags packing 7 row visual booleans into a single byte.
+#[derive(Clone, Copy, Default)]
+struct FileRowVisualFlags(u8);
+
+impl FileRowVisualFlags {
+    const EMPTY: Self = Self(0);
+    const IS_OPEN: u8 = 1 << 0;
+    const IS_PREVIEWED: u8 = 1 << 1;
+    const IS_SELECTED: u8 = 1 << 2;
+    const IS_SEARCHING: u8 = 1 << 3;
+    const IS_LOCAL: u8 = 1 << 4;
+    const IS_ROOT: u8 = 1 << 5;
+    const IS_RENAMING: u8 = 1 << 6;
+
+    #[inline]
+    const fn set(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.0 |= bit;
+        }
+    }
+}
+
+/// 2-byte cache-compact visual state passed to each visible file tree row.
 #[derive(Clone, Copy)]
 struct FileRowVisuals {
     git_status: Option<GitChangeStatus>,
-    is_open: bool,
-    is_previewed: bool,
-    is_selected: bool,
-    is_searching: bool,
+    flags: FileRowVisualFlags,
+}
+
+const _: () = assert!(std::mem::size_of::<FileRowVisuals>() == 2);
+
+impl FileRowVisuals {
+    #[inline]
+    const fn is_open(self) -> bool {
+        (self.flags.0 & FileRowVisualFlags::IS_OPEN) != 0
+    }
+
+    #[inline]
+    const fn is_previewed(self) -> bool {
+        (self.flags.0 & FileRowVisualFlags::IS_PREVIEWED) != 0
+    }
+
+    #[inline]
+    const fn is_selected(self) -> bool {
+        (self.flags.0 & FileRowVisualFlags::IS_SELECTED) != 0
+    }
+
+    #[inline]
+    const fn is_searching(self) -> bool {
+        (self.flags.0 & FileRowVisualFlags::IS_SEARCHING) != 0
+    }
+
+    #[inline]
+    const fn is_local(self) -> bool {
+        (self.flags.0 & FileRowVisualFlags::IS_LOCAL) != 0
+    }
+
+    #[inline]
+    const fn is_root(self) -> bool {
+        (self.flags.0 & FileRowVisualFlags::IS_ROOT) != 0
+    }
+
+    #[inline]
+    const fn is_renaming(self) -> bool {
+        (self.flags.0 & FileRowVisualFlags::IS_RENAMING) != 0
+    }
 }
 
 fn render_files_empty_state(no_root: bool, is_searching: bool, theme: &Theme) -> gpui::AnyElement {
@@ -571,7 +1531,7 @@ fn render_file_row_badges(visuals: FileRowVisuals, theme: &Theme) -> gpui::Div {
         .flex()
         .items_center()
         .gap_1p5()
-        .when(visuals.is_open, |trailing| {
+        .when(visuals.is_open(), |trailing| {
             trailing.child(div().size(px(5.0)).rounded_full().bg(theme.accent))
         })
         .when_some(visuals.git_status, |trailing, status| {
@@ -636,11 +1596,12 @@ fn render_file_tree_row(
     entry: &FileEntry,
     rel_path: RowRelPath,
     visuals: FileRowVisuals,
+    rename_input: Option<Entity<TextInput>>,
     theme: &'static Theme,
     app_handle: Entity<AeraApp>,
 ) -> gpui::Div {
     let hover_bg = theme.row_hover_bg();
-    let row_bg = if visuals.is_selected {
+    let row_bg = if visuals.is_selected() || visuals.is_renaming() {
         theme.row_selected_bg()
     } else {
         theme.panel_bg()
@@ -662,13 +1623,13 @@ fn render_file_tree_row(
     } else {
         theme.foreground
     };
-    let name_weight = if (is_dir && row.level == 0) || visuals.is_selected {
+    let name_weight = if (is_dir && row.level == 0) || visuals.is_selected() {
         gpui::FontWeight::SEMIBOLD
     } else {
         gpui::FontWeight::NORMAL
     };
     let search_parent = visuals
-        .is_searching
+        .is_searching()
         .then(|| {
             entry
                 .relative_path
@@ -688,6 +1649,10 @@ fn render_file_tree_row(
         (md, Arc::clone(&shared), RowRelPath::Shared(shared))
     };
     let row_item_id = panel_id.index() * 100_000 + row_idx;
+    let can_drag = visuals.is_local() && !visuals.is_root() && !visuals.is_renaming();
+    let enable_drop =
+        visuals.is_local() && !visuals.is_renaming() && (is_dir || full_path.parent().is_some());
+    let accent = theme.accent;
 
     div().w_full().px(px(4.0)).child(
         div()
@@ -697,12 +1662,120 @@ fn render_file_tree_row(
             .px(px(6.0))
             .rounded(px(5.0))
             .bg(row_bg)
+            .when(visuals.is_renaming(), |el| {
+                el.debug_selector(|| "files-inline-rename-row".to_string())
+            })
             .flex()
             .items_center()
             .justify_between()
             .gap_1p5()
             .cursor(CursorStyle::PointingHand)
-            .hover(move |style| style.bg(hover_bg))
+            .when(!visuals.is_renaming(), |el| {
+                el.hover(move |style| style.bg(hover_bg))
+            })
+            .when(can_drag, |el| {
+                let drag_payload = DraggedFileEntry {
+                    full_path: Arc::clone(&full_path),
+                    name: name.clone(),
+                    is_dir,
+                };
+                el.on_drag(drag_payload, move |dragged, _, _, cx| {
+                    cx.new(|_| DraggedFilePreview {
+                        name: dragged.name.clone(),
+                        is_dir: dragged.is_dir,
+                        theme,
+                    })
+                })
+            })
+            .when(enable_drop, |el| {
+                let can_drop_path = Arc::clone(&full_path);
+                let drag_over_path = Arc::clone(&full_path);
+                let drop_app_internal = app_handle.clone();
+                let drop_path_internal = Arc::clone(&full_path);
+                let drop_app_external = app_handle.clone();
+                let drop_path_external = Arc::clone(&full_path);
+                let highlight_bg = if is_dir {
+                    accent.alpha(0.18)
+                } else {
+                    accent.alpha(0.10)
+                };
+                el.can_drop(move |dragged, _, _| {
+                    let target_dir = if is_dir {
+                        can_drop_path.as_ref()
+                    } else if let Some(parent) = can_drop_path.parent() {
+                        parent
+                    } else {
+                        return false;
+                    };
+                    if let Some(d) = dragged.downcast_ref::<DraggedFileEntry>() {
+                        return file_ops::can_move_entry_fast(&d.full_path, target_dir);
+                    }
+                    if let Some(ext) = dragged.downcast_ref::<ExternalPaths>() {
+                        return !ext.paths().is_empty();
+                    }
+                    false
+                })
+                .drag_over::<DraggedFileEntry>(move |style, dragged, _, _| {
+                    let target_dir = if is_dir {
+                        Some(drag_over_path.as_ref())
+                    } else {
+                        drag_over_path.parent()
+                    };
+                    if target_dir
+                        .is_some_and(|dir| file_ops::can_move_entry_fast(&dragged.full_path, dir))
+                    {
+                        if is_dir {
+                            style
+                                .bg(highlight_bg)
+                                .border_1()
+                                .border_color(accent.alpha(0.65))
+                        } else {
+                            style.bg(highlight_bg)
+                        }
+                    } else {
+                        style
+                    }
+                })
+                .drag_over::<ExternalPaths>(move |style, ext, _, _| {
+                    if ext.paths().is_empty() {
+                        style
+                    } else if is_dir {
+                        style
+                            .bg(highlight_bg)
+                            .border_1()
+                            .border_color(accent.alpha(0.65))
+                    } else {
+                        style.bg(highlight_bg)
+                    }
+                })
+                .on_drop(move |dragged: &DraggedFileEntry, _, cx| {
+                    let Some(target_dir) = (if is_dir {
+                        Some(drop_path_internal.to_path_buf())
+                    } else {
+                        drop_path_internal.parent().map(Path::to_path_buf)
+                    }) else {
+                        return;
+                    };
+                    cx.stop_propagation();
+                    drop_app_internal.update(cx, |this, cx| {
+                        this.move_file_entry(&dragged.full_path, target_dir, cx);
+                    });
+                })
+                .on_drop(move |external: &ExternalPaths, _, cx| {
+                    let Some(target_dir) = (if is_dir {
+                        Some(drop_path_external.to_path_buf())
+                    } else {
+                        drop_path_external.parent().map(Path::to_path_buf)
+                    }) else {
+                        return;
+                    };
+                    cx.stop_propagation();
+                    let paths = external.paths().to_vec();
+                    drop_app_external.update(cx, |this, cx| {
+                        this.import_external_paths(paths, target_dir, cx);
+                    });
+                })
+            })
             .child(
                 div()
                     .flex_1()
@@ -714,16 +1787,26 @@ fn render_file_tree_row(
                         el.child(div().w(px(indent_px)).flex_shrink_0())
                     })
                     .child(row_icon)
-                    .child(render_file_row_label(
-                        name,
-                        search_parent,
-                        name_weight,
-                        name_color,
-                        theme,
-                    )),
+                    .child(if let Some(input) = rename_input {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(theme.row_alt_bg())
+                            .border_1()
+                            .border_color(accent.alpha(0.65))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(input)
+                    } else {
+                        render_file_row_label(name, search_parent, name_weight, name_color, theme)
+                    }),
             )
             .when(
-                can_preview_md || (!is_dir && (visuals.is_open || visuals.git_status.is_some())),
+                !visuals.is_renaming()
+                    && (can_preview_md
+                        || (!is_dir && (visuals.is_open() || visuals.git_status.is_some()))),
                 |el| {
                     el.child(
                         div()
@@ -737,7 +1820,7 @@ fn render_file_tree_row(
                                 let preview_rel_path = Arc::clone(preview_rel_path);
                                 let preview_selector =
                                     format!("file-tree-preview-{preview_rel_path}");
-                                let eye_color = if visuals.is_previewed {
+                                let eye_color = if visuals.is_previewed() {
                                     theme.accent
                                 } else {
                                     theme.gutter_foreground.alpha(0.75)
@@ -774,16 +1857,18 @@ fn render_file_tree_row(
                                 )
                             })
                             .when(
-                                !is_dir && (visuals.is_open || visuals.git_status.is_some()),
+                                !is_dir && (visuals.is_open() || visuals.git_status.is_some()),
                                 |trailing| trailing.child(render_file_row_badges(visuals, theme)),
                             ),
                     )
                 },
             )
-            .on_mouse_down(MouseButton::Right, {
+            .when(!visuals.is_renaming(), |el| {
                 let ctx_app = app_handle.clone();
                 let ctx_full_path = Arc::clone(&full_path);
-                move |ev, _, cx| {
+                let click_app = app_handle;
+                let click_full_path = full_path;
+                el.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                     cx.stop_propagation();
                     ctx_app.update(cx, |this, cx| {
                         this.open_file_context_menu(
@@ -795,21 +1880,23 @@ fn render_file_tree_row(
                             cx,
                         );
                     });
-                }
-            })
-            .on_click(move |_, _, cx| {
-                app_handle.update(cx, |this, cx| {
-                    this.close_file_context_menu(cx);
-                    if is_dir {
-                        this.toggle_files_dir(full_path.as_ref(), cx);
-                    } else {
-                        this.open_file_in_multibuffer(
-                            full_path.as_ref(),
-                            click_rel_path.as_str(),
-                            cx,
-                        );
-                    }
-                });
+                })
+                .on_click(move |_, _, cx| {
+                    click_app.update(cx, |this, cx| {
+                        this.close_file_context_menu(cx);
+                        if is_dir {
+                            this.toggle_files_dir(click_full_path.as_ref(), cx);
+                        } else {
+                            this.files.selected_target_dir =
+                                click_full_path.parent().map(Path::to_path_buf);
+                            this.open_file_in_multibuffer(
+                                click_full_path.as_ref(),
+                                click_rel_path.as_str(),
+                                cx,
+                            );
+                        }
+                    });
+                })
             }),
     )
 }

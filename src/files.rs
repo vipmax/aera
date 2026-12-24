@@ -301,8 +301,15 @@ impl FileTreeState {
         self.root_dir.as_deref()
     }
 
-    pub fn root_name(&self) -> Option<&str> {
-        self.root_item.as_ref().map(|item| item.name.as_ref())
+    /// Returns a cheap O(1) refcounted handle to the root directory path.
+    pub fn root_path_arc(&self) -> Option<Arc<Path>> {
+        self.root_item
+            .as_ref()
+            .map(|item| Arc::clone(&item.full_path))
+    }
+
+    pub fn root_name_arc(&self) -> Option<Arc<str>> {
+        self.root_item.as_ref().map(|item| Arc::clone(&item.name))
     }
 
     pub fn root_generation(&self) -> u64 {
@@ -466,11 +473,61 @@ impl FileTreeState {
             return None;
         }
 
-        self.expanded_paths.insert(path.to_path_buf());
+        self.expand_dir(path)
+    }
+
+    /// Ensures `path` is expanded. Returns `Some(path)` when it is not yet cached and needs background loading.
+    pub fn expand_dir(&mut self, path: &Path) -> Option<PathBuf> {
+        let inserted = self.expanded_paths.insert(path.to_path_buf());
         let needs_load = !self.folder_children_cache.contains_key(path)
             && self.loading_dirs.insert(path.to_path_buf());
-        self.rebuild_visible_rows_from_cache();
+        if inserted {
+            self.rebuild_visible_rows_from_cache();
+        }
         needs_load.then(|| path.to_path_buf())
+    }
+
+    /// Ensures `dir` and all intermediate ancestors between `root_dir` and `dir` are expanded.
+    pub fn expand_ancestors(&mut self, dir: &Path) -> Vec<PathBuf> {
+        let mut chain = Vec::new();
+        let mut cursor = Some(dir);
+        while let Some(path) = cursor {
+            chain.push(path.to_path_buf());
+            if self.root_dir.as_deref() == Some(path) {
+                break;
+            }
+            cursor = path.parent();
+        }
+        chain.reverse();
+        let mut to_load = Vec::new();
+        for path in chain {
+            if let Some(p) = self.expand_dir(&path) {
+                to_load.push(p);
+            }
+        }
+        to_load
+    }
+
+    /// Updates expanded directory paths when `old_prefix` is renamed or moved to `new_prefix`.
+    pub fn remap_expanded_prefix(&mut self, old_prefix: &Path, new_prefix: &Path) {
+        let remapped: Vec<(PathBuf, PathBuf)> = self
+            .expanded_paths
+            .iter()
+            .filter_map(|p| {
+                p.strip_prefix(old_prefix)
+                    .ok()
+                    .map(|rel| (p.clone(), new_prefix.join(rel)))
+            })
+            .collect();
+        for (old_p, new_p) in remapped {
+            self.expanded_paths.remove(&old_p);
+            self.expanded_paths.insert(new_p);
+        }
+    }
+
+    /// Removes `prefix` and any descendant paths from `expanded_paths` (e.g. after trashing a folder).
+    pub fn remove_expanded_prefix(&mut self, prefix: &Path) {
+        self.expanded_paths.retain(|p| !p.starts_with(prefix));
     }
 
     pub fn collapse_all(&mut self) {

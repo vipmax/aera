@@ -1333,6 +1333,21 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Selects a clamped UTF-8 byte range in the input.
+    pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let len = self.core.content.len();
+        let start = self.core.content.floor_char_boundary(range.start.min(len));
+        let end = self.core.content.floor_char_boundary(range.end.min(len));
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        self.core.move_to(lo);
+        self.core.select_to(hi);
+        cx.notify();
+    }
+
     #[inline]
     fn effective_line_height(&self) -> Pixels {
         self.segment_layout

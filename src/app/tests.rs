@@ -5274,3 +5274,366 @@ fn global_search_inline_quote_end_to_end(cx: &mut gpui::TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn files_panel_create_rename_trash_and_context_menu_lifecycle(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::{Modifiers, point, px};
+
+    cx.update(init);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("aera-files-mgr-ui-{stamp}"));
+    let trash_dir = std::env::temp_dir().join(format!("aera-files-mgr-trash-{stamp}"));
+    let docs_dir = dir.join("docs");
+    std::fs::create_dir_all(&docs_dir).expect("create temp docs dir");
+    let readme_path = docs_dir.join("README.md");
+    std::fs::write(&readme_path, "# Docs\n").expect("write README");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.files.test_trash_dir = Some(trash_dir.clone());
+        app.select_panel_content(PanelId::Left, PanelContent::Files, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // Header shows New File and New Folder buttons for local projects.
+    assert!(vcx.debug_bounds("files-header-new-file").is_some());
+    assert!(vcx.debug_bounds("files-header-new-folder").is_some());
+
+    // Root folder context menu shows create + reveal, but hides rename + trash.
+    let dir_for_ctx = dir.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                dir_for_ctx,
+                String::new(),
+                true,
+                false,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("open root ctx menu");
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("file-ctx-new-file").is_some());
+    assert!(vcx.debug_bounds("file-ctx-new-folder").is_some());
+    assert!(vcx.debug_bounds("file-ctx-rename").is_none());
+    assert!(vcx.debug_bounds("file-ctx-trash").is_none());
+
+    // Subfolder context menu shows create + rename + trash.
+    let docs_for_ctx = docs_dir.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                docs_for_ctx,
+                "docs".to_string(),
+                true,
+                false,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("open docs ctx menu");
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("file-ctx-new-file").is_some());
+    assert!(vcx.debug_bounds("file-ctx-new-folder").is_some());
+    assert!(vcx.debug_bounds("file-ctx-rename").is_some());
+    assert!(vcx.debug_bounds("file-ctx-trash").is_some());
+
+    // Click New File from context menu -> inline create row appears.
+    let new_file_bounds = vcx
+        .debug_bounds("file-ctx-new-file")
+        .expect("new-file menu item bounds");
+    vcx.simulate_click(new_file_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("files-inline-create-file").is_some());
+
+    // Enter file name and commit -> file created on disk and selected in Files,
+    // without automatically opening it in the Editor.
+    window
+        .update(cx, |app, _, cx| {
+            app.files
+                .inline_input
+                .update(cx, |inp, cx| inp.set_value("notes.md", cx));
+            app.commit_files_inline_edit(cx);
+        })
+        .expect("commit create file");
+    cx.run_until_parked();
+
+    let notes_path = docs_dir.join("notes.md");
+    assert!(notes_path.is_file());
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.files.manually_opened.contains("docs/notes.md"));
+            assert_eq!(
+                app.files.tree.selected_file_path.as_deref(),
+                Some("docs/notes.md")
+            );
+            assert!(app.files.error_message.is_none());
+        })
+        .expect("verify created file selected without auto-opening");
+
+    // Open notes.md explicitly so we also verify open-buffer reconciliation on rename & trash.
+    let notes_for_open = notes_path.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_in_multibuffer(&notes_for_open, "docs/notes.md", cx);
+        })
+        .expect("open notes.md");
+    cx.run_until_parked();
+
+    // Create a nested folder inside docs/.
+    let docs_for_folder = docs_dir.clone();
+    window
+        .update(cx, |app, window, cx| {
+            app.start_create_folder(docs_for_folder, window, cx);
+            app.files
+                .inline_input
+                .update(cx, |inp, cx| inp.set_value("archive/2026", cx));
+            app.commit_files_inline_edit(cx);
+        })
+        .expect("create nested folder");
+    cx.run_until_parked();
+    assert!(docs_dir.join("archive/2026").is_dir());
+
+    // Start inline rename on notes.md -> stem ("notes") is pre-selected, not ".md".
+    let notes_for_rename = notes_path.clone();
+    window
+        .update(cx, |app, window, cx| {
+            app.start_rename_entry(notes_for_rename, false, window, cx);
+        })
+        .expect("start rename");
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("files-inline-rename-row").is_some());
+    window
+        .read_with(cx, |app, cx| {
+            let inp = app.files.inline_input.read(cx);
+            assert_eq!(inp.value(), "notes.md");
+            assert_eq!(inp.selected_range(), 0..5);
+        })
+        .expect("verify rename stem selection");
+
+    // Attempt colliding rename to README.md -> error banner shown, README preserved.
+    window
+        .update(cx, |app, _, cx| {
+            app.files
+                .inline_input
+                .update(cx, |inp, cx| inp.set_value("README.md", cx));
+            app.commit_files_inline_edit(cx);
+        })
+        .expect("commit colliding rename");
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("files-error-banner").is_some());
+    assert_eq!(
+        std::fs::read_to_string(&readme_path).expect("read"),
+        "# Docs\n"
+    );
+
+    // Valid rename notes.md -> summary.md updates disk and open editor buffers.
+    let notes_for_rename2 = notes_path.clone();
+    window
+        .update(cx, |app, window, cx| {
+            app.start_rename_entry(notes_for_rename2, false, window, cx);
+            app.files
+                .inline_input
+                .update(cx, |inp, cx| inp.set_value("summary.md", cx));
+            app.commit_files_inline_edit(cx);
+        })
+        .expect("commit valid rename");
+    cx.run_until_parked();
+
+    let summary_path = docs_dir.join("summary.md");
+    assert!(!notes_path.exists());
+    assert!(summary_path.is_file());
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.files.manually_opened.contains("docs/notes.md"));
+            assert!(app.files.manually_opened.contains("docs/summary.md"));
+        })
+        .expect("verify open buffer reconciled");
+
+    // Move summary.md to Trash via context menu -> moved into test_trash_dir and closed in editor.
+    let summary_for_ctx = summary_path.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                summary_for_ctx,
+                "docs/summary.md".to_string(),
+                false,
+                true,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("open summary ctx menu");
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let trash_bounds = vcx
+        .debug_bounds("file-ctx-trash")
+        .expect("trash menu item bounds");
+    vcx.simulate_click(trash_bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(!summary_path.exists());
+    assert!(trash_dir.join("summary.md").is_file());
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.files.manually_opened.contains("docs/summary.md"));
+            assert!(app.files.error_message.is_none());
+        })
+        .expect("verify trashed buffer removed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&trash_dir);
+}
+
+#[gpui::test]
+fn files_panel_move_and_external_import_reconcile_tree_and_buffers(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("aera-files-dnd-{stamp}"));
+    let ext_dir = std::env::temp_dir().join(format!("aera-files-dnd-ext-{stamp}"));
+    let sub_dir = dir.join("inbox");
+    std::fs::create_dir_all(&sub_dir).expect("create inbox");
+    std::fs::create_dir_all(&ext_dir).expect("create ext dir");
+
+    let plan_path = dir.join("plan.md");
+    std::fs::write(&plan_path, "# Plan\n").expect("write plan");
+    let memo_path = dir.join("memo.txt");
+    std::fs::write(&memo_path, "memo text\n").expect("write memo");
+    let ext_file = ext_dir.join("brief.txt");
+    std::fs::write(&ext_file, "external content").expect("write external file");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Files, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
+        app
+    });
+    cx.run_until_parked();
+
+    // 1. Open memo.txt in Editor, move it into inbox/ -> buffer updates to inbox/memo.txt.
+    let memo_for_open = memo_path.clone();
+    let memo_for_move = memo_path.clone();
+    let inbox_for_memo = sub_dir.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_in_multibuffer(&memo_for_open, "memo.txt", cx);
+        })
+        .expect("open memo");
+    cx.run_until_parked();
+
+    window
+        .update(cx, |app, _, cx| {
+            app.move_file_entry(&memo_for_move, inbox_for_memo, cx);
+        })
+        .expect("move memo into inbox");
+    cx.run_until_parked();
+
+    let moved_memo = sub_dir.join("memo.txt");
+    assert!(!memo_path.exists());
+    assert!(moved_memo.is_file());
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.files.manually_opened.contains("memo.txt"));
+            assert!(app.files.manually_opened.contains("inbox/memo.txt"));
+        })
+        .expect("verify moved editor buffer");
+
+    // 2. Open plan.md in Markdown Preview, move it into inbox/ -> preview stays active at new path.
+    let plan_for_open = plan_path.clone();
+    let plan_for_move = plan_path.clone();
+    let inbox_for_move = sub_dir.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_markdown_preview(plan_for_open, "plan.md".to_string(), cx);
+        })
+        .expect("open plan preview");
+    cx.run_until_parked();
+
+    window
+        .update(cx, |app, _, cx| {
+            app.move_file_entry(&plan_for_move, inbox_for_move, cx);
+        })
+        .expect("move plan into inbox");
+    cx.run_until_parked();
+
+    let moved_plan = sub_dir.join("plan.md");
+    assert!(!plan_path.exists());
+    assert!(moved_plan.is_file());
+    window
+        .read_with(cx, |app, _| {
+            let preview = app.slots[PanelId::Center.index()]
+                .markdown_preview
+                .as_ref()
+                .expect("markdown preview updated");
+            assert_eq!(preview.rel_path, "inbox/plan.md");
+            assert_eq!(preview.full_path, moved_plan);
+        })
+        .expect("verify moved preview");
+
+    // Moving a folder into itself fails safely with an error banner.
+    let inbox_self = sub_dir.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.move_file_entry(&inbox_self, inbox_self.clone(), cx);
+        })
+        .expect("self move");
+    cx.run_until_parked();
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.files.error_message.is_some());
+        })
+        .expect("verify error message on invalid move");
+
+    // Dropping external files imports them into the target folder.
+    let inbox_for_import = sub_dir.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.import_external_paths(vec![ext_file], inbox_for_import, cx);
+        })
+        .expect("import external");
+    cx.run_until_parked();
+
+    let imported = sub_dir.join("brief.txt");
+    assert!(imported.is_file());
+    assert_eq!(
+        std::fs::read_to_string(&imported).expect("read imported"),
+        "external content"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ext_dir);
+}
