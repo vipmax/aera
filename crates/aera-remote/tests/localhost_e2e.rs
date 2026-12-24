@@ -146,7 +146,7 @@ fn run_mock_acp_agent() {
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut reader = std::io::BufReader::new(stdin.lock()).lines();
+    let mut reader = stdin.lock().lines();
     let mut writer = stdout.lock();
 
     let send_json = |writer: &mut std::io::StdoutLock<'_>, val: &serde_json::Value| {

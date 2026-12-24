@@ -339,11 +339,7 @@ impl ImageViewerModal {
     }
 
     pub fn next_image(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.current_index + 1 < self.items.len() {
-            self.show_index(self.current_index + 1, cx)
-        } else {
-            false
-        }
+        self.current_index + 1 < self.items.len() && self.show_index(self.current_index + 1, cx)
     }
 
     pub fn set_theme(&mut self, theme: ChatTheme, cx: &mut Context<Self>) {

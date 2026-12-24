@@ -2073,13 +2073,11 @@ impl AgentSessionStore {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or(Cow::Borrowed("HEAD")),
-            None => worktrees.first().map_or_else(
-                || {
-                    if repo_name.is_empty() {
-                        Cow::Borrowed("current")
-                    } else {
-                        Cow::Borrowed(repo_name)
-                    }
+            None => worktrees.first().map_or(
+                if repo_name.is_empty() {
+                    Cow::Borrowed("current")
+                } else {
+                    Cow::Borrowed(repo_name)
                 },
                 |w| Cow::Borrowed(w.branch.as_str()),
             ),
