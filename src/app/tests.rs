@@ -2634,6 +2634,7 @@ fn projects_panel_renders_pinned_section_above_projects_and_toggles_pin(
         role_id: None,
         role_name: None,
         custom_title: None,
+        subagents: Vec::new(),
     };
     let saved_beta = SavedAgentSession {
         id: "sess-beta".to_string(),
@@ -2652,6 +2653,7 @@ fn projects_panel_renders_pinned_section_above_projects_and_toggles_pin(
         role_id: None,
         role_name: None,
         custom_title: None,
+        subagents: Vec::new(),
     };
 
     let (app, mut cx) =
@@ -3842,6 +3844,7 @@ fn projects_panel_groups_sessions_paginates_and_opens_target_project(
                     role_id: None,
                     role_name: None,
                     custom_title: None,
+                    subagents: Vec::new(),
                 })
                 .collect();
             app.projects_panel.saved_sessions_loaded = true;
@@ -4141,6 +4144,7 @@ fn projects_panel_session_context_menu_handles_running_and_saved_sessions(
                 role_id: None,
                 role_name: None,
                 custom_title: None,
+                subagents: Vec::new(),
             }];
             app.projects_panel.saved_sessions_loaded = true;
             (sid, copy_id)
@@ -4322,6 +4326,7 @@ fn projects_panel_session_context_menu_renames_running_and_saved_sessions(
                 role_id: None,
                 role_name: None,
                 custom_title: None,
+                subagents: Vec::new(),
             }];
             app.projects_panel.saved_sessions_loaded = true;
             (sid, initial_title)

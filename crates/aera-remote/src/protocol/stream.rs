@@ -150,6 +150,8 @@ pub enum AcpLifecyclePayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpFsWritePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub path: String,
     pub old_text: Option<String>,
     pub new_text: String,
@@ -175,6 +177,8 @@ pub struct RemotePermissionOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpPermissionReqPayload {
     pub permission_req_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub title: String,
     pub tool_kind: Option<String>,
     pub detail: Option<String>,

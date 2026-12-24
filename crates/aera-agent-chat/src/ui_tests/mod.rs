@@ -9,4 +9,5 @@ mod prompt_input;
 mod queue;
 mod row_cache;
 mod scrolling_layout;
+mod subagents;
 mod turn_diff_images;

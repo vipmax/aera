@@ -716,6 +716,23 @@ impl AeraApp {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &agent_store,
+            window,
+            |this, _, ev: &aera_agent_chat::SubagentPanelNavigation, window, cx| {
+                if ev.open_in_new_panel
+                    && let Some(ref sub_id) = ev.target_subagent_id
+                {
+                    this.open_subagent_in_adjacent_panel(
+                        ev.root_session_id,
+                        sub_id.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
         cx.subscribe(
             &agent_store,
             |this, _, _: &aera_agent_chat::WorkingTreeChanged, cx| {
@@ -1344,6 +1361,23 @@ impl AeraApp {
             &agent_store,
             |this, _, ev: &aera_agent_chat::ReviewDiffsRequested, cx| {
                 this.open_review_diffs(ev, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &agent_store,
+            window,
+            |this, _, ev: &aera_agent_chat::SubagentPanelNavigation, window, cx| {
+                if ev.open_in_new_panel
+                    && let Some(ref sub_id) = ev.target_subagent_id
+                {
+                    this.open_subagent_in_adjacent_panel(
+                        ev.root_session_id,
+                        sub_id.clone(),
+                        window,
+                        cx,
+                    );
+                }
             },
         )
         .detach();

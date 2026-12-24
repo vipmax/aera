@@ -68,6 +68,7 @@ impl ChatView {
         self.acp.pending_replay_clear = config.resume_session_id.is_some();
         self.acp.awaiting_attach_replay = config.attach_session_id.is_some();
         self.acp.replay_buffer.clear();
+        self.discard_subagents_live_state_for_reconnect(cx);
         self.model.status_text = "Connecting…".to_string();
 
         let bg_task = cx
@@ -213,7 +214,7 @@ impl ChatView {
         cx.notify();
     }
 
-    fn cancel_pending_prompts(&mut self) -> bool {
+    pub(super) fn cancel_pending_prompts(&mut self) -> bool {
         let mut had = false;
         if let Some(perm) = self.queue.pending_permission.take() {
             let _ = perm.reply.try_send(None);
@@ -268,7 +269,7 @@ impl ChatView {
         let _ = self.model.clear_for_replay();
         self.model.set_replaying(true);
         for notif in std::mem::take(&mut self.acp.replay_buffer) {
-            let _ = self.model.apply_acp_notification(notif);
+            self.route_acp_notification(notif, true, cx);
         }
         self.model.set_replaying(false);
         let _ = self.model.take_pending_snapshot_ops();
@@ -280,7 +281,7 @@ impl ChatView {
         }
     }
 
-    fn drain_pending_snapshot_ops(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn drain_pending_snapshot_ops(&mut self, cx: &mut Context<Self>) {
         let pending = self.model.take_pending_snapshot_ops();
         for op in pending {
             cx.spawn(async move |this, cx| {
@@ -320,7 +321,7 @@ impl ChatView {
         }
     }
 
-    fn should_trigger_live_diff(&self, update: &SessionUpdate) -> bool {
+    pub(super) fn should_trigger_live_diff(&self, update: &SessionUpdate) -> bool {
         match update {
             SessionUpdate::ToolCall(tc) => {
                 ToolBadge::from_tool_kind(tc.kind).may_modify_files()
@@ -473,6 +474,9 @@ impl ChatView {
                                 | SessionUpdate::ToolCall(_)
                                 | SessionUpdate::ToolCallUpdate(_)
                                 | SessionUpdate::Plan(_)
+                                | SessionUpdate::SubagentUpdate(_)
+                                | SessionUpdate::SessionMessage(_)
+                                | SessionUpdate::SessionMessageChunk(_)
                         )
                     });
                     if has_replayed_history {
@@ -557,7 +561,7 @@ impl ChatView {
                         let _ = self.model.clear_for_replay();
                         self.model.set_replaying(true);
                         for notif in std::mem::take(&mut self.acp.replay_buffer) {
-                            let _ = self.model.apply_acp_notification(notif);
+                            self.route_acp_notification(notif, true, cx);
                         }
                         self.model.set_replaying(false);
                         let _ = self.model.take_pending_snapshot_ops();
@@ -697,8 +701,7 @@ impl ChatView {
                         }
                     } else {
                         for notif in std::mem::take(&mut self.acp.replay_buffer) {
-                            let ops = self.model.apply_acp_notification(notif);
-                            self.apply_ops(ops);
+                            self.route_acp_notification(notif, true, cx);
                         }
                         self.drain_pending_snapshot_ops(cx);
                     }
@@ -713,92 +716,43 @@ impl ChatView {
                     self.acp.replay_buffer.push(notif);
                     return;
                 }
-                if self.acp.awaiting_attach_replay && is_streaming_session_update(&notif.update) {
-                    self.model.is_streaming = true;
-                    self.model.status_text = "Streaming…".to_string();
-                }
-                let live_diff_trigger = !self.turn_diff.external_watcher_active
-                    && self.should_trigger_live_diff(&notif.update);
-                let ops = self.model.apply_acp_notification(notif);
-                self.apply_ops(ops);
-                if !self.model.has_loading_placeholder() {
-                    self.acp.cancel_cleanup_task = None;
-                }
-                self.drain_pending_snapshot_ops(cx);
-                if live_diff_trigger {
-                    self.schedule_live_turn_diff(cx);
-                }
+                self.route_acp_notification(notif, false, cx);
             }
             AcpEvent::FsWrite {
+                session_id,
                 path,
                 old_text,
                 new_text,
             } => {
-                self.turn_diff.saw_fs_change_in_turn = true;
-                let ops = self.model.apply_fs_write(&path, old_text, new_text);
-                self.apply_ops(ops);
-                self.schedule_live_turn_diff(cx);
+                self.route_fs_write(session_id.as_ref(), &path, old_text, new_text, cx);
             }
             AcpEvent::PermissionPrompt {
+                session_id,
                 title,
                 tool_kind,
                 detail,
                 options,
                 reply,
             } => {
-                let at_bottom = self.is_at_bottom();
-                self.queue.pending_permission = Some(PendingPermission {
+                self.route_permission_prompt(
+                    session_id.as_ref(),
                     title,
                     tool_kind,
                     detail,
                     options,
                     reply,
-                });
-                if at_bottom {
-                    self.scroll.follow_tail_on_overflow = true;
-                }
-                self.sync_input_placeholder(cx);
-                self.remeasure_permission_rows();
-                cx.emit(AgentAttentionRequested {
-                    reason: AgentAttentionReason::PermissionRequested,
-                    sound_enabled: self.notifications_enabled,
-                });
+                    cx,
+                );
             }
-            AcpEvent::ElicitationPrompt { request, reply } => {
-                if let Some(prev) = self.queue.pending_elicitation.take() {
-                    let _ = prev
-                        .reply
-                        .try_send(crate::elicitation::ElicitationDecision::Cancel);
-                }
-                let at_bottom = self.is_at_bottom();
-                self.queue.pending_elicitation = Some(PendingElicitation::new(request, reply, cx));
-                if at_bottom {
-                    self.scroll.follow_tail_on_overflow = true;
-                }
-                self.sync_input_placeholder(cx);
-                self.remeasure_permission_rows();
-                cx.emit(AgentAttentionRequested {
-                    reason: AgentAttentionReason::PermissionRequested,
-                    sound_enabled: self.notifications_enabled,
-                });
+            AcpEvent::ElicitationPrompt {
+                session_id,
+                request,
+                reply,
+            } => {
+                self.route_elicitation_prompt(session_id.as_ref(), request, reply, cx);
             }
             AcpEvent::ElicitationCompleted { elicitation_id } => {
-                let matches_pending = self
-                    .queue
-                    .pending_elicitation
-                    .as_ref()
-                    .and_then(|e| e.url_elicitation_id())
-                    == Some(elicitation_id.as_str());
-                if matches_pending && let Some(elicit) = self.queue.pending_elicitation.take() {
-                    let _ = elicit
-                        .reply
-                        .try_send(crate::elicitation::ElicitationDecision::Accept(
-                            BTreeMap::new(),
-                        ));
-                    self.sync_input_placeholder(cx);
-                    self.remeasure_permission_rows();
-                    let _ = self.dispatch_next_queued_if_ready(cx);
-                }
+                self.route_elicitation_completed(&elicitation_id, cx);
             }
             AcpEvent::ConfigOptionsUpdated(opts) => {
                 self.model.config_options = opts;
@@ -905,6 +859,7 @@ impl ChatView {
                 let prev_turn = self.model.active_streaming_turn_id();
                 let ops = self.model.finish_acp_turn("Disconnected");
                 self.apply_ops(ops);
+                self.handle_subagents_disconnected(cx);
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.finalize_turn_diff(prev_turn, false, cx);
                 let had_perm = self.cancel_pending_prompts();
@@ -988,6 +943,7 @@ impl ChatView {
         }
         self.queue.queued_prompts.clear();
         self.clear_all_inline_quote_drafts(cx);
+        self.shutdown_subagents(cx);
         self.tool_blobs.in_flight.clear();
         self.tool_blobs.pending_review.clear();
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
@@ -1016,7 +972,7 @@ impl ChatView {
     }
 }
 
-fn is_streaming_session_update(update: &SessionUpdate) -> bool {
+pub(super) fn is_streaming_session_update(update: &SessionUpdate) -> bool {
     match update {
         SessionUpdate::AgentMessageChunk(_)
         | SessionUpdate::AgentThoughtChunk(_)

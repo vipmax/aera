@@ -110,6 +110,7 @@ fn test_elicitation_form_validation_submit_and_queue_gating(cx: &mut TestAppCont
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::ElicitationPrompt {
+                    session_id: None,
                     request: req,
                     reply: reply_tx,
                 },
@@ -214,6 +215,7 @@ fn test_elicitation_url_auto_completes_and_cancel_clears(cx: &mut TestAppContext
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::ElicitationPrompt {
+                    session_id: None,
                     request: ElicitationRequestData::Url {
                         elicitation_id: "elic-url-9".into(),
                         message: "Complete OAuth in browser".into(),
@@ -252,6 +254,7 @@ fn test_elicitation_url_auto_completes_and_cancel_clears(cx: &mut TestAppContext
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::ElicitationPrompt {
+                    session_id: None,
                     request: ElicitationRequestData::Url {
                         elicitation_id: "elic-url-10".into(),
                         message: "Sign in".into(),
@@ -353,6 +356,7 @@ fn test_elicitation_wizard_steps_other_option_and_validation_jump(cx: &mut TestA
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::ElicitationPrompt {
+                    session_id: None,
                     request: req,
                     reply: reply_tx,
                 },
@@ -459,6 +463,7 @@ fn test_elicitation_text_input_blink_does_not_rerender_chat_view(cx: &mut TestAp
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::ElicitationPrompt {
+                    session_id: None,
                     request: req,
                     reply: reply_tx,
                 },
@@ -562,6 +567,7 @@ fn test_elicitation_long_question_title_wraps_within_card(cx: &mut TestAppContex
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::ElicitationPrompt {
+                    session_id: None,
                     request: req,
                     reply: reply_tx,
                 },
@@ -596,6 +602,7 @@ fn test_elicitation_long_question_title_wraps_within_card(cx: &mut TestAppContex
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::ElicitationPrompt {
+                    session_id: None,
                     request: ElicitationRequestData::Form {
                         message: "Question".into(),
                         title: None,

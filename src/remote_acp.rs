@@ -11,8 +11,9 @@ use aera_agent_chat::acp_profiles;
 use aera_agent_chat::{
     AcpAuthMethod, AcpAuthMethodKind, AcpCommand, AcpEvent, AcpLaunchConfig, AgentSystemPromptMode,
     ConfigOptionValue, ElicitationDecision, PermissionKind, PermissionOptionChoice,
-    RemoteAcpConnector, SessionConfigOption, acp_session_id, parse_elicitation_request_json,
-    parse_session_notification_json, serialize_elicitation_decision_json, serialize_prompt_blocks,
+    RemoteAcpConnector, SessionConfigOption, acp_session_id,
+    parse_elicitation_request_with_session_json, parse_session_notification_json,
+    serialize_elicitation_decision_json, serialize_prompt_blocks,
 };
 use aera_remote::client::{
     BootstrapOptions, ClientOptions, ConnectionState, DaemonBootstrap, IncomingStreamMsg,
@@ -994,6 +995,7 @@ async fn drive_remote_acp(
                                 if let Ok(fs_write) = serde_json::from_slice::<AcpFsWritePayload>(&payload) {
                                     let _ = event_tx
                                         .send(AcpEvent::FsWrite {
+                                            session_id: fs_write.session_id.map(acp_session_id),
                                             path: fs_write.path,
                                             old_text: fs_write.old_text,
                                             new_text: fs_write.new_text,
@@ -1007,6 +1009,7 @@ async fn drive_remote_acp(
                                     let options = convert_remote_permission_options(req.options);
                                     if event_tx
                                         .send(AcpEvent::PermissionPrompt {
+                                            session_id: req.session_id.map(acp_session_id),
                                             title: req.title,
                                             tool_kind: req.tool_kind,
                                             detail: req.detail,
@@ -1048,10 +1051,13 @@ async fn drive_remote_acp(
                                     let sid = remote_session_id.clone();
                                     let elicit_req_id = req.elicitation_req_id;
                                     let ev_tx_err = event_tx.clone();
-                                    if let Some(parsed) = parse_elicitation_request_json(&req.request_json) {
+                                    if let Some((elicit_sid, parsed)) =
+                                        parse_elicitation_request_with_session_json(&req.request_json)
+                                    {
                                         let (reply_tx, reply_rx) = async_channel::bounded(1);
                                         if event_tx
                                             .send(AcpEvent::ElicitationPrompt {
+                                                session_id: elicit_sid,
                                                 request: parsed,
                                                 reply: reply_tx,
                                             })
@@ -1220,6 +1226,15 @@ async fn drive_remote_acp(
                         let _ = client
                             .call(RpcRequest::SessionCancel {
                                 session_id: remote_session_id.clone(),
+                                target_session_id: None,
+                            })
+                            .await;
+                    }
+                    Ok(AcpCommand::CancelSession(target_sid)) => {
+                        let _ = client
+                            .call(RpcRequest::SessionCancel {
+                                session_id: remote_session_id.clone(),
+                                target_session_id: Some(target_sid.0.to_string()),
                             })
                             .await;
                     }

@@ -100,6 +100,13 @@ impl PendingElicitation {
         }
     }
 
+    pub(crate) fn message_text(&self) -> &str {
+        match &self.body {
+            PendingElicitationBody::Form { message, .. }
+            | PendingElicitationBody::Url { message, .. } => message.as_ref(),
+        }
+    }
+
     #[must_use]
     pub(crate) fn groups(&self) -> &[ElicitationFieldGroup] {
         match &self.body {
@@ -464,6 +471,15 @@ impl ChatView {
             self.sync_input_placeholder(cx);
             self.remeasure_permission_rows();
             let _ = self.dispatch_next_queued_if_ready(cx);
+            if let Some(ref role) = self.subagent_role {
+                let sid = role.session_id.clone();
+                let root = role.root_chat.clone();
+                cx.defer(move |cx| {
+                    let _ = root.update(cx, |root_view, cx| {
+                        root_view.sync_subagent_approval_state(&sid, cx);
+                    });
+                });
+            }
             cx.notify();
         }
     }

@@ -164,6 +164,7 @@ fn test_permission_card_reduces_preceding_agent_row_gap(cx: &mut TestAppContext)
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::PermissionPrompt {
+                    session_id: None,
                     title: "Question?".to_string(),
                     tool_kind: None,
                     detail: None,
@@ -244,6 +245,7 @@ fn test_agent_attention_events_for_turn_finish_queue_error_and_permission(cx: &m
         view.update(cx, |v, cx| {
             v.handle_acp_event(
                 AcpEvent::PermissionPrompt {
+                    session_id: None,
                     title: "Run command?".to_string(),
                     tool_kind: None,
                     detail: None,

@@ -3,9 +3,11 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
+use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PlanEntryStatus, SessionId, SessionNotification, SessionUpdate, ToolCallContent,
-    ToolCallLocation, ToolCallStatus, ToolCallUpdateFields, ToolKind,
+    ContentBlock, PlanEntryStatus, SessionId, SessionMessage, SessionMessageChunk,
+    SessionNotification, SessionUpdate, ToolCallContent, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdateFields, ToolKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,6 +31,8 @@ pub enum BlockKind {
     EditedFiles,
     ThematicBreak,
     Loading,
+    SubagentCard,
+    SessionMessage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +137,7 @@ pub enum ToolStatus {
     InProgress,
     Completed,
     Failed,
+    Cancelled,
 }
 
 impl ToolStatus {
@@ -585,6 +590,47 @@ impl ImageBlock {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentCardBlock {
+    pub session_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub state: subagents::SubagentWorkState,
+    #[serde(default)]
+    pub can_cancel: bool,
+    #[serde(default)]
+    pub has_pending_approval: bool,
+    #[serde(default)]
+    pub tool_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_activity: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMessageBlock {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_label: Option<String>,
+    #[serde(default)]
+    pub is_outgoing: bool,
+    #[serde(default)]
+    pub markdown: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BlockPayload {
     Text {
@@ -606,6 +652,8 @@ pub enum BlockPayload {
     EditedFiles(Box<crate::turn_diff::EditedFilesSummary>),
     ThematicBreak,
     Loading,
+    SubagentCard(Box<SubagentCardBlock>),
+    SessionMessage(Box<SessionMessageBlock>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -762,6 +810,26 @@ impl ChatBlockItem {
     }
 
     #[must_use]
+    pub fn subagent_card(id: u64, turn_id: i32, card: SubagentCardBlock) -> Self {
+        Self::new(
+            id,
+            turn_id,
+            AuthorRole::Agent,
+            BlockPayload::SubagentCard(Box::new(card)),
+        )
+    }
+
+    #[must_use]
+    pub fn session_message(id: u64, turn_id: i32, msg: SessionMessageBlock) -> Self {
+        Self::new(
+            id,
+            turn_id,
+            AuthorRole::Agent,
+            BlockPayload::SessionMessage(Box::new(msg)),
+        )
+    }
+
+    #[must_use]
     pub const fn with_turn_bounds(mut self, first: bool, last: bool) -> Self {
         self.is_first_in_turn = first;
         self.is_last_in_turn = last;
@@ -802,6 +870,8 @@ impl ChatBlockItem {
             BlockPayload::EditedFiles(_) => BlockKind::EditedFiles,
             BlockPayload::ThematicBreak => BlockKind::ThematicBreak,
             BlockPayload::Loading => BlockKind::Loading,
+            BlockPayload::SubagentCard(_) => BlockKind::SubagentCard,
+            BlockPayload::SessionMessage(_) => BlockKind::SessionMessage,
         }
     }
 
@@ -814,6 +884,7 @@ impl ChatBlockItem {
     pub fn markdown(&self) -> &str {
         match &self.payload {
             BlockPayload::Text { markdown, .. } => markdown,
+            BlockPayload::SessionMessage(msg) => &msg.markdown,
             _ => "",
         }
     }
@@ -832,6 +903,8 @@ impl ChatBlockItem {
             BlockPayload::Thought(thought) => &thought.title,
             BlockPayload::Image(_) => "[image]",
             BlockPayload::Loading => "Thinking...",
+            BlockPayload::SubagentCard(card) => &card.title,
+            BlockPayload::SessionMessage(msg) => &msg.markdown,
             BlockPayload::Plan(_) | BlockPayload::EditedFiles(_) | BlockPayload::ThematicBreak => {
                 ""
             }
@@ -954,6 +1027,44 @@ impl ChatBlockItem {
     }
 
     #[must_use]
+    pub fn as_subagent_card(&self) -> Option<&SubagentCardBlock> {
+        match &self.payload {
+            BlockPayload::SubagentCard(card) => Some(card),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_subagent_card_mut(&mut self) -> Option<&mut SubagentCardBlock> {
+        match &mut self.payload {
+            BlockPayload::SubagentCard(card) => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(card)
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_session_message(&self) -> Option<&SessionMessageBlock> {
+        match &self.payload {
+            BlockPayload::SessionMessage(msg) => Some(msg),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_session_message_mut(&mut self) -> Option<&mut SessionMessageBlock> {
+        match &mut self.payload {
+            BlockPayload::SessionMessage(msg) => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(msg)
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_image(&self) -> Option<&ImageBlock> {
         match &self.payload {
             BlockPayload::Image(img) => Some(img),
@@ -1027,6 +1138,15 @@ impl ChatBlockItem {
                     push_part(&line.text);
                 }
             }
+            BlockPayload::SubagentCard(card) => {
+                push_part(&card.title);
+                if let Some(desc) = &card.description {
+                    push_part(desc);
+                }
+            }
+            BlockPayload::SessionMessage(msg) => {
+                push_part(&msg.markdown);
+            }
             BlockPayload::Image(_)
             | BlockPayload::EditedFiles(_)
             | BlockPayload::ThematicBreak
@@ -1082,6 +1202,8 @@ impl ChatBlockItem {
                     out.push_str(&line.text);
                 }
             }
+            BlockPayload::SubagentCard(card) => push_part(&card.title),
+            BlockPayload::SessionMessage(msg) => push_part(&msg.markdown),
             BlockPayload::Image(_)
             | BlockPayload::EditedFiles(_)
             | BlockPayload::ThematicBreak
@@ -1116,6 +1238,27 @@ pub struct PersistedDraftImage {
     pub zoom: Option<f32>,
 }
 
+/// Persisted child subagent session stored inside the parent's [`PersistedChatSession`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedSubagentSession {
+    pub session_id: String,
+    pub parent_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_info_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub state: subagents::SubagentWorkState,
+    #[serde(default)]
+    pub order: usize,
+    #[serde(default)]
+    pub session: PersistedChatSession,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedChatSession {
     #[serde(default)]
@@ -1130,6 +1273,8 @@ pub struct PersistedChatSession {
     pub active_msg_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer_draft: Option<PersistedComposerDraft>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<PersistedSubagentSession>,
 }
 
 impl PersistedChatSession {
@@ -1305,6 +1450,7 @@ pub struct ChatSessionModel {
     pub stream_seq: u32,
     pub config_options: Vec<SessionConfigOption>,
     pub context_usage: Option<ContextUsage>,
+    pub session_info_title: Option<String>,
     pub metadata_revision: u64,
 }
 
@@ -1350,6 +1496,7 @@ impl Default for ChatSessionModel {
             stream_seq: 1,
             config_options: Vec::new(),
             context_usage: None,
+            session_info_title: None,
             metadata_revision: 0,
         }
     }
@@ -1357,9 +1504,16 @@ impl Default for ChatSessionModel {
 
 mod acp_reducer;
 mod snapshots;
+pub mod subagents;
 #[cfg(test)]
 mod tests;
 mod tool_extract;
+
+pub use acp_reducer::extract_referenced_sessions;
+pub use subagents::{
+    SubagentRecord, SubagentSummary, SubagentTree, SubagentUpdateOutcome, SubagentUpdateRejected,
+    SubagentWorkState,
+};
 
 use tool_extract::{
     apply_snapshot_diff, apply_tool_update_fields, extract_full_path, extract_text_from_block,
@@ -1733,6 +1887,21 @@ fn item_search_snippet(item: &ChatBlockItem, query_lower: &str) -> Option<String
                 if let Some(snippet) = snippet_from_text(&line.text, query_lower) {
                     return Some(snippet);
                 }
+            }
+        }
+        BlockPayload::SubagentCard(card) => {
+            if let Some(snippet) = snippet_from_text(&card.title, query_lower) {
+                return Some(snippet);
+            }
+            if let Some(desc) = &card.description
+                && let Some(snippet) = snippet_from_text(desc, query_lower)
+            {
+                return Some(snippet);
+            }
+        }
+        BlockPayload::SessionMessage(msg) => {
+            if let Some(snippet) = snippet_from_text(&msg.markdown, query_lower) {
+                return Some(snippet);
             }
         }
         BlockPayload::Image(_)

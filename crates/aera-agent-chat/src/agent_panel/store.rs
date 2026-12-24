@@ -19,10 +19,10 @@ use crate::acp_registry::{
 use crate::chat_view::{
     AgentAttentionRequested, AvatarSettingsChanged, ChatLayoutWidths, ChatView, ConfigMenuOpened,
     ConfigOptionSelected, OpenFileRequested, PreviewMarkdownRequested, RenderFileIconFn,
-    ReviewDiffsRequested, WorkingTreeChanged,
+    ReviewDiffsRequested, SubagentNavigateRequested, WorkingTreeChanged,
 };
 use crate::image_viewer::OpenImageViewerRequested;
-use crate::model::AuthorRole;
+use crate::model::{AuthorRole, SubagentSummary};
 use crate::roles::{AgentRole, compose_system_prompt, default_agent_roles};
 use crate::theme::ChatTheme;
 use crate::turn_diff::TurnDiffBackend;
@@ -45,6 +45,7 @@ pub struct SavedAgentSession {
     pub role_id: Option<String>,
     pub role_name: Option<String>,
     pub custom_title: Option<String>,
+    pub subagents: Vec<SubagentSummary>,
 }
 
 pub type LoadSavedSessionsFn = Arc<dyn Fn(&[String]) -> Vec<SavedAgentSession> + Send + Sync>;
@@ -247,7 +248,24 @@ impl AgentSession {
     }
 
     pub fn needs_attention(&self, cx: &App) -> bool {
-        self.chat.read(cx).has_pending_permission()
+        let chat = self.chat.read(cx);
+        chat.has_pending_permission() || chat.has_any_subagent_needs_approval()
+    }
+
+    pub fn has_running_subagents(&self, cx: &App) -> bool {
+        self.chat.read(cx).has_any_running_subagent()
+    }
+
+    pub fn subagent_summaries(&self, cx: &App) -> Vec<SubagentSummary> {
+        self.chat.read(cx).subagent_summaries()
+    }
+
+    pub fn subagent_chat(&self, subagent_id: &str, cx: &App) -> Option<Entity<ChatView>> {
+        self.chat.read(cx).subagent_chat(subagent_id)
+    }
+
+    pub fn subagents_revision(&self, cx: &App) -> u64 {
+        self.chat.read(cx).subagents_revision()
     }
 
     #[must_use]
@@ -462,6 +480,13 @@ impl std::fmt::Debug for AgentSessionStore {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentPanelNavigation {
+    pub root_session_id: usize,
+    pub target_subagent_id: Option<String>,
+    pub open_in_new_panel: bool,
+}
+
 impl EventEmitter<ConfigMenuOpened> for AgentSessionStore {}
 impl EventEmitter<ReviewDiffsRequested> for AgentSessionStore {}
 impl EventEmitter<WorkingTreeChanged> for AgentSessionStore {}
@@ -473,6 +498,7 @@ impl EventEmitter<RemoteSessionsRefreshRequested> for AgentSessionStore {}
 impl EventEmitter<RemoteSessionKillRequested> for AgentSessionStore {}
 impl EventEmitter<ProjectSelectionRequested> for AgentSessionStore {}
 impl EventEmitter<ManageRolesRequested> for AgentSessionStore {}
+impl EventEmitter<SubagentPanelNavigation> for AgentSessionStore {}
 
 impl AgentSessionStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -1556,6 +1582,7 @@ impl AgentSessionStore {
             draft_rev,
             has_draft,
             skip_turn_id,
+            subagent_summaries,
         ) = chat_entity.update(cx, |view, cx| {
             if self.sessions[ix].has_mismatched_acp_session_id(view) {
                 return (
@@ -1571,6 +1598,7 @@ impl AgentSessionStore {
                     (0, 0),
                     false,
                     None,
+                    Vec::new(),
                 );
             }
             let message_count = view
@@ -1595,6 +1623,7 @@ impl AgentSessionStore {
                     draft_rev,
                     false,
                     None,
+                    Vec::new(),
                 );
             }
             let skip_turn = view.model.active_streaming_turn_id();
@@ -1611,6 +1640,7 @@ impl AgentSessionStore {
                 .filter(|item| item.author == AuthorRole::User && item.is_first_in_turn)
                 .count();
             let persisted_session = has_db.then(|| view.to_persisted_session(cx));
+            let subagent_summaries = view.subagent_summaries();
             (
                 false,
                 message_count,
@@ -1624,6 +1654,7 @@ impl AgentSessionStore {
                 draft_rev,
                 has_draft,
                 skip_turn,
+                subagent_summaries,
             )
         });
         if mismatch {
@@ -1674,6 +1705,7 @@ impl AgentSessionStore {
             role_id,
             role_name,
             custom_title,
+            subagents: subagent_summaries,
         };
 
         self.sessions[ix].updated_at = updated_at;
@@ -2664,6 +2696,13 @@ impl AgentSessionStore {
         let sub_attention = cx.subscribe(chat, |_, _, ev: &AgentAttentionRequested, cx| {
             cx.emit(*ev);
         });
+        let sub_nav = cx.subscribe(chat, move |_, _, ev: &SubagentNavigateRequested, cx| {
+            cx.emit(SubagentPanelNavigation {
+                root_session_id: id,
+                target_subagent_id: ev.target_subagent_id.clone(),
+                open_in_new_panel: ev.open_in_new_panel,
+            });
+        });
         self.chat_subscriptions.extend([
             (id, sub),
             (id, sub_cfg),
@@ -2675,6 +2714,7 @@ impl AgentSessionStore {
             (id, sub_md),
             (id, sub_file),
             (id, sub_attention),
+            (id, sub_nav),
         ]);
     }
 

@@ -146,6 +146,16 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row_idx = self.model.items.len();
+        if let Some(ref role) = self.subagent_role {
+            let footer = self.render_subagent_readonly_footer(role, cx);
+            return TrackRowBounds::new(
+                u64::MAX,
+                row_idx,
+                self.selection_state.rendered_row_bounds.clone(),
+                footer,
+            )
+            .into_any_element();
+        }
         let av = self.effective_avatar_size();
         let text_pl = av + 14.0;
         let text_top = (av * 0.5 - 10.0 * self.theme.zoom()).max(0.0).round();
@@ -219,6 +229,31 @@ impl ChatView {
                 .into_any_element(),
         );
 
+        let mirrored_subagent_approval: Option<AnyElement> = if self
+            .queue
+            .pending_permission
+            .is_none()
+            && self.queue.pending_elicitation.is_none()
+        {
+            if let Some((cid, ctitle, child_chat)) = self.first_pending_subagent_permission(cx) {
+                let perm = child_chat.read(cx).queue.pending_permission.clone();
+                perm.map(|p| {
+                    self.render_mirrored_subagent_permission_card(cid, &ctitle, child_chat, &p, cx)
+                })
+            } else if let Some((cid, ctitle, message, child_chat)) =
+                self.first_pending_subagent_elicitation(cx)
+            {
+                Some(self.render_mirrored_subagent_elicitation_card(
+                    cid, &ctitle, message, child_chat, cx,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let running_subagents_strip = self.render_running_subagents_strip(cx);
+
         let composer_div = div()
             .id("composer-row")
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -270,6 +305,33 @@ impl ChatView {
                                 .when_some(text_max_width, |d, w| d.max_w(px(w)))
                                 .child(self.render_elicitation_card(elicit, cx)),
                         ),
+                )
+            })
+            .when_some(mirrored_subagent_approval, |d, card| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pl(px(text_pl))
+                        .pr(px(12.))
+                        .pb(px(10.))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
+                                .child(card),
+                        ),
+                )
+            })
+            .when_some(running_subagents_strip, |d, strip| {
+                d.child(
+                    div().w_full().pl(px(text_pl)).pr(px(12.)).pb(px(8.)).child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .when_some(text_max_width, |d, w| d.max_w(px(w)))
+                            .child(strip),
+                    ),
                 )
             })
             .when(!self.queue.queued_prompts.is_empty(), |d| {

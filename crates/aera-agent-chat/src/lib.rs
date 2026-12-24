@@ -45,25 +45,26 @@ pub use agent_panel::{
     AgentPanel, AgentSession, AgentSessionStore, LoadToolBlobFn, ManageRolesRequested,
     ProjectOption, ProjectSelectionRequested, RemoteActiveSessionInfo, RemoteAgentContext,
     RemoteSessionKillRequested, RemoteSessionLiveStatus, RemoteSessionsRefreshRequested,
-    SavedAgentSession, SessionPersistenceCallbacks, SessionSavePayload, WorkInTarget,
-    WorktreeOption, format_relative_time, format_relative_time_at,
+    SavedAgentSession, SessionPersistenceCallbacks, SessionSavePayload, SubagentPanelNavigation,
+    WorkInTarget, WorktreeOption, format_relative_time, format_relative_time_at,
 };
 pub use aura::{AURA_BREATHE_DURATION_MS, next_synced_pulse_delta};
-pub use blocks_ui::build_review_display_map;
+pub use blocks_ui::{SUBAGENT_ROBOT_SVG, build_review_display_map};
 pub use chat_view::{
     AgentAttentionReason, AgentAttentionRequested, CHAT_CONTENT_WIDTH_STEP, ChatLayoutWidths,
     ChatView, DEFAULT_CUSTOM_CHAT_TEXT_WIDTH, DEFAULT_CUSTOM_CHAT_TOOL_WIDTH,
     MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH, OpenFileRequested, PreviewMarkdownRequested,
-    RenderFileIconFn, ReviewDiffsRequested, WorkingTreeChanged, clamp_optional_chat_width,
+    RenderFileIconFn, ReviewDiffsRequested, SubagentNavigateRequested, SubagentRoleState,
+    WorkingTreeChanged, clamp_optional_chat_width,
 };
 pub use elicitation::{
     ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldGroup,
     ElicitationFieldKind, ElicitationFormDraft, ElicitationRequestData, ElicitationValue,
-    from_acp_elicitation_request, group_elicitation_fields, into_grouped_elicitation_fields,
-    is_elicitation_group_answered, parse_elicitation_request_json,
-    serialize_elicitation_decision_json, should_paginate_elicitation_groups,
-    split_recommended_label, to_acp_elicitation_response, validate_and_collect_elicitation_form,
-    validate_and_collect_elicitation_groups,
+    elicitation_request_session_id, from_acp_elicitation_request, group_elicitation_fields,
+    into_grouped_elicitation_fields, is_elicitation_group_answered, parse_elicitation_request_json,
+    parse_elicitation_request_with_session_json, serialize_elicitation_decision_json,
+    should_paginate_elicitation_groups, split_recommended_label, to_acp_elicitation_response,
+    validate_and_collect_elicitation_form, validate_and_collect_elicitation_groups,
 };
 pub use image_viewer::{
     ImageViewerClosed, ImageViewerItem, ImageViewerModal, OpenImageViewerRequested, ZoomMode,
@@ -74,11 +75,12 @@ pub use inline_image::{
 pub use model::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue, ImageBlock,
     OffloadedToolBody, PersistedChatSession, PersistedComposerDraft, PersistedDraftImage,
-    PersistedImage, PlanBlock, PreparedToolBlob, SavedEditedFilesTurn, SavedUserCheckpoint,
-    SessionConfigOption, TextKind, ThoughtBlock, ToolBadge, ToolCallBlock, ToolDiff, ToolDiffHunk,
-    ToolStatus, clean_saved_session_title, clean_saved_session_title_str,
-    compact_and_extract_tool_blob, decode_base64, encode_base64, extract_search_snippet,
-    sha256_hex, snippet_from_text,
+    PersistedImage, PersistedSubagentSession, PlanBlock, PreparedToolBlob, SavedEditedFilesTurn,
+    SavedUserCheckpoint, SessionConfigOption, SessionMessageBlock, SubagentCardBlock,
+    SubagentRecord, SubagentSummary, SubagentTree, SubagentWorkState, TextKind, ThoughtBlock,
+    ToolBadge, ToolCallBlock, ToolDiff, ToolDiffHunk, ToolStatus, clean_saved_session_title,
+    clean_saved_session_title_str, compact_and_extract_tool_blob, decode_base64, encode_base64,
+    extract_search_snippet, sha256_hex, snippet_from_text,
 };
 pub use quote::{
     MarkdownInlineQuoteRequest, MarkdownQuoteCallbacks, OpenedMarkdownInlineQuote,

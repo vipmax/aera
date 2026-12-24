@@ -137,9 +137,12 @@ mod compact_tool_row;
 mod composer;
 mod markdown_image;
 mod mermaid;
+mod subagents;
 #[cfg(test)]
 mod tests;
 mod tools;
+
+pub use subagents::SUBAGENT_ROBOT_SVG;
 
 pub(crate) use compact_tool_row::compute_review_chip_bounds;
 pub(crate) use markdown_image::MarkdownImageCache;
@@ -352,6 +355,8 @@ impl ChatView {
             BlockKind::Plan => self.render_plan_block(item),
             BlockKind::Image => self.render_image_block(item, cx),
             BlockKind::EditedFiles => self.render_edited_files_card(item, cx),
+            BlockKind::SubagentCard => self.render_subagent_card(item, cx),
+            BlockKind::SessionMessage => self.render_session_message(item, cx),
             BlockKind::ThematicBreak => div()
                 .w_full()
                 .py(px(4.))
@@ -396,6 +401,7 @@ impl ChatView {
             | BlockKind::Code
             | BlockKind::Table
             | BlockKind::EditedFiles
+            | BlockKind::SubagentCard
             | BlockKind::Thought => self.layout_widths.tool_max_width,
             BlockKind::Text
             | BlockKind::Heading
@@ -403,6 +409,7 @@ impl ChatView {
             | BlockKind::Quote
             | BlockKind::Plan
             | BlockKind::Image
+            | BlockKind::SessionMessage
             | BlockKind::ThematicBreak
             | BlockKind::Loading => self.layout_widths.text_max_width,
         };

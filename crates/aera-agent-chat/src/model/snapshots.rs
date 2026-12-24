@@ -119,6 +119,7 @@ impl ChatSessionModel {
             collapsed_groups,
             active_msg_key,
             composer_draft: None,
+            subagents: Vec::new(),
         }
     }
 
@@ -149,11 +150,16 @@ impl ChatSessionModel {
     pub(crate) fn restore_session(
         &mut self,
         json: &str,
-    ) -> (ListOp, Option<super::PersistedComposerDraft>) {
+    ) -> (
+        ListOp,
+        Option<super::PersistedComposerDraft>,
+        Vec<super::PersistedSubagentSession>,
+    ) {
         let Some(mut session) = PersistedChatSession::from_json(json) else {
-            return (ListOp::Reset(self.items.len()), None);
+            return (ListOp::Reset(self.items.len()), None, Vec::new());
         };
         let composer_draft = session.composer_draft.take().filter(|d| !d.is_empty());
+        let subagents = std::mem::take(&mut session.subagents);
         session.items.retain_mut(|item| {
             if item.is_loading() {
                 return false;
@@ -273,7 +279,7 @@ impl ChatSessionModel {
         self.reset_turn_streaming_state();
         self.rebuild_tool_and_group_indices();
         self.resume_trailing_agent_turn_state(session.active_msg_key);
-        (ListOp::Reset(self.items.len()), composer_draft)
+        (ListOp::Reset(self.items.len()), composer_draft, subagents)
     }
 
     fn resume_trailing_agent_turn_state(&mut self, persisted_msg_key: Option<String>) {

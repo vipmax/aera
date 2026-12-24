@@ -17,9 +17,9 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
-    SystemPromptMode, TextContent, ToolCallUpdateFields, ToolKind, WriteTextFileRequest,
-    WriteTextFileResponse,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SubagentCapabilities,
+    SystemPrompt, SystemPromptMode, TextContent, ToolCallUpdateFields, ToolKind,
+    WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ErrorCode, LineDirection};
 use anyhow::anyhow;
@@ -44,6 +44,7 @@ pub enum LocalAcpCommand {
     Authenticate { method_id: String },
     SendPrompt { blocks_json: String },
     Cancel,
+    CancelSession { target_session_id: String },
     SetConfigOption { config_id: String, value: String },
     Shutdown,
 }
@@ -66,6 +67,7 @@ pub struct ManagedAcpSession {
     pub session_id: String,
     pub agent_id: String,
     pub remote_cwd: String,
+    acp_session_id: Mutex<Option<String>>,
     agent_name: Mutex<Option<String>>,
     config_options: Mutex<Vec<RemoteConfigOption>>,
     status: AtomicU8,
@@ -351,6 +353,7 @@ impl SessionSupervisor {
             session_id: session_id.clone(),
             agent_id: params.agent_id,
             remote_cwd: expanded_cwd.clone(),
+            acp_session_id: Mutex::new(None),
             agent_name: Mutex::new(None),
             config_options: Mutex::new(Vec::new()),
             status: AtomicU8::new(RemoteSessionStatus::Connecting as u8),
@@ -528,11 +531,19 @@ async fn run_supervised_acp(
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
                 if let SessionUpdate::ConfigOptionUpdate(ref update) = notification.update {
-                    let converted = convert_acp_config_options(&update.config_options);
-                    if let Ok(mut guard) = session_notif.config_options.lock() {
-                        guard.clone_from(&converted);
+                    let is_root = session_notif
+                        .acp_session_id
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .is_none_or(|root| root == notification.session_id.0.as_ref());
+                    if is_root {
+                        let converted = convert_acp_config_options(&update.config_options);
+                        if let Ok(mut guard) = session_notif.config_options.lock() {
+                            guard.clone_from(&converted);
+                        }
+                        session_notif.emit_json(StreamEventTag::AcpConfigUpdated, &converted);
                     }
-                    session_notif.emit_json(StreamEventTag::AcpConfigUpdated, &converted);
                 }
                 // Serialize once into raw JSON bytes; forward without double JSON encoding.
                 if let Ok(raw_json) = serde_json::to_vec(&notification) {
@@ -611,6 +622,7 @@ async fn run_supervised_acp(
                     StreamEventTag::AcpPermissionReq,
                     &AcpPermissionReqPayload {
                         permission_req_id,
+                        session_id: Some(request.session_id.0.to_string()),
                         title,
                         tool_kind,
                         detail,
@@ -645,6 +657,7 @@ async fn run_supervised_acp(
                 session_fs.emit_json(
                     StreamEventTag::AcpFsWrite,
                     &AcpFsWritePayload {
+                        session_id: Some(request.session_id.0.to_string()),
                         path: request.path.to_string_lossy().to_string(),
                         old_text,
                         new_text: request.content,
@@ -748,7 +761,8 @@ async fn drive_supervised_connection(
             ElicitationCapabilities::new()
                 .form(ElicitationFormCapabilities::new())
                 .url(ElicitationUrlCapabilities::new()),
-        );
+        )
+        .subagents(SubagentCapabilities::new());
     let init_resp = connection
         .send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities))
         .block_task()
@@ -857,6 +871,7 @@ async fn drive_supervised_connection(
                                             }
                                             Ok(
                                                 LocalAcpCommand::Authenticate { .. }
+                                                | LocalAcpCommand::CancelSession { .. }
                                                 | LocalAcpCommand::SendPrompt { .. }
                                                 | LocalAcpCommand::SetConfigOption { .. },
                                             ) => {}
@@ -873,6 +888,7 @@ async fn drive_supervised_connection(
                             }
                         }
                         LocalAcpCommand::Cancel
+                        | LocalAcpCommand::CancelSession { .. }
                         | LocalAcpCommand::SendPrompt { .. }
                         | LocalAcpCommand::SetConfigOption { .. } => {}
                     }
@@ -881,6 +897,9 @@ async fn drive_supervised_connection(
         }
     };
 
+    if let Ok(mut guard) = session.acp_session_id.lock() {
+        *guard = Some(acp_session_id.0.to_string());
+    }
     if let Ok(mut guard) = session.config_options.lock() {
         guard.clone_from(&config_options);
     }
@@ -900,6 +919,10 @@ async fn drive_supervised_connection(
             LocalAcpCommand::Cancel => {
                 let _ =
                     connection.send_notification(CancelNotification::new(acp_session_id.clone()));
+            }
+            LocalAcpCommand::CancelSession { target_session_id } => {
+                let _ = connection
+                    .send_notification(CancelNotification::new(SessionId::new(target_session_id)));
             }
             LocalAcpCommand::SetConfigOption { config_id, value } => {
                 let req = SetSessionConfigOptionRequest::new(
@@ -979,6 +1002,11 @@ async fn drive_supervised_connection(
                                     let _ = connection.send_notification(
                                         CancelNotification::new(acp_session_id.clone())
                                     );
+                                }
+                                Ok(LocalAcpCommand::CancelSession { target_session_id }) => {
+                                    let _ = connection.send_notification(CancelNotification::new(
+                                        SessionId::new(target_session_id),
+                                    ));
                                 }
                                 Ok(LocalAcpCommand::Shutdown) | Err(_) => {
                                     let _ = connection.send_notification(

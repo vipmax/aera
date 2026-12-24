@@ -2242,6 +2242,7 @@ mod tests {
                             role_id: None,
                             role_name: None,
                             custom_title: None,
+                            subagents: Vec::new(),
                         },
                         window,
                         cx,

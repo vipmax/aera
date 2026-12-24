@@ -275,6 +275,8 @@ pub enum RpcRequest {
     },
     SessionCancel {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session_id: Option<String>,
     },
     SessionAuthenticate {
         session_id: String,

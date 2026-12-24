@@ -537,15 +537,33 @@ impl ChatView {
                             }),
                         )
                         .child(
-                            menu_row("chat-ctx-reply", "Reply to Selection", "", can_reply).when(
-                                can_reply,
-                                |d| {
-                                    d.on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_selection_menu(cx);
-                                        this.open_inline_quote_from_selection(window, cx);
-                                    }))
+                            menu_row(
+                                "chat-ctx-reply",
+                                if self.is_subagent() {
+                                    "Quote to Parent"
+                                } else {
+                                    "Reply to Selection"
                                 },
-                            ),
+                                "",
+                                can_reply,
+                            )
+                            .when(can_reply, |d| {
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_selection_menu(cx);
+                                    if this.is_subagent() {
+                                        if let Some(text) = this
+                                            .selection_state
+                                            .selection
+                                            .map(|sel| sel.extract_text(&this.model.items))
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            this.forward_quote_to_root_parent(&text, cx);
+                                        }
+                                    } else {
+                                        this.open_inline_quote_from_selection(window, cx);
+                                    }
+                                }))
+                            }),
                         )
                         .child(
                             menu_row(

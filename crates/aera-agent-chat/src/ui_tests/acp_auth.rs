@@ -707,6 +707,7 @@ fn test_acp_error_clears_pending_permission_and_loading_placeholder(cx: &mut Tes
             );
             v.handle_acp_event(
                 AcpEvent::PermissionPrompt {
+                    session_id: None,
                     title: "Run tool?".to_string(),
                     tool_kind: None,
                     detail: None,

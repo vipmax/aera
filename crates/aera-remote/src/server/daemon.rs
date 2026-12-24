@@ -860,7 +860,10 @@ impl ProxyConnection {
                 );
                 outcome
             }
-            RpcRequest::SessionCancel { session_id } => {
+            RpcRequest::SessionCancel {
+                session_id,
+                target_session_id,
+            } => {
                 let session = self
                     .daemon
                     .supervisor
@@ -871,7 +874,11 @@ impl ProxyConnection {
                             format!("session {session_id} not found"),
                         )
                     })?;
-                let _ = session.cmd_tx.send(LocalAcpCommand::Cancel).await;
+                let cmd = match target_session_id {
+                    Some(target_session_id) => LocalAcpCommand::CancelSession { target_session_id },
+                    None => LocalAcpCommand::Cancel,
+                };
+                let _ = session.cmd_tx.send(cmd).await;
                 Ok(RpcResponse::Ack)
             }
             RpcRequest::SessionAuthenticate {

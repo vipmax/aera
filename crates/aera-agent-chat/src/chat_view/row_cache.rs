@@ -179,6 +179,36 @@ pub(crate) fn item_replay_signature(item: &ChatBlockItem) -> u64 {
         }
         BlockPayload::ThematicBreak => hash_u64(&mut h, 9),
         BlockPayload::Loading => hash_u64(&mut h, 10),
+        BlockPayload::SubagentCard(card) => {
+            hash_u64(&mut h, 11);
+            hash_str_bytes(&mut h, &card.session_id);
+            hash_str_bytes(&mut h, &card.title);
+            hash_str_bytes(&mut h, card.state.short_label());
+            hash_bool(&mut h, card.can_cancel);
+            hash_bool(&mut h, card.has_pending_approval);
+            hash_usize(&mut h, card.tool_count);
+            if let Some(act) = &card.latest_activity {
+                hash_str_bytes(&mut h, act);
+            }
+            if let Some(err) = card.state.error_message() {
+                hash_str_bytes(&mut h, err);
+            }
+            if let Some(cwd) = &card.cwd {
+                hash_str_bytes(&mut h, cwd);
+            }
+        }
+        BlockPayload::SessionMessage(msg) => {
+            hash_u64(&mut h, 12);
+            hash_str_bytes(&mut h, &msg.message_id);
+            hash_bool(&mut h, msg.is_outgoing);
+            if let Some(lbl) = &msg.sender_label {
+                hash_str_bytes(&mut h, lbl);
+            }
+            if let Some(lbl) = &msg.recipient_label {
+                hash_str_bytes(&mut h, lbl);
+            }
+            hash_str_bytes(&mut h, &msg.markdown);
+        }
     }
     h
 }
@@ -291,6 +321,33 @@ pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
         }
         BlockPayload::Loading => {
             hash_u64(&mut h, 10);
+        }
+        BlockPayload::SubagentCard(card) => {
+            hash_u64(&mut h, 11);
+            hash_str_bytes(&mut h, &card.session_id);
+            hash_str_bytes(&mut h, &card.title);
+            hash_str_bytes(&mut h, card.state.short_label());
+            hash_bool(&mut h, card.can_cancel);
+            hash_bool(&mut h, card.has_pending_approval);
+            hash_usize(&mut h, card.tool_count);
+            if let Some(act) = &card.latest_activity {
+                hash_str_bytes(&mut h, act);
+            }
+            if let Some(err) = card.state.error_message() {
+                hash_str_bytes(&mut h, err);
+            }
+        }
+        BlockPayload::SessionMessage(msg) => {
+            hash_u64(&mut h, 12);
+            hash_str_bytes(&mut h, &msg.message_id);
+            hash_bool(&mut h, msg.is_outgoing);
+            if let Some(lbl) = &msg.sender_label {
+                hash_str_bytes(&mut h, lbl);
+            }
+            if let Some(lbl) = &msg.recipient_label {
+                hash_str_bytes(&mut h, lbl);
+            }
+            hash_usize(&mut h, msg.markdown.len());
         }
     }
 
@@ -696,6 +753,12 @@ impl ChatView {
     fn is_row_cacheable(&self, item: &ChatBlockItem) -> bool {
         let kind = item.kind();
         if kind == BlockKind::Loading {
+            return false;
+        }
+        if item
+            .as_subagent_card()
+            .is_some_and(|card| card.state.is_active() || card.has_pending_approval)
+        {
             return false;
         }
         if kind == BlockKind::ToolGroup && self.model.is_tool_group_active(item.group_id) {

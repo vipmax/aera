@@ -20,8 +20,9 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionNotification, SetSessionConfigOptionRequest, SystemPrompt, SystemPromptMode,
-    TextContent, ToolCallUpdateFields, ToolKind, WriteTextFileRequest, WriteTextFileResponse,
+    SessionNotification, SetSessionConfigOptionRequest, SubagentCapabilities, SystemPrompt,
+    SystemPromptMode, TextContent, ToolCallUpdateFields, ToolKind, WriteTextFileRequest,
+    WriteTextFileResponse,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ErrorCode, LineDirection};
 use futures::FutureExt as _;
@@ -29,8 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::acp_registry::InstalledAgent;
 use crate::elicitation::{
-    ElicitationDecision, ElicitationRequestData, from_acp_elicitation_request,
-    to_acp_elicitation_response,
+    ElicitationDecision, ElicitationRequestData, elicitation_request_session_id,
+    from_acp_elicitation_request, to_acp_elicitation_response,
 };
 use crate::model::{ConfigOptionValue, SessionConfigOption};
 
@@ -404,6 +405,7 @@ pub enum AcpCommand {
     Authenticate { method_id: String },
     SendPrompt(Vec<ContentBlock>),
     Cancel,
+    CancelSession(SessionId),
     SetConfigOption { config_id: String, value: String },
     Shutdown,
 }
@@ -426,11 +428,13 @@ pub enum AcpEvent {
     },
     Notification(SessionNotification),
     FsWrite {
+        session_id: Option<SessionId>,
         path: String,
         old_text: Option<String>,
         new_text: String,
     },
     PermissionPrompt {
+        session_id: Option<SessionId>,
         title: String,
         tool_kind: Option<String>,
         detail: Option<String>,
@@ -438,6 +442,7 @@ pub enum AcpEvent {
         reply: async_channel::Sender<Option<String>>,
     },
     ElicitationPrompt {
+        session_id: Option<SessionId>,
         request: ElicitationRequestData,
         reply: async_channel::Sender<ElicitationDecision>,
     },
@@ -585,7 +590,8 @@ pub(crate) async fn drive_acp_connection(
             ElicitationCapabilities::new()
                 .form(ElicitationFormCapabilities::new())
                 .url(ElicitationUrlCapabilities::new()),
-        );
+        )
+        .subagents(SubagentCapabilities::new());
     let init_resp = connection
         .send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities))
         .block_task()
@@ -682,6 +688,7 @@ pub(crate) async fn drive_acp_connection(
                                             }
                                             Ok(
                                                 AcpCommand::Authenticate { .. }
+                                                | AcpCommand::CancelSession(_)
                                                 | AcpCommand::SendPrompt(_)
                                                 | AcpCommand::SetConfigOption { .. },
                                             ) => {}
@@ -698,6 +705,7 @@ pub(crate) async fn drive_acp_connection(
                             }
                         }
                         AcpCommand::Cancel
+                        | AcpCommand::CancelSession(_)
                         | AcpCommand::SendPrompt(_)
                         | AcpCommand::SetConfigOption { .. } => {}
                     }
@@ -719,6 +727,9 @@ pub(crate) async fn drive_acp_connection(
             AcpCommand::Shutdown => break,
             AcpCommand::Cancel => {
                 let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
+            }
+            AcpCommand::CancelSession(target_sid) => {
+                let _ = connection.send_notification(CancelNotification::new(target_sid));
             }
             AcpCommand::SetConfigOption { config_id, value } => {
                 let req = SetSessionConfigOptionRequest::new(
@@ -783,6 +794,10 @@ pub(crate) async fn drive_acp_connection(
                                     let _ = connection.send_notification(
                                         CancelNotification::new(session_id.clone())
                                     );
+                                }
+                                Ok(AcpCommand::CancelSession(target_sid)) => {
+                                    let _ = connection
+                                        .send_notification(CancelNotification::new(target_sid));
                                 }
                                 Ok(AcpCommand::Shutdown) | Err(_) => {
                                     let _ = connection.send_notification(
@@ -892,6 +907,7 @@ pub async fn run_acp_connection(
         )
         .on_receive_request(
             async move |request: CreateElicitationRequest, responder, _cx| {
+                let session_id = elicitation_request_session_id(&request);
                 let Some(parsed) = from_acp_elicitation_request(&request) else {
                     return responder
                         .respond(CreateElicitationResponse::new(ElicitationAction::Decline));
@@ -899,6 +915,7 @@ pub async fn run_acp_connection(
                 let (reply_tx, reply_rx) = async_channel::bounded(1);
                 if elicit_tx
                     .send(AcpEvent::ElicitationPrompt {
+                        session_id,
                         request: parsed,
                         reply: reply_tx,
                     })
@@ -936,6 +953,7 @@ pub async fn run_acp_connection(
                 let (reply_tx, reply_rx) = async_channel::bounded(1);
                 if perm_tx
                     .send(AcpEvent::PermissionPrompt {
+                        session_id: Some(request.session_id.clone()),
                         title,
                         tool_kind,
                         detail,
@@ -976,6 +994,7 @@ pub async fn run_acp_connection(
                 let old_text = write_text_file(&request.path, &request.content).await?;
                 let _ = fs_tx
                     .send(AcpEvent::FsWrite {
+                        session_id: Some(request.session_id.clone()),
                         path: request.path.to_string_lossy().to_string(),
                         old_text,
                         new_text: request.content,
@@ -1938,6 +1957,7 @@ mod tests {
                     )
                     .on_receive_request(
                         async move |request: CreateElicitationRequest, responder, _cx| {
+                            let session_id = elicitation_request_session_id(&request);
                             let Some(parsed) = from_acp_elicitation_request(&request) else {
                                 return responder.respond(CreateElicitationResponse::new(
                                     ElicitationAction::Decline,
@@ -1946,6 +1966,7 @@ mod tests {
                             let (reply_tx, reply_rx) = async_channel::bounded(1);
                             let _ = elicit_tx
                                 .send(AcpEvent::ElicitationPrompt {
+                                    session_id,
                                     request: parsed,
                                     reply: reply_tx,
                                 })
@@ -1978,7 +1999,7 @@ mod tests {
             for _ in 0..10 {
                 let ev = event_rx.recv().await.expect("event");
                 match ev {
-                    AcpEvent::ElicitationPrompt { request, reply } => {
+                    AcpEvent::ElicitationPrompt { request, reply, .. } => {
                         assert_eq!(request.message(), "Pick an option");
                         reply
                             .send(ElicitationDecision::Accept(BTreeMap::from([(

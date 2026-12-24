@@ -6,11 +6,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aera_agent_chat::{
-    AURA_BREATHE_DURATION_MS, RemoteActiveSessionInfo, RemoteSessionLiveStatus, SavedAgentSession,
-    clean_saved_session_title, clean_saved_session_title_str, format_relative_time_at,
-    next_synced_pulse_delta,
+    AURA_BREATHE_DURATION_MS, RemoteActiveSessionInfo, RemoteSessionLiveStatus, SUBAGENT_ROBOT_SVG,
+    SavedAgentSession, SubagentSummary, SubagentWorkState, clean_saved_session_title,
+    clean_saved_session_title_str, format_relative_time_at, next_synced_pulse_delta,
 };
-use gpui::{BorderStyle, Bounds, Corners, Edges, SharedString, point, quad, size};
+use gpui::{BorderStyle, Bounds, Corners, Edges, SharedString, point, quad, size, svg};
 
 use super::project_popover::UnifiedRecentProject;
 use super::*;
@@ -78,6 +78,8 @@ pub(crate) struct ProjectsPanelState {
     pub(crate) search_open: bool,
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) collapsed_projects: HashSet<String>,
+    pub(crate) expanded_subagent_parents: HashSet<String>,
+    pub(crate) auto_expanded_subagent_parents: HashSet<String>,
     pub(crate) pinned_sessions: Vec<String>,
     pub(crate) pinned_collapsed: bool,
     pub(crate) saved_limits: HashMap<String, usize>,
@@ -116,6 +118,8 @@ impl ProjectsPanelState {
             search_open: false,
             search_input,
             collapsed_projects: HashSet::new(),
+            expanded_subagent_parents: HashSet::new(),
+            auto_expanded_subagent_parents: HashSet::new(),
             pinned_sessions: deduped,
             pinned_collapsed: false,
             saved_limits: HashMap::new(),
@@ -214,6 +218,7 @@ pub(crate) struct ProjectAgentItem {
     pub(crate) subtitle_prefix: SharedString,
     pub(crate) subtitle: SharedString,
     pub(crate) target: ProjectAgentTarget,
+    pub(crate) subagents: Vec<SubagentSummary>,
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +308,13 @@ impl ProjectAgentItem {
                 .worktree_branch
                 .as_deref()
                 .is_some_and(|b| contains_icase(b, query_lower))
+            || self.subagents.iter().any(|sub| {
+                contains_icase(&sub.title, query_lower)
+                    || sub
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| contains_icase(d, query_lower))
+            })
     }
 }
 
@@ -373,6 +385,7 @@ pub(crate) struct RunningSessionSeed {
     pub(crate) last_turn_at: i64,
     pub(crate) sort_at: i64,
     pub(crate) activity_seq: u64,
+    pub(crate) subagents: Vec<SubagentSummary>,
 }
 
 #[derive(Clone, Debug)]
@@ -510,6 +523,7 @@ fn saved_seed_into_item(entry: &SavedSessionSeed<'_>, is_pinned: bool) -> Projec
         subtitle_prefix,
         subtitle,
         target: ProjectAgentTarget::Saved(Arc::new(saved.clone())),
+        subagents: saved.subagents.clone(),
     }
 }
 
@@ -632,6 +646,7 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
             subtitle_prefix,
             subtitle,
             target: ProjectAgentTarget::Running(sess.id),
+            subagents: sess.subagents,
         };
         live_by_project
             .entry(sess.project_key)
@@ -667,6 +682,7 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
             subtitle_prefix,
             subtitle,
             target: ProjectAgentTarget::RemoteLive(Arc::new(remote.info)),
+            subagents: Vec::new(),
         };
         live_by_project
             .entry(remote.project_key)
@@ -966,6 +982,127 @@ impl AeraApp {
         self.last_focused_agent_panel = Some(slot);
         self.workspace.save();
         slot
+    }
+
+    /// Finds or opens an `Agent` panel slot distinct from `primary_panel` so a subagent
+    /// can be viewed side-by-side next to its parent session.
+    pub(crate) fn ensure_secondary_agent_panel_visible(
+        &mut self,
+        primary_panel: Option<PanelId>,
+        cx: &mut Context<Self>,
+    ) -> PanelId {
+        let existing_other = PanelId::ALL.into_iter().find(|&id| {
+            Some(id) != primary_panel
+                && self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Agent)
+        });
+        if let Some(id) = existing_other {
+            self.ensure_panel_entity(id, PanelContent::Agent, cx);
+            return id;
+        }
+        let slot = [PanelId::Right, PanelId::Center, PanelId::Left]
+            .into_iter()
+            .find(|&id| Some(id) != primary_panel && self.workspace.panel(id).content.is_none())
+            .or_else(|| {
+                [PanelId::Right, PanelId::Center, PanelId::Left]
+                    .into_iter()
+                    .find(|&id| {
+                        Some(id) != primary_panel
+                            && self.workspace.panel(id).content != Some(PanelContent::Projects)
+                            && self.workspace.panel(id).content != Some(PanelContent::Agent)
+                    })
+            });
+        let Some(slot) = slot else {
+            return self.ensure_agent_panel_visible(cx);
+        };
+        self.select_panel_content(slot, PanelContent::Agent, cx);
+        if !self.workspace.panel(slot).visible {
+            self.workspace.toggle(slot);
+        }
+        self.workspace.save();
+        slot
+    }
+
+    pub(super) fn open_subagent_in_adjacent_panel(
+        &mut self,
+        root_session_id: usize,
+        subagent_session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let primary_panel = PanelId::ALL.into_iter().find(|&id| {
+            self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Agent)
+                && self.slots[id]
+                    .agent
+                    .as_ref()
+                    .is_some_and(|ap| ap.read(cx).active_session_id() == Some(root_session_id))
+        });
+        let panel_id = self.ensure_secondary_agent_panel_visible(primary_panel, cx);
+        if let Some(agent_panel) = self.slots[panel_id].agent.clone() {
+            agent_panel.update(cx, |panel, cx| {
+                panel.open_subagent(root_session_id, subagent_session_id, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_subagent_parent_expanded(
+        &mut self,
+        dedup_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel
+            .auto_expanded_subagent_parents
+            .insert(dedup_key.to_string());
+        if !self
+            .projects_panel
+            .expanded_subagent_parents
+            .remove(dedup_key)
+        {
+            self.projects_panel
+                .expanded_subagent_parents
+                .insert(dedup_key.to_string());
+        }
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_project_subagent_session(
+        &mut self,
+        kind: &ProjectNodeKind,
+        root_target: ProjectAgentTarget,
+        subagent_session_id: String,
+        open_in_new_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.context_menu = None;
+        self.switch_workspace_to_project_kind(kind, cx);
+        let root_session_id = match root_target {
+            ProjectAgentTarget::Running(id) => Some(id),
+            ProjectAgentTarget::Saved(saved) => Some(self.agent_store.update(cx, |store, cx| {
+                store.restore_saved_session(&saved, window, cx)
+            })),
+            ProjectAgentTarget::RemoteLive(info) => self.agent_store.update(cx, |store, cx| {
+                store.open_remote_active_session(&info, window, cx)
+            }),
+        };
+        let Some(root_session_id) = root_session_id else {
+            return;
+        };
+        if open_in_new_panel {
+            self.open_subagent_in_adjacent_panel(root_session_id, subagent_session_id, window, cx);
+            return;
+        }
+        let panel_id = self.ensure_agent_panel_visible(cx);
+        if let Some(agent_panel) = self.slots[panel_id].agent.clone() {
+            agent_panel.update(cx, |panel, cx| {
+                panel.open_subagent(root_session_id, subagent_session_id, window, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn switch_workspace_to_project_kind(&mut self, kind: &ProjectNodeKind, cx: &mut Context<Self>) {
@@ -1534,7 +1671,14 @@ impl AeraApp {
         }
         let store_ref = self.agent_store.read(cx);
         store_ref.sessions().len().hash(&mut h);
+        for sess in store_ref.sessions() {
+            sess.subagents_revision(cx).hash(&mut h);
+        }
         store_ref.saved_sessions().len().hash(&mut h);
+        self.projects_panel
+            .expanded_subagent_parents
+            .len()
+            .hash(&mut h);
         h.finish()
     }
 
@@ -1575,6 +1719,22 @@ impl AeraApp {
             return;
         }
         let (total_projects, assembled) = self.build_projects_tree_with_count(cx);
+        // Auto-expand live sessions the first time they gain subagents (respects manual collapse).
+        for group in &assembled.groups {
+            for item in &group.agents {
+                if matches!(item.target, ProjectAgentTarget::Running(_))
+                    && !item.subagents.is_empty()
+                    && self
+                        .projects_panel
+                        .auto_expanded_subagent_parents
+                        .insert(item.dedup_key.clone())
+                {
+                    self.projects_panel
+                        .expanded_subagent_parents
+                        .insert(item.dedup_key.clone());
+                }
+            }
+        }
         self.projects_panel.tree_cache = Some(ProjectsTreeCache {
             key,
             total_projects,
@@ -1737,11 +1897,12 @@ impl AeraApp {
                 ProjectAgentStatus::Reconnecting(attempt)
             } else if sess.connecting_tick(cx).is_some() {
                 ProjectAgentStatus::Connecting
-            } else if sess.is_streaming(cx) {
+            } else if sess.is_streaming(cx) || sess.has_running_subagents(cx) {
                 ProjectAgentStatus::Streaming
             } else {
                 ProjectAgentStatus::Live
             };
+            let subagents = sess.subagent_summaries(cx);
 
             let (model_session_id, has_turn) = {
                 let model = &sess.chat.read(cx).model;
@@ -1768,6 +1929,7 @@ impl AeraApp {
                 last_turn_at,
                 sort_at,
                 activity_seq: sess.activity_seq(),
+                subagents,
             });
         }
 
@@ -2142,14 +2304,16 @@ impl AeraApp {
                 })
                 .into_any_element()
         } else {
-            let active_agent_sessions = PanelId::ALL.map(|id| {
+            let active_agent_views: [Option<(usize, Option<String>)>; 3] = PanelId::ALL.map(|id| {
                 (self.workspace.panel(id).visible
                     && self.workspace.panel(id).content == Some(PanelContent::Agent))
                 .then(|| {
-                    self.slots[id]
-                        .agent
-                        .as_ref()
-                        .and_then(|ap| ap.read(cx).active_session_id())
+                    self.slots[id].agent.as_ref().and_then(|ap| {
+                        let ap_ref = ap.read(cx);
+                        let sid = ap_ref.active_session_id()?;
+                        let sub = ap_ref.active_subagent_id().map(ToString::to_string);
+                        Some((sid, sub))
+                    })
                 })
                 .flatten()
             });
@@ -2160,7 +2324,7 @@ impl AeraApp {
                     pinned,
                     !groups.is_empty(),
                     is_query_empty,
-                    &active_agent_sessions,
+                    &active_agent_views,
                     suppress_hover,
                     cx,
                 )
@@ -2171,7 +2335,7 @@ impl AeraApp {
                     panel_id,
                     ix,
                     group,
-                    &active_agent_sessions,
+                    &active_agent_views,
                     suppress_hover,
                     cx,
                 ));
@@ -2233,7 +2397,7 @@ impl AeraApp {
         pinned: &[PinnedAgentEntry],
         has_projects_below: bool,
         is_query_empty: bool,
-        active_agent_sessions: &[Option<usize>; 3],
+        active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -2327,7 +2491,7 @@ impl AeraApp {
                     &entry.item,
                     Some(&entry.project_name),
                     true,
-                    active_agent_sessions,
+                    active_agent_views,
                     suppress_hover,
                     cx,
                 ));
@@ -2362,7 +2526,7 @@ impl AeraApp {
         panel_id: PanelId,
         group_ix: usize,
         group: &ProjectTreeGroup,
-        active_agent_sessions: &[Option<usize>; 3],
+        active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -2570,7 +2734,7 @@ impl AeraApp {
                         item,
                         None,
                         false,
-                        active_agent_sessions,
+                        active_agent_views,
                         suppress_hover,
                         cx,
                     ));
@@ -2669,7 +2833,7 @@ impl AeraApp {
         item: &ProjectAgentItem,
         pinned_project_name: Option<&SharedString>,
         from_pinned_section: bool,
-        active_agent_sessions: &[Option<usize>; 3],
+        active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -2684,8 +2848,16 @@ impl AeraApp {
         let kind_for_open = Arc::clone(project_kind);
         let kind_for_menu = Arc::clone(project_kind);
         let is_renaming = self.is_project_session_renaming(&item.target, from_pinned_section);
+        let has_subagents = !item.subagents.is_empty();
+        let is_subagents_expanded = has_subagents
+            && self
+                .projects_panel
+                .expanded_subagent_parents
+                .contains(&item.dedup_key);
         let is_active_in_agent_panel = match item.target {
-            ProjectAgentTarget::Running(sid) => active_agent_sessions.contains(&Some(sid)),
+            ProjectAgentTarget::Running(sid) => active_agent_views
+                .iter()
+                .any(|slot| matches!(slot, Some((active_sid, None)) if *active_sid == sid)),
             _ => false,
         };
         let row_id_pair = if from_pinned_section {
@@ -2694,8 +2866,60 @@ impl AeraApp {
             ("project-agent-row", row_id)
         };
         let pinned_project_label = pinned_project_name.cloned();
+        let dedup_key_for_toggle = item.dedup_key.clone();
 
-        div()
+        let left_indicator: gpui::AnyElement = if has_subagents {
+            let chevron_icon = if is_subagents_expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            div()
+                .id((
+                    if from_pinned_section {
+                        "pinned-subagent-chevron"
+                    } else {
+                        "project-subagent-chevron"
+                    },
+                    row_id,
+                ))
+                .w(px(STATUS_INDICATOR_SIZE))
+                .h(px(STATUS_INDICATOR_SIZE))
+                .rounded(px(3.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(theme.button_hover_bg().alpha(0.75)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_subagent_parent_expanded(&dedup_key_for_toggle, cx);
+                }))
+                .child(crate::icons::render_icon(
+                    chevron_icon,
+                    11.0,
+                    theme.gutter_foreground,
+                ))
+                .into_any_element()
+        } else if item.status.is_live() {
+            Self::render_project_status_indicator(
+                row_id,
+                from_pinned_section,
+                item.status,
+                dot_color,
+                theme,
+            )
+        } else {
+            div()
+                .w(px(STATUS_INDICATOR_SIZE))
+                .h(px(STATUS_INDICATOR_SIZE))
+                .flex_shrink_0()
+                .into_any_element()
+        };
+
+        let parent_row = div()
             .id(row_id_pair)
             .debug_selector(move || {
                 if from_pinned_section {
@@ -2745,21 +2969,7 @@ impl AeraApp {
                     );
                 }),
             )
-            .child(if item.status.is_live() {
-                Self::render_project_status_indicator(
-                    row_id,
-                    from_pinned_section,
-                    item.status,
-                    dot_color,
-                    theme,
-                )
-            } else {
-                div()
-                    .w(px(STATUS_INDICATOR_SIZE))
-                    .h(px(STATUS_INDICATOR_SIZE))
-                    .flex_shrink_0()
-                    .into_any_element()
-            })
+            .child(left_indicator)
             .child(
                 div()
                     .flex_1()
@@ -2995,6 +3205,289 @@ impl AeraApp {
                             ),
                     )
                 },
+            )
+            .when(
+                has_subagents && status_label.is_none() && item.status.is_live(),
+                |row| {
+                    row.child(Self::render_project_status_indicator(
+                        row_id,
+                        from_pinned_section,
+                        item.status,
+                        dot_color,
+                        theme,
+                    ))
+                },
+            );
+
+        if !is_subagents_expanded {
+            return div().w_full().child(parent_row);
+        }
+
+        let mut child_rows = Vec::with_capacity(item.subagents.len());
+        let running_root_id = match item.target {
+            ProjectAgentTarget::Running(sid) => Some(sid),
+            _ => None,
+        };
+        for (sub_ix, sub) in item.subagents.iter().enumerate() {
+            let sub_row_id = row_id * 100 + sub_ix + 1;
+            let is_sub_selected = running_root_id.is_some_and(|root_sid| {
+                active_agent_views.iter().any(|slot| {
+                    matches!(slot, Some((s, Some(active_sub))) if *s == root_sid && active_sub == &sub.session_id)
+                })
+            });
+            let sub_status: Option<(ProjectAgentStatus, gpui::Rgba)> =
+                if sub.has_pending_approval || sub.state.is_requires_action() {
+                    Some((
+                        ProjectAgentStatus::NeedsApproval,
+                        self.status_color(ProjectAgentStatus::NeedsApproval),
+                    ))
+                } else if sub.state.is_running() {
+                    Some((
+                        ProjectAgentStatus::Streaming,
+                        self.status_color(ProjectAgentStatus::Streaming),
+                    ))
+                } else if sub.state.is_error() {
+                    Some((ProjectAgentStatus::NeedsApproval, theme.diff_deleted_gutter))
+                } else {
+                    None
+                };
+            let kind_open = Arc::clone(project_kind);
+            let target_open = item.target.clone();
+            let sub_sid_open = sub.session_id.clone();
+            let kind_split = Arc::clone(project_kind);
+            let target_split = item.target.clone();
+            let sub_sid_split = sub.session_id.clone();
+            let sub_sid_stop = sub.session_id.clone();
+            let can_stop = running_root_id.is_some() && sub.can_cancel && sub.state.is_active();
+            let group_name = SharedString::from(format!("subagent-tree-row-{sub_row_id}"));
+            let indent_px = 8.0 + f32::from(u16::try_from(sub.depth.min(8)).unwrap_or(8)) * 12.0;
+
+            let tooltip_text = {
+                let mut parts = vec![sub.title.clone()];
+                if let Some(ref desc) = sub.description
+                    && !desc.trim().is_empty()
+                {
+                    parts.push(desc.trim().to_string());
+                }
+                if let Some(err) = sub.state.error_message() {
+                    parts.push(format!("Error: {err}"));
+                } else if sub.state != SubagentWorkState::Unconfirmed {
+                    parts.push(sub.state.short_label().to_string());
+                }
+                if let Some(ref cwd) = sub.cwd {
+                    parts.push(cwd.clone());
+                }
+                SharedString::from(parts.join(" · "))
+            };
+
+            let row_el = div()
+                .id((
+                    if from_pinned_section {
+                        "pinned-subagent-row"
+                    } else {
+                        "project-subagent-row"
+                    },
+                    sub_row_id,
+                ))
+                .group(group_name.clone())
+                .w_full()
+                .pl(px(indent_px))
+                .pr(px(6.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(if is_sub_selected {
+                    theme.row_selected_bg()
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .when(!suppress_hover && !is_sub_selected, |el| {
+                    el.hover(move |s| s.bg(theme.button_hover_bg().alpha(0.55)))
+                })
+                .cursor(CursorStyle::PointingHand)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .tooltip(move |_, cx| IconTooltip::new(tooltip_text.clone(), theme, cx))
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                    this.open_project_subagent_session(
+                        &kind_open,
+                        target_open.clone(),
+                        sub_sid_open.clone(),
+                        ev.modifiers().shift,
+                        window,
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg()
+                                .data(SUBAGENT_ROBOT_SVG)
+                                .size(px(13.0))
+                                .flex_shrink_0()
+                                .text_color(if is_sub_selected {
+                                    theme.foreground.alpha(0.9)
+                                } else {
+                                    theme.gutter_foreground.alpha(0.85)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(if sub_status.is_some() || is_sub_selected {
+                                    gpui::FontWeight::MEDIUM
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if is_sub_selected || sub_status.is_some() {
+                                    theme.foreground
+                                } else {
+                                    theme.foreground.alpha(0.82)
+                                })
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(sub.title.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .when(!suppress_hover, |el| {
+                            el.child(
+                                div()
+                                    .id(("subagent-row-split", sub_row_id))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.0)
+                                    .group_hover(group_name.clone(), |s| s.opacity(0.85))
+                                    .hover(move |s| {
+                                        s.opacity(1.0).bg(theme.button_hover_bg().alpha(0.9))
+                                    })
+                                    .tooltip(move |_, cx| {
+                                        IconTooltip::new(
+                                            SharedString::from("Open in new panel"),
+                                            theme,
+                                            cx,
+                                        )
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_project_subagent_session(
+                                            &kind_split,
+                                            target_split.clone(),
+                                            sub_sid_split.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(crate::icons::render_icon(
+                                        Icon::Plus,
+                                        11.0,
+                                        theme.gutter_foreground,
+                                    )),
+                            )
+                        })
+                        .when(can_stop, |el| {
+                            let Some(root_sid) = running_root_id else {
+                                return el;
+                            };
+                            el.child(
+                                div()
+                                    .id(("subagent-row-stop", sub_row_id))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.0)
+                                    .group_hover(group_name.clone(), |s| s.opacity(0.9))
+                                    .hover(move |s| {
+                                        s.opacity(1.0).bg(theme.diff_deleted_gutter.alpha(0.18))
+                                    })
+                                    .tooltip(move |_, cx| {
+                                        IconTooltip::new(
+                                            SharedString::from("Stop subagent"),
+                                            theme,
+                                            cx,
+                                        )
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(chat) = this
+                                            .agent_store
+                                            .read(cx)
+                                            .get(root_sid)
+                                            .map(|s| s.chat.clone())
+                                        {
+                                            chat.update(cx, |cv, cx| {
+                                                cv.cancel_subagent(&sub_sid_stop, cx);
+                                            });
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(1.5))
+                                            .bg(theme.diff_deleted_gutter),
+                                    ),
+                            )
+                        })
+                        .when_some(sub_status, |el, (st, color)| {
+                            el.child(Self::render_project_status_indicator(
+                                sub_row_id,
+                                from_pinned_section,
+                                st,
+                                color,
+                                theme,
+                            ))
+                        }),
+                );
+
+            child_rows.push(row_el);
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .child(parent_row)
+            .child(
+                div()
+                    .w_full()
+                    .ml(px(14.5))
+                    .pl(px(4.0))
+                    .border_l_1()
+                    .border_color(theme.gutter_foreground.alpha(0.32))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(child_rows),
             )
     }
 
@@ -3589,6 +4082,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         }
     }
 
@@ -3623,6 +4117,7 @@ mod tests {
             last_turn_at: 500,
             sort_at: 500,
             activity_seq: 9,
+            subagents: Vec::new(),
         }];
         let saved = vec![
             sample_saved_record("s-1", proj, "Oldest 1", 100),
@@ -3680,6 +4175,7 @@ mod tests {
             last_turn_at: 0,
             sort_at: 800,
             activity_seq: 2,
+            subagents: Vec::new(),
         }];
         let saved = vec![
             sample_saved_record("s-1", proj, "Saved 1", 100),
@@ -3728,6 +4224,7 @@ mod tests {
                 last_turn_at: 0,
                 sort_at: 800,
                 activity_seq: 2,
+                subagents: Vec::new(),
             }],
             Vec::new(),
             saved_seeds(&newer_saved),
@@ -3845,6 +4342,7 @@ mod tests {
                 last_turn_at: 900,
                 sort_at: 900,
                 activity_seq: 1,
+                subagents: Vec::new(),
             }],
             Vec::new(),
             saved_seeds(&saved_updated),
@@ -3912,6 +4410,7 @@ mod tests {
             last_turn_at: 900,
             sort_at: 900,
             activity_seq: 3,
+            subagents: Vec::new(),
         }];
         // Project B has 7 saved sessions; `b-old` is the oldest (outside the 5-session cap).
         let saved = vec![
@@ -4116,5 +4615,35 @@ mod tests {
         assert!(!app.read_with(cx, |a, _| a.projects_panel.suppress_hover_on_scroll));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_agent_item_search_matches_nested_subagent_titles() {
+        let mut saved = sample_saved_record("parent-1", "/tmp/repo", "Main thread", 100);
+        saved.subagents = vec![SubagentSummary {
+            session_id: "sub-1".to_string(),
+            parent_session_id: "parent-1".to_string(),
+            depth: 0,
+            title: "Why AnyDiff tests are slow".to_string(),
+            description: Some("Profiles swift test build".to_string()),
+            cwd: None,
+            state: SubagentWorkState::Unconfirmed,
+            can_cancel: false,
+            has_pending_approval: false,
+            tool_count: 4,
+            latest_activity: None,
+            order: 0,
+        }];
+        let seed = SavedSessionSeed {
+            saved: &saved,
+            project_key: "/tmp/repo".to_string(),
+            worktree_branch: None,
+            host_label: None,
+        };
+        let item = saved_seed_into_item(&seed, false);
+        assert_eq!(item.subagents.len(), 1);
+        assert!(item.matches_query("anydiff"));
+        assert!(item.matches_query("swift test"));
+        assert!(!item.matches_query("unrelated-term"));
     }
 }

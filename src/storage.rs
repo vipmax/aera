@@ -204,6 +204,12 @@ impl Database {
                 [],
             )?;
         }
+        if !existing_cols.contains("subagents_json") {
+            conn.execute(
+                "ALTER TABLE agent_sessions ADD COLUMN subagents_json TEXT",
+                [],
+            )?;
+        }
 
         let mut has_detail_text_col = false;
         {
@@ -412,7 +418,7 @@ impl Database {
         let sql = format!(
             "SELECT id, agent_id, agent_name, profile, cwd, title,
                     message_count, prompt_count, created_at, updated_at,
-                    remote_host_id, last_seq, role_id, role_name, custom_title
+                    remote_host_id, last_seq, role_id, role_name, custom_title, subagents_json
              FROM agent_sessions
              {where_clause}
              ORDER BY updated_at DESC"
@@ -424,6 +430,7 @@ impl Database {
             let msg_count: i64 = row.get(6)?;
             let prompt_count: i64 = row.get(7)?;
             let raw_last_seq: i64 = row.get(11)?;
+            let raw_subagents: Option<String> = row.get(15)?;
             sessions.push(SavedAgentSession {
                 id: row.get(0)?,
                 agent_id: row.get(1)?,
@@ -441,6 +448,7 @@ impl Database {
                 role_id: row.get(12)?,
                 role_name: row.get(13)?,
                 custom_title: row.get(14)?,
+                subagents: parse_subagents_json(raw_subagents.as_deref()),
             });
         }
         Ok(sessions)
@@ -451,7 +459,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, agent_id, agent_name, profile, cwd, title,
                     message_count, prompt_count, created_at, updated_at,
-                    remote_host_id, last_seq, role_id, role_name, custom_title
+                    remote_host_id, last_seq, role_id, role_name, custom_title, subagents_json
              FROM agent_sessions
              WHERE id = ?1",
         )?;
@@ -462,6 +470,7 @@ impl Database {
         let msg_count: i64 = row.get(6)?;
         let prompt_count: i64 = row.get(7)?;
         let raw_last_seq: i64 = row.get(11)?;
+        let raw_subagents: Option<String> = row.get(15)?;
         Ok(Some(SavedAgentSession {
             id: row.get(0)?,
             agent_id: row.get(1)?,
@@ -479,6 +488,7 @@ impl Database {
             role_id: row.get(12)?,
             role_name: row.get(13)?,
             custom_title: row.get(14)?,
+            subagents: parse_subagents_json(raw_subagents.as_deref()),
         }))
     }
 
@@ -1642,13 +1652,15 @@ fn write_prepared_agent_session(
         }
     }
 
+    let subagents_json = serialize_subagents_json(&session.subagents);
     tx.execute(
         "INSERT INTO agent_sessions (
             id, agent_id, agent_name, profile, cwd, title,
             message_count, prompt_count, items_json, data_type, data, search_text,
-            created_at, updated_at, remote_host_id, last_seq, role_id, role_name, custom_title
+            created_at, updated_at, remote_host_id, last_seq, role_id, role_name, custom_title,
+            subagents_json
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(id) DO UPDATE SET
             agent_id       = excluded.agent_id,
             agent_name     = excluded.agent_name,
@@ -1666,7 +1678,8 @@ fn write_prepared_agent_session(
             last_seq       = MAX(agent_sessions.last_seq, excluded.last_seq),
             role_id        = excluded.role_id,
             role_name      = excluded.role_name,
-            custom_title   = excluded.custom_title",
+            custom_title   = excluded.custom_title,
+            subagents_json = excluded.subagents_json",
         params![
             session.id,
             session.agent_id,
@@ -1686,9 +1699,45 @@ fn write_prepared_agent_session(
             session.role_id,
             session.role_name,
             session.custom_title,
+            subagents_json,
         ],
     )?;
     Ok(())
+}
+
+fn parse_subagents_json(raw: Option<&str>) -> Vec<aera_agent_chat::SubagentSummary> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let mut parsed: Vec<aera_agent_chat::SubagentSummary> =
+        serde_json::from_str(raw).unwrap_or_default();
+    for s in &mut parsed {
+        s.can_cancel = false;
+        s.has_pending_approval = false;
+        if s.state.is_active() {
+            s.state = aera_agent_chat::SubagentWorkState::Unconfirmed;
+        }
+    }
+    parsed
+}
+
+fn serialize_subagents_json(subagents: &[aera_agent_chat::SubagentSummary]) -> Option<String> {
+    if subagents.is_empty() {
+        return None;
+    }
+    let normalized: Vec<aera_agent_chat::SubagentSummary> = subagents
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            s.can_cancel = false;
+            s.has_pending_approval = false;
+            if s.state.is_active() {
+                s.state = aera_agent_chat::SubagentWorkState::Unconfirmed;
+            }
+            s
+        })
+        .collect();
+    serde_json::to_string(&normalized).ok()
 }
 
 struct PreparedSessionPayload {
@@ -2236,6 +2285,7 @@ mod tests {
             role_id: Some("code-reviewer".to_string()),
             role_name: Some("Code Reviewer".to_string()),
             custom_title: None,
+            subagents: Vec::new(),
         };
         let s2 = SavedAgentSession {
             id: "sess-2".to_string(),
@@ -2254,6 +2304,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
 
         db.upsert_agent_session(&s1).expect("insert s1");
@@ -2325,6 +2376,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         db.upsert_agent_session(&sess).expect("insert");
 
@@ -2383,6 +2435,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         }
     }
 
@@ -2668,6 +2721,7 @@ mod tests {
             role_id: Some("perf-profiler".to_string()),
             role_name: Some("Performance Profiler".to_string()),
             custom_title: None,
+            subagents: Vec::new(),
         };
         db.upsert_agent_session(&sess).expect("upsert");
 
@@ -2844,6 +2898,7 @@ mod tests {
                 role_id: None,
                 role_name: None,
                 custom_title: None,
+                subagents: Vec::new(),
             };
             (meta, session)
         };
@@ -2953,6 +3008,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         worker.upsert_agent_session_payload(meta, session, vec![prepared]);
         // No explicit flush needed: FIFO queue serves LoadToolBlob after UpsertSession.
@@ -2984,6 +3040,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         let initial = PersistedChatSession {
             items: vec![
@@ -3091,6 +3148,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
 
         // Snapshot 1: tool still has loaded body in RAM and carries its prepared blob.
@@ -3184,6 +3242,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         let session = PersistedChatSession {
             items: vec![
@@ -3268,6 +3327,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         let session = PersistedChatSession {
             items: vec![
@@ -3325,6 +3385,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         worker.upsert_agent_session(meta);
         worker.rename_agent_session("rename-sess-1".to_string(), "Custom Task Name".to_string());
@@ -3361,6 +3422,7 @@ mod tests {
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         let session = PersistedChatSession {
             items: Vec::new(),
@@ -3419,5 +3481,88 @@ mod tests {
             )
             .expect("blob count after");
         assert_eq!(blob_count_after, 0);
+    }
+
+    #[test]
+    fn saved_agent_session_subagents_summaries_roundtrip_and_normalize_live_state() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let meta = SavedAgentSession {
+            id: "parent-sub-1".to_string(),
+            agent_id: "claude".to_string(),
+            agent_name: "Claude".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/repo".to_string(),
+            title: "Main thread".to_string(),
+            message_count: 2,
+            prompt_count: 1,
+            items_json: "[]".to_string(),
+            created_at: 100,
+            updated_at: 200,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+            subagents: vec![
+                aera_agent_chat::SubagentSummary {
+                    session_id: "child-1".to_string(),
+                    parent_session_id: "parent-sub-1".to_string(),
+                    depth: 0,
+                    title: "Test investigator".to_string(),
+                    description: Some("Runs tests".to_string()),
+                    cwd: None,
+                    state: aera_agent_chat::SubagentWorkState::Running,
+                    can_cancel: true,
+                    has_pending_approval: true,
+                    tool_count: 3,
+                    latest_activity: Some("Run cargo test".to_string()),
+                    order: 0,
+                },
+                aera_agent_chat::SubagentSummary {
+                    session_id: "child-2".to_string(),
+                    parent_session_id: "parent-sub-1".to_string(),
+                    depth: 0,
+                    title: "Failing worker".to_string(),
+                    description: None,
+                    cwd: Some("/tmp/repo/.worktrees/wt".to_string()),
+                    state: aera_agent_chat::SubagentWorkState::Idle {
+                        stop_reason: Some("error".to_string()),
+                        error_code: Some(-32000),
+                        error_message: Some("Timeout".to_string()),
+                    },
+                    can_cancel: false,
+                    has_pending_approval: false,
+                    tool_count: 1,
+                    latest_activity: None,
+                    order: 1,
+                },
+            ],
+        };
+
+        db.upsert_agent_session(&meta).expect("upsert");
+        let loaded = db
+            .load_agent_session_by_id("parent-sub-1")
+            .expect("query")
+            .expect("found");
+        assert_eq!(loaded.subagents.len(), 2);
+        assert_eq!(loaded.subagents[0].title, "Test investigator");
+        assert!(
+            !loaded.subagents[0].can_cancel,
+            "persisted subagent must clear live cancel capability"
+        );
+        assert!(
+            !loaded.subagents[0].has_pending_approval,
+            "persisted subagent must clear pending approval"
+        );
+        assert_eq!(
+            loaded.subagents[0].state,
+            aera_agent_chat::SubagentWorkState::Unconfirmed,
+            "persisted running state must normalize to Unconfirmed"
+        );
+        assert!(
+            loaded.subagents[1].state.is_error(),
+            "persisted terminal error outcome should be preserved"
+        );
+        assert_eq!(loaded.subagents[1].state.error_message(), Some("Timeout"));
     }
 }

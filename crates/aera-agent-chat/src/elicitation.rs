@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, CreateElicitationResponse, ElicitationAcceptAction,
     ElicitationAction, ElicitationContentValue, ElicitationMode, ElicitationPropertySchema,
-    ElicitationSchema, MultiSelectItems, StringFormat,
+    ElicitationSchema, ElicitationScope, MultiSelectItems, SessionId, StringFormat,
 };
 
 /// A selectable option for single-select or multi-select elicitation fields.
@@ -471,11 +471,32 @@ pub fn to_acp_elicitation_response(decision: ElicitationDecision) -> CreateElici
     }
 }
 
+/// Extracts the ACP `SessionId` when an elicitation request is scoped to a session.
+#[must_use]
+pub fn elicitation_request_session_id(req: &CreateElicitationRequest) -> Option<SessionId> {
+    match req.scope() {
+        ElicitationScope::Session(scope) => Some(scope.session_id.clone()),
+        _ => None,
+    }
+}
+
 /// Parses a serialized `CreateElicitationRequest` JSON payload (used by remote ACP forwarding).
 #[must_use]
 pub fn parse_elicitation_request_json(json: &str) -> Option<ElicitationRequestData> {
     let req: CreateElicitationRequest = serde_json::from_str(json).ok()?;
     from_acp_elicitation_request(&req)
+}
+
+/// Parses a serialized `CreateElicitationRequest` JSON payload along with its optional ACP
+/// `SessionId` scope (used by remote ACP forwarding to attribute subagent elicitations).
+#[must_use]
+pub fn parse_elicitation_request_with_session_json(
+    json: &str,
+) -> Option<(Option<SessionId>, ElicitationRequestData)> {
+    let req: CreateElicitationRequest = serde_json::from_str(json).ok()?;
+    let session_id = elicitation_request_session_id(&req);
+    let data = from_acp_elicitation_request(&req)?;
+    Some((session_id, data))
 }
 
 /// Serializes an [`ElicitationDecision`] as a `CreateElicitationResponse` JSON payload.

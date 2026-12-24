@@ -1,12 +1,13 @@
 use super::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ChatSessionModel, ContentBlock,
-    ContextUsage, EditSnapshotSlot, ImageBlock, ListOp, PendingSnapshotOp, PersistedImage,
-    PlanEntryStatus, PlanLine, PromptPart, SessionNotification, SessionUpdate, TextKind, ToolBadge,
-    ToolCallBlock, ToolCallStatus, ToolDiff, ToolStatus, apply_snapshot_diff,
-    apply_tool_update_fields, encode_base64, extract_full_path, extract_text_from_block,
-    extract_tool_diffs, format_tool_detail, is_image_mime, is_raster_image_uri, paths_match_loose,
-    push_text_from_block, resolve_tool_title, split_user_markdown_blocks,
-    strip_injected_system_instructions, tool_kind_group_label,
+    ContextUsage, EditSnapshotSlot, ImageBlock, ListOp, MaybeUndefined, PendingSnapshotOp,
+    PersistedImage, PlanEntryStatus, PlanLine, PromptPart, SessionMessage, SessionMessageBlock,
+    SessionMessageChunk, SessionNotification, SessionUpdate, SubagentCardBlock, TextKind,
+    ToolBadge, ToolCallBlock, ToolCallContent, ToolCallStatus, ToolDiff, ToolStatus,
+    apply_snapshot_diff, apply_tool_update_fields, encode_base64, extract_full_path,
+    extract_text_from_block, extract_tool_diffs, format_tool_detail, is_image_mime,
+    is_raster_image_uri, paths_match_loose, push_text_from_block, resolve_tool_title,
+    split_user_markdown_blocks, strip_injected_system_instructions, tool_kind_group_label,
 };
 use crate::markdown::{ParsedBlock, ParsedBlockKind, split_markdown_blocks_tracked};
 
@@ -1076,6 +1077,7 @@ impl ChatSessionModel {
 
     pub fn apply_acp_notification(&mut self, notif: SessionNotification) -> Vec<ListOp> {
         let mut ops = Vec::new();
+        let notif_sid = notif.session_id.0.as_ref().to_string();
         match notif.update {
             SessionUpdate::UserMessageChunk(chunk) => {
                 if self.try_push_content_block_image(AuthorRole::User, &chunk.content, &mut ops) {
@@ -1524,10 +1526,328 @@ impl ChatSessionModel {
                     total: usage.size,
                 });
             }
+            SessionUpdate::ConfigOptionUpdate(cfg) => {
+                self.config_options =
+                    crate::acp_client::convert_acp_config_options(&cfg.config_options);
+            }
+            SessionUpdate::SessionInfoUpdate(info) => match info.title {
+                MaybeUndefined::Undefined => {}
+                MaybeUndefined::Null => self.session_info_title = None,
+                MaybeUndefined::Value(t) => {
+                    let trimmed = t.trim();
+                    self.session_info_title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+            },
+            SessionUpdate::SessionMessage(msg) => {
+                self.apply_session_message_update(msg, &notif_sid, &mut ops);
+            }
+            SessionUpdate::SessionMessageChunk(chunk) => {
+                self.apply_session_message_chunk_update(&chunk, &mut ops);
+            }
             _ => {}
         }
         ops
     }
+
+    fn apply_session_message_update(
+        &mut self,
+        msg: SessionMessage,
+        enclosing_session_id: &str,
+        ops: &mut Vec<ListOp>,
+    ) {
+        let message_id = msg.message_id.0.to_string();
+        if let Some(idx) = self.items.iter().position(|item| {
+            item.as_session_message()
+                .is_some_and(|existing| existing.message_id == message_id)
+        }) {
+            if let Some(existing) = self.items[idx].as_session_message_mut() {
+                patch_session_message_fields(existing, msg, enclosing_session_id);
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+            }
+            return;
+        }
+
+        self.finish_active_thought(ops);
+        self.begin_turn(AuthorRole::Agent, ops);
+        self.clear_active_tool_group(Some(ops));
+        self.reset_active_message_state();
+
+        let mut block = SessionMessageBlock {
+            message_id,
+            sender_session_id: None,
+            recipient_session_id: None,
+            sender_message_id: None,
+            recipient_message_id: None,
+            sender_label: None,
+            recipient_label: None,
+            is_outgoing: false,
+            markdown: String::new(),
+        };
+        patch_session_message_fields(&mut block, msg, enclosing_session_id);
+        let id = self.alloc_id();
+        let item = ChatBlockItem::session_message(id, self.current_turn_id, block);
+        self.push_block(item, ops);
+    }
+
+    fn apply_session_message_chunk_update(
+        &mut self,
+        chunk: &SessionMessageChunk,
+        ops: &mut Vec<ListOp>,
+    ) {
+        let message_id = chunk.message_id.0.to_string();
+        let mut piece = String::new();
+        push_text_from_block(&chunk.content, &mut piece);
+        if piece.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.items.iter().position(|item| {
+            item.as_session_message()
+                .is_some_and(|existing| existing.message_id == message_id)
+        }) {
+            if let Some(existing) = self.items[idx].as_session_message_mut() {
+                existing.markdown.push_str(&piece);
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+            }
+            return;
+        }
+
+        self.finish_active_thought(ops);
+        self.begin_turn(AuthorRole::Agent, ops);
+        self.clear_active_tool_group(Some(ops));
+        self.reset_active_message_state();
+
+        let block = SessionMessageBlock {
+            message_id,
+            sender_session_id: None,
+            recipient_session_id: None,
+            sender_message_id: None,
+            recipient_message_id: None,
+            sender_label: None,
+            recipient_label: None,
+            is_outgoing: false,
+            markdown: piece,
+        };
+        let id = self.alloc_id();
+        let item = ChatBlockItem::session_message(id, self.current_turn_id, block);
+        self.push_block(item, ops);
+    }
+
+    /// Inserts or updates the in-stream [`SubagentCardBlock`] for `card.session_id`.
+    pub fn upsert_subagent_card(&mut self, card: SubagentCardBlock) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        if let Some(idx) = self.items.iter().position(|item| {
+            item.as_subagent_card()
+                .is_some_and(|existing| existing.session_id == card.session_id)
+        }) {
+            if self.items[idx]
+                .as_subagent_card()
+                .is_some_and(|existing| *existing == card)
+            {
+                return ops;
+            }
+            if let Some(existing) = self.items[idx].as_subagent_card_mut() {
+                *existing = card;
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+            }
+            return ops;
+        }
+
+        self.finish_active_thought(&mut ops);
+        self.begin_turn(AuthorRole::Agent, &mut ops);
+        self.clear_active_tool_group(Some(&mut ops));
+        self.reset_active_message_state();
+
+        let id = self.alloc_id();
+        let item = ChatBlockItem::subagent_card(id, self.current_turn_id, card);
+        self.push_block(item, &mut ops);
+        ops
+    }
+
+    /// Updates display labels on all `SessionMessage` blocks using `resolve_label(session_id)`.
+    pub fn refresh_session_message_labels(
+        &mut self,
+        resolve_label: impl Fn(&str) -> Option<String>,
+    ) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            let needs_update = item.as_session_message().is_some_and(|msg| {
+                let next_sender = msg.sender_session_id.as_deref().and_then(&resolve_label);
+                let next_recipient = msg.recipient_session_id.as_deref().and_then(&resolve_label);
+                next_sender != msg.sender_label || next_recipient != msg.recipient_label
+            });
+            if needs_update && let Some(msg) = item.as_session_message_mut() {
+                msg.sender_label = msg.sender_session_id.as_deref().and_then(&resolve_label);
+                msg.recipient_label = msg.recipient_session_id.as_deref().and_then(&resolve_label);
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+            }
+        }
+        ops
+    }
+
+    /// Returns `(tool_call_count, latest_activity_preview)` for summarizing a subagent's live work.
+    #[must_use]
+    pub fn latest_activity_summary(&self) -> (usize, Option<String>) {
+        let mut tool_count = 0usize;
+        for item in &self.items {
+            if item.kind() == BlockKind::ToolCall {
+                tool_count += 1;
+            }
+        }
+        for children in self.collapsed_groups.values() {
+            for child in children {
+                if child.kind() == BlockKind::ToolCall {
+                    tool_count += 1;
+                }
+            }
+        }
+
+        let latest = self
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match &item.payload {
+                BlockPayload::ToolCall(tool) => {
+                    let title = tool.title.trim();
+                    if title.is_empty() {
+                        Some(tool.badge.as_str().to_string())
+                    } else {
+                        Some(format!("{} {title}", tool.badge.as_str()))
+                    }
+                }
+                BlockPayload::ToolGroup { title, .. } => {
+                    if let Some(last_tool) =
+                        self.collapsed_groups
+                            .get(&item.group_id)
+                            .and_then(|children| {
+                                children.iter().rev().find_map(ChatBlockItem::as_tool_call)
+                            })
+                    {
+                        let t = last_tool.title.trim();
+                        if t.is_empty() {
+                            Some(last_tool.badge.as_str().to_string())
+                        } else {
+                            Some(format!("{} {t}", last_tool.badge.as_str()))
+                        }
+                    } else {
+                        let t = title.trim();
+                        (!t.is_empty()).then(|| t.to_string())
+                    }
+                }
+                BlockPayload::Thought(thought) => {
+                    let t = thought.title.trim();
+                    Some(if t.is_empty() {
+                        "Thinking…".to_string()
+                    } else {
+                        t.to_string()
+                    })
+                }
+                BlockPayload::Plan(plan) => plan
+                    .lines
+                    .iter()
+                    .find(|l| l.in_progress)
+                    .map(|l| l.text.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                BlockPayload::Text { markdown, .. } => markdown
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(str::to_string),
+                _ => None,
+            });
+
+        (tool_count, latest)
+    }
+
+    /// Marks unfinished tool calls locally as [`ToolStatus::Cancelled`] per ACP cancellation rules.
+    pub fn mark_unfinished_tools_cancelled(&mut self) -> Vec<ListOp> {
+        let mut ops = Vec::new();
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            let is_unfinished = item
+                .as_tool_call()
+                .is_some_and(|t| matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress));
+            if is_unfinished && let Some(tool) = item.as_tool_call_mut() {
+                tool.status = ToolStatus::Cancelled;
+                tool.bump_revision();
+                ops.push(ListOp::Remeasure(idx..idx + 1));
+            }
+        }
+        for children in self.collapsed_groups.values_mut() {
+            for child in children {
+                let is_unfinished = child.as_tool_call().is_some_and(|t| {
+                    matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress)
+                });
+                if is_unfinished && let Some(tool) = child.as_tool_call_mut() {
+                    tool.status = ToolStatus::Cancelled;
+                    tool.bump_revision();
+                }
+            }
+        }
+        ops
+    }
+}
+
+/// Extracts session IDs referenced via `ToolCallContent::Session` inside a `ToolCall` or
+/// `ToolCallUpdate` notification.
+#[must_use]
+pub fn extract_referenced_sessions(update: &SessionUpdate) -> Vec<String> {
+    let content = match update {
+        SessionUpdate::ToolCall(tc) => tc.content.as_slice(),
+        SessionUpdate::ToolCallUpdate(upd) => upd.fields.content.as_deref().unwrap_or(&[]),
+        _ => return Vec::new(),
+    };
+    let mut ids = Vec::new();
+    for item in content {
+        if let ToolCallContent::Session(sref) = item {
+            let sid = sref.session_id.0.as_ref();
+            if !sid.is_empty() && !ids.iter().any(|existing| existing == sid) {
+                ids.push(sid.to_string());
+            }
+        }
+    }
+    ids
+}
+
+fn patch_session_message_fields(
+    target: &mut SessionMessageBlock,
+    msg: SessionMessage,
+    enclosing_session_id: &str,
+) {
+    match msg.sender_session_id {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Null => target.sender_session_id = None,
+        MaybeUndefined::Value(sid) => target.sender_session_id = Some(sid.0.to_string()),
+    }
+    match msg.recipient_session_id {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Null => target.recipient_session_id = None,
+        MaybeUndefined::Value(sid) => target.recipient_session_id = Some(sid.0.to_string()),
+    }
+    match msg.sender_message_id {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Null => target.sender_message_id = None,
+        MaybeUndefined::Value(mid) => target.sender_message_id = Some(mid.0.to_string()),
+    }
+    match msg.recipient_message_id {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Null => target.recipient_message_id = None,
+        MaybeUndefined::Value(mid) => target.recipient_message_id = Some(mid.0.to_string()),
+    }
+    match msg.content {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Null => target.markdown.clear(),
+        MaybeUndefined::Value(blocks) => {
+            target.markdown.clear();
+            for block in &blocks {
+                if !target.markdown.is_empty() {
+                    target.markdown.push('\n');
+                }
+                push_text_from_block(block, &mut target.markdown);
+            }
+        }
+    }
+    target.is_outgoing = !enclosing_session_id.is_empty()
+        && target.sender_session_id.as_deref() == Some(enclosing_session_id)
+        && target.recipient_session_id.as_deref() != Some(enclosing_session_id);
 }
 
 fn make_text_block_with_id(

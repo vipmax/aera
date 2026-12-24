@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -775,6 +775,8 @@ pub struct ChatView {
     pub(crate) tool_blobs: ToolBlobState,
     pub(crate) acp: AcpRuntimeState,
     pub(crate) queue: ComposerQueueState,
+    pub(crate) subagent_role: Option<SubagentRoleState>,
+    pub(crate) subagents: subagents::SubagentHostState,
     #[cfg(test)]
     pub(crate) render_count: Cell<usize>,
     _subscriptions: Vec<Subscription>,
@@ -808,7 +810,9 @@ mod inline_quotes;
 pub(crate) mod popovers;
 pub(crate) mod queue;
 mod row_cache;
+mod subagents;
 pub(crate) use row_cache::ChatRowCache;
+pub use subagents::{SubagentNavigateRequested, SubagentRoleState};
 mod scroll;
 mod search;
 mod tracking;
@@ -889,7 +893,7 @@ impl ChatView {
     }
 
     pub fn to_persisted_session(&self, cx: &App) -> crate::model::PersistedChatSession {
-        let mut session = self.model.to_persisted_session();
+        let mut session = self.to_persisted_session_with_subagents(cx);
         session.composer_draft = self.input_state.read(cx).to_persisted_draft();
         session
     }
@@ -902,7 +906,7 @@ impl ChatView {
     ) -> Self {
         self.model.session_id =
             agent_client_protocol::v1::schema::SessionId::new(session_id.to_string());
-        let (op, composer_draft) = self.model.restore_session(items_json);
+        let (op, composer_draft, persisted_subagents) = self.model.restore_session(items_json);
         self.apply_ops(vec![op]);
         if !self.model.items.is_empty() {
             let total = self.model.items.len() + 1;
@@ -917,6 +921,9 @@ impl ChatView {
                 input.restore_persisted_draft(&draft, cx);
             });
             self.remeasure_composer_row();
+        }
+        if !persisted_subagents.is_empty() {
+            self.restore_persisted_subagents(persisted_subagents, cx);
         }
         self
     }
@@ -1031,6 +1038,11 @@ impl ChatView {
         }
         self.turn_diff.file_icon_renderer = renderer;
         self.turn_diff.file_icon_painter = painter;
+        self.propagate_file_icons_to_subagents(
+            self.turn_diff.file_icon_renderer.as_ref(),
+            self.turn_diff.file_icon_painter.as_ref(),
+            cx,
+        );
         self.render_cache.row_cache.bump_style_epoch();
         cx.notify();
     }
@@ -1046,6 +1058,7 @@ impl ChatView {
             return;
         }
         self.layout_widths = normalized;
+        self.propagate_layout_widths_to_subagents(normalized, cx);
         self.render_cache.row_cache.bump_style_epoch();
         self.list_state
             .remeasure_items(0..self.list_state.item_count());
@@ -1066,6 +1079,7 @@ impl ChatView {
         }
         self.smooth_scroll_enabled = enabled;
         self.list_state.set_smooth_scroll_enabled(enabled);
+        self.propagate_smooth_scroll_to_subagents(enabled, cx);
         cx.notify();
     }
 
@@ -1079,6 +1093,7 @@ impl ChatView {
             return;
         }
         self.overlays.external_image_viewer = external;
+        self.propagate_external_image_viewer_to_subagents(external, cx);
         if external {
             self.overlays.image_viewer = None;
             self.overlays.image_viewer_sub = None;
@@ -1309,6 +1324,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.tool_blobs.loader = loader;
+        self.propagate_tool_blob_loader_to_subagents(self.tool_blobs.loader.as_ref(), cx);
         self.rehydrate_expanded_offloaded_tools(cx);
     }
 
@@ -1476,6 +1492,7 @@ impl ChatView {
         }
         let mb_theme = Arc::new(tool_multibuffer_theme(&theme));
         self.set_tool_mb_theme(mb_theme, cx);
+        self.propagate_theme_to_subagents(&theme, cx);
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -1711,6 +1728,8 @@ impl ChatView {
                 inline_quote_drafts: Vec::new(),
                 next_inline_quote_id: 1,
             },
+            subagent_role: None,
+            subagents: subagents::SubagentHostState::default(),
             #[cfg(test)]
             render_count: Cell::new(0),
             _subscriptions: vec![
@@ -2130,6 +2149,9 @@ impl Render for ChatView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
+                    .when_some(self.subagent_role.as_ref(), |d, role| {
+                        d.child(self.render_subagent_top_bar(role, cx))
+                    })
                     .when_some(top_banner_el, gpui::ParentElement::child)
                     .child(viewport_body),
             )

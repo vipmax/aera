@@ -566,6 +566,7 @@ fn restore_saved_acp_session_preserves_turn_diff_backend(cx: &mut TestAppContext
         role_id: None,
         role_name: None,
         custom_title: None,
+        subagents: Vec::new(),
     };
 
     window.update(|window, cx| {
@@ -639,6 +640,7 @@ fn store_set_layout_widths_propagates_to_open_and_new_sessions(cx: &mut TestAppC
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         let restored_id = store.update(cx, |store, cx| {
             store.restore_saved_session(&saved, window, cx)
@@ -710,6 +712,7 @@ fn store_set_smooth_scroll_propagates_to_open_new_and_restored_sessions(cx: &mut
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         };
         let restored_id = store.update(cx, |store, cx| {
             store.restore_saved_session(&saved, window, cx)
@@ -830,6 +833,7 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         },
         SavedAgentSession {
             id: "older-id".to_string(),
@@ -848,6 +852,7 @@ fn closing_unchanged_session_preserves_updated_at_and_list_order(cx: &mut TestAp
             role_id: None,
             role_name: None,
             custom_title: None,
+            subagents: Vec::new(),
         },
     ]));
     let save_calls = Arc::new(AtomicUsize::new(0));
@@ -1304,6 +1309,7 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
         role_id: None,
         role_name: None,
         custom_title: None,
+        subagents: Vec::new(),
     }]));
     let save_calls = Arc::new(AtomicUsize::new(0));
     let saved_for_load = Arc::clone(&saved_store);
@@ -1943,6 +1949,7 @@ fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut Test
                 role_id: None,
                 role_name: None,
                 custom_title: None,
+                subagents: Vec::new(),
             })
         });
         s
@@ -2461,6 +2468,7 @@ fn rapid_inline_image_zoom_debounces_session_persistence_and_flushes_on_quit(
         role_id: None,
         role_name: None,
         custom_title: None,
+        subagents: Vec::new(),
     }]));
     let save_calls = Arc::new(AtomicUsize::new(0));
     let saved_for_load = Arc::clone(&saved_store);
