@@ -976,6 +976,7 @@ impl MultiBuffer {
 
         if let Some(content) = disk_content {
             let (disk_flat, has_trailing_newline) = FlatLines::from_owned_string(content);
+            let disk_flat = disk_flat.ensure_non_empty();
             let disk_len = disk_flat.len();
             let storage_chunks = ChunkedLines::from_flat(disk_flat.clone());
             let disk_state = resolved_path.as_deref().and_then(FileDiskState::query);

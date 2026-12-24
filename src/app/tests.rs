@@ -5715,3 +5715,78 @@ fn files_panel_repeated_collapse_all_does_not_shift_or_trigger_new_folder(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn empty_file_opens_with_editable_first_line_and_accepts_typing(cx: &mut gpui::TestAppContext) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use aera_multibuffer::{DisplayPoint, Selection};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-empty-file-edit-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let empty_file = dir.join("test.py");
+    std::fs::write(&empty_file, "").expect("write empty file");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Editor, cx);
+        app.toggle_editing_lock(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    let empty_for_open = empty_file.clone();
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_in_multibuffer(&empty_for_open, "test.py", cx);
+        })
+        .expect("open empty file");
+    cx.run_until_parked();
+
+    let editor = window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.display_map.total_display_lines(), 2);
+            app.slots[PanelId::Center.index()]
+                .editor
+                .clone()
+                .expect("editor panel")
+        })
+        .expect("read editor");
+
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // Place caret on line 1 (first code line) and type real keystrokes.
+    vcx.update(|window, cx| {
+        editor.update(cx, |view, cx| {
+            let row = view
+                .first_code_line()
+                .expect("empty file must have an editable first code line");
+            assert_eq!(row, 1);
+            view.selection = Some(Selection::caret(DisplayPoint::new(row, 0)));
+            window.focus(&view.focus_handle, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    vcx.simulate_keystrokes("x space = space 1");
+    cx.run_until_parked();
+
+    vcx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-s"));
+    cx.run_until_parked();
+
+    assert_eq!(
+        std::fs::read_to_string(&empty_file).expect("read saved"),
+        "x = 1"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

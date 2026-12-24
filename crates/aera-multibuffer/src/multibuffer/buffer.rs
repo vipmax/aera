@@ -121,6 +121,25 @@ impl FlatLines {
         )
     }
 
+    /// Returns a shared 1-line empty [`FlatLines`] (`[""]`) with zero per-call heap allocations.
+    pub fn single_empty_line() -> Self {
+        static EMPTY: std::sync::LazyLock<FlatLines> = std::sync::LazyLock::new(|| FlatLines {
+            text: Arc::from(""),
+            spans: Arc::from([LineSpan::new(0, 0)]),
+        });
+        EMPTY.clone()
+    }
+
+    /// Ensures an empty full-file buffer still has one editable blank line (`line 1`).
+    #[inline]
+    pub fn ensure_non_empty(self) -> Self {
+        if self.is_empty() {
+            Self::single_empty_line()
+        } else {
+            self
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.spans.len()
@@ -984,11 +1003,14 @@ impl Buffer {
 
     pub fn from_disk_lines(
         file_path: impl Into<Arc<str>>,
-        lines: Vec<String>,
+        mut lines: Vec<String>,
         has_trailing_newline: bool,
         full_disk_path: Option<PathBuf>,
         saved_disk_state: Option<FileDiskState>,
     ) -> Self {
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
         let mut buf = Self::new(file_path, lines, 1, 0, 0);
         buf.is_full_file = true;
         buf.has_trailing_newline = has_trailing_newline;
@@ -1008,6 +1030,7 @@ impl Buffer {
         let file_path = file_path.into();
         let language = Self::detect_language(&file_path);
         let (flat, has_trailing_newline) = FlatLines::from_owned_string(text);
+        let flat = flat.ensure_non_empty();
         let line_count = flat.len();
         let storage = BufferStorage::Chunked(ChunkedLines::from_flat(flat.clone()));
         let baseline = BaselineLines::Flat(flat);
@@ -1035,6 +1058,7 @@ impl Buffer {
         let file_path = file_path.into();
         let language = Self::detect_language(&file_path);
         let (flat, has_trailing_newline) = FlatLines::from_text(text);
+        let flat = flat.ensure_non_empty();
         let line_count = flat.len();
         let storage = BufferStorage::Chunked(ChunkedLines::from_flat(flat.clone()));
         let baseline = BaselineLines::Flat(flat);
@@ -1456,6 +1480,31 @@ mod tests {
             let exp: Vec<&str> = vec_lines.iter().map(String::as_str).collect();
             assert_eq!(got, exp, "lines mismatch for {sample:?}");
         }
+    }
+
+    #[test]
+    fn empty_file_buffer_has_one_editable_line_and_saves_cleanly() {
+        let mut buf = Buffer::from_disk_text("test.py", String::new(), None, None);
+        assert_eq!(buf.line_count(), 1);
+        assert_eq!(buf.line(0), Some(""));
+        assert!(!buf.has_trailing_newline);
+        assert!(buf.lines_match_baseline());
+        assert_eq!(buf.full_text_for_save(), "");
+
+        // Inserting into line 0 works immediately.
+        let inserted = buf.replace(BufferPoint::ZERO, BufferPoint::ZERO, "print(1)");
+        assert_eq!(inserted, BufferPoint::ZERO..BufferPoint::new(0, 8));
+        assert_eq!(buf.line_count(), 1);
+        assert_eq!(buf.line(0), Some("print(1)"));
+        assert_eq!(buf.full_text_for_save(), "print(1)");
+        assert!(!buf.lines_match_baseline());
+
+        // Deleting everything back matches the empty baseline and saves as 0 bytes.
+        buf.replace(BufferPoint::ZERO, BufferPoint::new(0, 8), "");
+        assert_eq!(buf.line_count(), 1);
+        assert_eq!(buf.line(0), Some(""));
+        assert!(buf.lines_match_baseline());
+        assert_eq!(buf.full_text_for_save(), "");
     }
 
     #[test]
