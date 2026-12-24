@@ -887,23 +887,23 @@ impl AeraApp {
                                     ),
                             )
                     })
-                    .when(can_collapse, |actions| {
-                        actions.child(
-                            IconButton::new(
-                                ("files-collapse-all", panel_id.index()),
-                                Icon::CollapseAll,
-                                theme.gutter_foreground,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.files.tree.collapse_all();
-                                    cx.notify();
-                                }),
-                            )
-                            .icon_size(13.0)
-                            .frame(22.0, 22.0, 5.0)
-                            .tooltip("Collapse All", theme),
+                    .child(
+                        IconButton::new(
+                            ("files-collapse-all", panel_id.index()),
+                            Icon::CollapseAll,
+                            theme.gutter_foreground,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.files.tree.collapse_all();
+                                cx.notify();
+                            }),
                         )
-                    })
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0)
+                        .disabled(!can_collapse)
+                        .debug_selector("files-header-collapse-all")
+                        .tooltip("Collapse All", theme),
+                    )
                     .child(
                         IconButton::new(
                             ("files-refresh", panel_id.index()),

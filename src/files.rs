@@ -531,6 +531,9 @@ impl FileTreeState {
     }
 
     pub fn collapse_all(&mut self) {
+        if self.expanded_paths.is_empty() {
+            return;
+        }
         let Some(root) = self.root_dir.clone() else {
             self.expanded_paths.clear();
             self.rebuild_visible_rows_from_cache();
@@ -1288,6 +1291,11 @@ mod tests {
         assert!(!tree.is_expanded(&root.join("src")));
 
         // Second collapse_all collapses root itself.
+        tree.collapse_all();
+        assert!(!tree.can_collapse_all());
+        assert_eq!(tree.visible_rows().len(), 1);
+
+        // Further collapse_all calls are a no-op and must not re-expand root.
         tree.collapse_all();
         assert!(!tree.can_collapse_all());
         assert_eq!(tree.visible_rows().len(), 1);

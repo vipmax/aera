@@ -5637,3 +5637,81 @@ fn files_panel_move_and_external_import_reconcile_tree_and_buffers(cx: &mut gpui
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ext_dir);
 }
+
+#[gpui::test]
+fn files_panel_repeated_collapse_all_does_not_shift_or_trigger_new_folder(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::Modifiers;
+
+    cx.update(init);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("aera-files-collapse-ui-{stamp}"));
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&src_dir).expect("create temp src dir");
+    std::fs::write(src_dir.join("lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Files, cx);
+        app.files.selected_target_dir = Some(src_dir.clone());
+        app
+    });
+    cx.run_until_parked();
+
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let initial_new_folder_bounds = vcx
+        .debug_bounds("files-header-new-folder")
+        .expect("new-folder button bounds");
+    let collapse_bounds = vcx
+        .debug_bounds("files-header-collapse-all")
+        .expect("collapse-all button bounds");
+    let collapse_center = collapse_bounds.center();
+
+    // First click collapses root when only root is expanded.
+    vcx.simulate_click(collapse_center, Modifiers::default());
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // Buttons must stay in place so a second click at the same point never hits New Folder.
+    assert_eq!(
+        vcx.debug_bounds("files-header-new-folder"),
+        Some(initial_new_folder_bounds)
+    );
+    assert_eq!(
+        vcx.debug_bounds("files-header-collapse-all"),
+        Some(collapse_bounds)
+    );
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.files.tree.can_collapse_all());
+            assert!(app.files.inline_edit.is_none());
+        })
+        .expect("read after first collapse click");
+
+    // Second click at the exact same position must remain a no-op.
+    vcx.simulate_click(collapse_center, Modifiers::default());
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.files.tree.can_collapse_all());
+            assert!(app.files.inline_edit.is_none());
+        })
+        .expect("read after second collapse click");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -108,6 +108,7 @@ pub struct IconButton {
     radius: f32,
     tooltip: Option<(SharedString, &'static Theme)>,
     debug_selector: Option<SharedString>,
+    disabled: bool,
     on_click: ClickHandler,
 }
 
@@ -130,6 +131,7 @@ impl IconButton {
             radius: 6.0,
             tooltip: None,
             debug_selector: None,
+            disabled: false,
             on_click: Box::new(on_click),
         }
     }
@@ -159,6 +161,12 @@ impl IconButton {
         self.debug_selector = Some(selector.into());
         self
     }
+
+    /// Disables pointer interaction and dims the icon while keeping layout stable.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
 }
 
 impl RenderOnce for IconButton {
@@ -182,12 +190,17 @@ impl RenderOnce for IconButton {
             .flex()
             .items_center()
             .justify_center()
-            .cursor(CursorStyle::PointingHand)
-            .hover(move |style| style.bg(hover_bg))
+            .when(self.disabled, |el| {
+                el.opacity(0.35).on_click(|_, _, cx| cx.stop_propagation())
+            })
+            .when(!self.disabled, |el| {
+                el.cursor(CursorStyle::PointingHand)
+                    .hover(move |style| style.bg(hover_bg))
+                    .on_click(self.on_click)
+            })
             .when_some(self.tooltip, |el, (text, theme)| {
                 el.tooltip(move |_, cx| IconTooltip::new(text.clone(), theme, cx))
             })
             .child(render_icon(self.icon, self.icon_size, self.color))
-            .on_click(self.on_click)
     }
 }
