@@ -5789,4 +5789,3 @@ fn empty_file_opens_with_editable_first_line_and_accepts_typing(cx: &mut gpui::T
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
