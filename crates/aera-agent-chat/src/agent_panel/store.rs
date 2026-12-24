@@ -69,13 +69,11 @@ pub struct SessionSavePayload {
 }
 
 impl SessionSavePayload {
-    /// Materializes `meta.items_json` by serializing `session` (used by in-memory test stubs).
-    pub fn into_saved_session(mut self) -> SavedAgentSession {
-        for item in self
-            .session
+    fn materialize_session_images(session: &mut crate::model::PersistedChatSession) {
+        for item in session
             .items
             .iter_mut()
-            .chain(self.session.collapsed_groups.values_mut().flatten())
+            .chain(session.collapsed_groups.values_mut().flatten())
         {
             if let Some(img) = item.as_image_mut()
                 && let Some(ref gpui_img) = img.image
@@ -86,7 +84,7 @@ impl SessionSavePayload {
                 persisted.data = crate::model::encode_base64(gpui_img.bytes());
             }
         }
-        if let Some(ref mut draft) = self.session.composer_draft {
+        if let Some(ref mut draft) = session.composer_draft {
             for draft_img in &mut draft.images {
                 if let Some(ref gpui_img) = draft_img.image
                     && draft_img.data.data.is_empty()
@@ -96,6 +94,14 @@ impl SessionSavePayload {
                 }
             }
         }
+        for sub in &mut session.subagents {
+            Self::materialize_session_images(&mut sub.session);
+        }
+    }
+
+    /// Materializes `meta.items_json` by serializing `session` (used by in-memory test stubs).
+    pub fn into_saved_session(mut self) -> SavedAgentSession {
+        Self::materialize_session_images(&mut self.session);
         self.meta.items_json =
             serde_json::to_string(&self.session).unwrap_or_else(|_| "[]".to_string());
         self.meta
@@ -483,6 +489,7 @@ impl std::fmt::Debug for AgentSessionStore {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubagentPanelNavigation {
     pub root_session_id: usize,
+    pub source_subagent_id: Option<String>,
     pub target_subagent_id: Option<String>,
     pub open_in_new_panel: bool,
 }
@@ -1082,6 +1089,9 @@ impl AgentSessionStore {
             }
         }
         if !attached_ids.is_empty() {
+            for id in &attached_ids {
+                self.pending_metadata_persist_tasks.remove(id);
+            }
             self.sessions.retain(|s| !attached_ids.contains(&s.id));
             self.chat_subscriptions
                 .retain(|(sid, _)| !attached_ids.contains(sid));
@@ -1174,7 +1184,11 @@ impl AgentSessionStore {
 
     pub fn notify_working_tree_changed(&mut self, cx: &mut Context<Self>) {
         for sess in &self.sessions {
-            if sess.chat.read(cx).model.is_streaming {
+            let active = {
+                let chat = sess.chat.read(cx);
+                chat.model.is_streaming || chat.has_any_running_subagent()
+            };
+            if active {
                 sess.chat.update(cx, ChatView::notify_working_tree_changed);
             }
         }
@@ -1255,6 +1269,9 @@ impl AgentSessionStore {
             }
         }
         if !matching_running_ids.is_empty() {
+            for sid in &matching_running_ids {
+                self.pending_metadata_persist_tasks.remove(sid);
+            }
             self.sessions
                 .retain(|s| !matching_running_ids.contains(&s.id));
             self.chat_subscriptions
@@ -1355,6 +1372,7 @@ impl AgentSessionStore {
 
         let (
             is_streaming,
+            has_running_subagents,
             is_connecting,
             is_auth_required,
             sid_mismatch,
@@ -1381,6 +1399,7 @@ impl AgentSessionStore {
             };
             (
                 view.model.is_streaming,
+                view.has_any_running_subagent(),
                 view.acp.is_connecting,
                 view.acp.is_auth_required(),
                 sess.has_mismatched_acp_session_id(view),
@@ -1487,9 +1506,10 @@ impl AgentSessionStore {
                 sess.activity_seq = next_seq;
                 activity_bumped = true;
             }
+            let any_streaming = is_streaming || has_running_subagents;
             let first_save = msg_count > 0 && sess.last_persisted_count == 0;
             let structural_update = msg_count > 0
-                && !is_streaming
+                && !any_streaming
                 && (msg_count != sess.last_persisted_count
                     || tool_count != sess.last_persisted_tool_count
                     || chat_last_seq > sess.last_persisted_seq);
@@ -1498,7 +1518,7 @@ impl AgentSessionStore {
                 && (msg_count > 0 || has_draft || sess.last_persisted_has_draft);
             let metadata_only = !immediate
                 && sess.persistent_id.is_some()
-                && !is_streaming
+                && !any_streaming
                 && ((msg_count > 0 && metadata_rev != sess.last_persisted_revision)
                     || draft_changed);
             (immediate, metadata_only)
@@ -1628,8 +1648,7 @@ impl AgentSessionStore {
             }
             let skip_turn = view.model.active_streaming_turn_id();
             let prepared_tool_blobs = if has_db {
-                view.model
-                    .prepare_completed_tools_for_persistence(skip_turn)
+                view.prepare_completed_tools_for_persistence_with_subagents(skip_turn, cx)
             } else {
                 Vec::new()
             };
@@ -1721,10 +1740,8 @@ impl AgentSessionStore {
                 session,
                 tool_blobs: prepared_tool_blobs,
             });
-            chat_entity.update(cx, |view, _| {
-                let evicted_ids = view.model.offload_collapsed_tools(skip_turn_id);
-                view.evict_tool_multibuffers(&evicted_ids);
-                view.model.release_persisted_image_base64();
+            chat_entity.update(cx, |view, cx| {
+                view.offload_collapsed_tools_and_images_with_subagents(skip_turn_id, cx);
             });
         }
         self.saved_sessions_revision = self.saved_sessions_revision.wrapping_add(1);
@@ -2604,6 +2621,7 @@ impl AgentSessionStore {
             session_id: String,
             has_pending_permission: bool,
             reconnecting_attempt: Option<u8>,
+            subagents_revision: u64,
         }
 
         impl ChatHeaderSnapshot {
@@ -2626,6 +2644,7 @@ impl AgentSessionStore {
                     session_id: view.model.session_id.0.to_string(),
                     has_pending_permission: view.has_pending_permission(),
                     reconnecting_attempt: view.acp_reconnecting_attempt(),
+                    subagents_revision: view.subagents_revision(),
                 }
             }
 
@@ -2645,6 +2664,7 @@ impl AgentSessionStore {
                     && self.session_id == view.model.session_id.0.as_ref()
                     && self.has_pending_permission == view.has_pending_permission()
                     && self.reconnecting_attempt == view.acp_reconnecting_attempt()
+                    && self.subagents_revision == view.subagents_revision()
             }
         }
 
@@ -2699,6 +2719,7 @@ impl AgentSessionStore {
         let sub_nav = cx.subscribe(chat, move |_, _, ev: &SubagentNavigateRequested, cx| {
             cx.emit(SubagentPanelNavigation {
                 root_session_id: id,
+                source_subagent_id: ev.source_subagent_id.clone(),
                 target_subagent_id: ev.target_subagent_id.clone(),
                 open_in_new_panel: ev.open_in_new_panel,
             });

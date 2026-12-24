@@ -150,12 +150,13 @@ pub(crate) enum ProjectAgentStatus {
     Reconnecting(u8),
     Streaming,
     Live,
+    Error,
     Saved,
 }
 
 impl ProjectAgentStatus {
     const fn is_live(self) -> bool {
-        !matches!(self, Self::Saved)
+        !matches!(self, Self::Saved | Self::Error)
     }
 
     const fn sort_rank(self) -> u8 {
@@ -165,7 +166,8 @@ impl ProjectAgentStatus {
             Self::Connecting => 2,
             Self::Streaming => 3,
             Self::Live => 4,
-            Self::Saved => 5,
+            Self::Error => 5,
+            Self::Saved => 6,
         }
     }
 
@@ -176,6 +178,7 @@ impl ProjectAgentStatus {
             | Self::Reconnecting(_)
             | Self::Streaming
             | Self::Live
+            | Self::Error
             | Self::Saved => None,
         }
     }
@@ -187,6 +190,7 @@ impl ProjectAgentStatus {
             Self::Reconnecting(_) => Some("Reconnecting…"),
             Self::Streaming => Some("Working…"),
             Self::Live => Some("Live session"),
+            Self::Error => Some("Error"),
             Self::Saved => None,
         }
     }
@@ -311,6 +315,10 @@ impl ProjectAgentItem {
             || self.subagents.iter().any(|sub| {
                 contains_icase(&sub.title, query_lower)
                     || sub
+                        .model_label
+                        .as_deref()
+                        .is_some_and(|m| contains_icase(m, query_lower))
+                    || sub
                         .description
                         .as_deref()
                         .is_some_and(|d| contains_icase(d, query_lower))
@@ -400,6 +408,7 @@ pub(crate) struct RemoteLiveSeed {
     pub(crate) host_label: Option<String>,
     pub(crate) last_turn_at: i64,
     pub(crate) sort_at: i64,
+    pub(crate) subagents: Vec<SubagentSummary>,
 }
 
 #[derive(Clone, Debug)]
@@ -476,6 +485,17 @@ fn saved_seed_matches_query(entry: &SavedSessionSeed<'_>, query_lower: &str) -> 
             .worktree_branch
             .as_deref()
             .is_some_and(|b| contains_icase(b, query_lower))
+        || saved.subagents.iter().any(|sub| {
+            contains_icase(&sub.title, query_lower)
+                || sub
+                    .model_label
+                    .as_deref()
+                    .is_some_and(|m| contains_icase(m, query_lower))
+                || sub
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| contains_icase(d, query_lower))
+        })
     {
         return true;
     }
@@ -682,7 +702,7 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
             subtitle_prefix,
             subtitle,
             target: ProjectAgentTarget::RemoteLive(Arc::new(remote.info)),
-            subagents: Vec::new(),
+            subagents: remote.subagents,
         };
         live_by_project
             .entry(remote.project_key)
@@ -1026,22 +1046,42 @@ impl AeraApp {
     pub(super) fn open_subagent_in_adjacent_panel(
         &mut self,
         root_session_id: usize,
-        subagent_session_id: String,
+        source_subagent_id: Option<&str>,
+        target_subagent_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let primary_panel = PanelId::ALL.into_iter().find(|&id| {
+        let matches_source = |id: PanelId| {
             self.workspace.panel(id).visible
                 && self.workspace.panel(id).content == Some(PanelContent::Agent)
-                && self.slots[id]
-                    .agent
-                    .as_ref()
-                    .is_some_and(|ap| ap.read(cx).active_session_id() == Some(root_session_id))
-        });
+                && self.slots[id].agent.as_ref().is_some_and(|ap| {
+                    let ap_ref = ap.read(cx);
+                    ap_ref.active_session_id() == Some(root_session_id)
+                        && ap_ref.active_subagent_id() == source_subagent_id
+                })
+        };
+        let primary_panel = self
+            .last_focused_agent_panel
+            .filter(|&id| matches_source(id))
+            .or_else(|| PanelId::ALL.into_iter().find(|&id| matches_source(id)))
+            .or_else(|| {
+                PanelId::ALL.into_iter().find(|&id| {
+                    self.workspace.panel(id).visible
+                        && self.workspace.panel(id).content == Some(PanelContent::Agent)
+                        && self.slots[id].agent.as_ref().is_some_and(|ap| {
+                            ap.read(cx).active_session_id() == Some(root_session_id)
+                        })
+                })
+            });
         let panel_id = self.ensure_secondary_agent_panel_visible(primary_panel, cx);
+        self.last_focused_agent_panel = Some(panel_id);
         if let Some(agent_panel) = self.slots[panel_id].agent.clone() {
             agent_panel.update(cx, |panel, cx| {
-                panel.open_subagent(root_session_id, subagent_session_id, window, cx);
+                if let Some(sub_id) = target_subagent_id {
+                    panel.open_subagent(root_session_id, sub_id, window, cx);
+                } else {
+                    panel.open_session(root_session_id, window, cx);
+                }
             });
         }
         cx.notify();
@@ -1093,7 +1133,13 @@ impl AeraApp {
             return;
         };
         if open_in_new_panel {
-            self.open_subagent_in_adjacent_panel(root_session_id, subagent_session_id, window, cx);
+            self.open_subagent_in_adjacent_panel(
+                root_session_id,
+                None,
+                Some(subagent_session_id),
+                window,
+                cx,
+            );
             return;
         }
         let panel_id = self.ensure_agent_panel_visible(cx);
@@ -1541,7 +1587,7 @@ impl AeraApp {
         self.switch_workspace_to_project_kind(kind, cx);
         let panel_id = self.ensure_agent_panel_visible(cx);
         if let Some(agent_panel) = self.slots[panel_id].agent.clone() {
-            agent_panel.update(cx, AgentPanel::go_back);
+            agent_panel.update(cx, AgentPanel::return_to_picker);
         }
         cx.notify();
     }
@@ -1675,10 +1721,6 @@ impl AeraApp {
             sess.subagents_revision(cx).hash(&mut h);
         }
         store_ref.saved_sessions().len().hash(&mut h);
-        self.projects_panel
-            .expanded_subagent_parents
-            .len()
-            .hash(&mut h);
         h.finish()
     }
 
@@ -1719,21 +1761,46 @@ impl AeraApp {
             return;
         }
         let (total_projects, assembled) = self.build_projects_tree_with_count(cx);
-        // Auto-expand live sessions the first time they gain subagents (respects manual collapse).
-        for group in &assembled.groups {
-            for item in &group.agents {
-                if matches!(item.target, ProjectAgentTarget::Running(_))
-                    && !item.subagents.is_empty()
-                    && self
-                        .projects_panel
-                        .auto_expanded_subagent_parents
-                        .insert(item.dedup_key.clone())
-                {
-                    self.projects_panel
-                        .expanded_subagent_parents
-                        .insert(item.dedup_key.clone());
-                }
+        // Auto-expand live sessions the first time they gain subagents (respects manual collapse),
+        // keyed by stable `pin_key` so expand state survives running <-> saved transitions.
+        for item in assembled
+            .pinned
+            .iter()
+            .map(|p| &p.item)
+            .chain(assembled.groups.iter().flat_map(|g| g.agents.iter()))
+        {
+            if matches!(item.target, ProjectAgentTarget::Running(_))
+                && !item.subagents.is_empty()
+                && self
+                    .projects_panel
+                    .auto_expanded_subagent_parents
+                    .insert(item.pin_key.to_string())
+            {
+                self.projects_panel
+                    .expanded_subagent_parents
+                    .insert(item.pin_key.to_string());
             }
+        }
+        if self.projects_panel.auto_expanded_subagent_parents.len() > 256
+            || self.projects_panel.expanded_subagent_parents.len() > 256
+        {
+            let live_keys: HashSet<&str> = assembled
+                .pinned
+                .iter()
+                .map(|p| p.item.pin_key.as_ref())
+                .chain(
+                    assembled
+                        .groups
+                        .iter()
+                        .flat_map(|g| g.agents.iter().map(|i| i.pin_key.as_ref())),
+                )
+                .collect();
+            self.projects_panel
+                .expanded_subagent_parents
+                .retain(|k| live_keys.contains(k.as_str()));
+            self.projects_panel
+                .auto_expanded_subagent_parents
+                .retain(|k| live_keys.contains(k.as_str()));
         }
         self.projects_panel.tree_cache = Some(ProjectsTreeCache {
             key,
@@ -2010,6 +2077,7 @@ impl AeraApp {
                 host_label,
                 last_turn_at,
                 sort_at,
+                subagents: saved_meta.map_or_default(|m| m.subagents.clone()),
             });
         }
 
@@ -2318,12 +2386,25 @@ impl AeraApp {
                 .flatten()
             });
             let suppress_hover = self.projects_panel.suppress_hover_on_scroll;
+            let search_query_lower = if self.projects_panel.search_open {
+                let q = self
+                    .projects_panel
+                    .search_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_lowercase();
+                (!q.is_empty()).then_some(q)
+            } else {
+                None
+            };
             let pinned_section = (!pinned.is_empty()).then(|| {
                 self.render_pinned_section(
                     panel_id,
                     pinned,
                     !groups.is_empty(),
                     is_query_empty,
+                    search_query_lower.as_deref(),
                     &active_agent_views,
                     suppress_hover,
                     cx,
@@ -2335,6 +2416,7 @@ impl AeraApp {
                     panel_id,
                     ix,
                     group,
+                    search_query_lower.as_deref(),
                     &active_agent_views,
                     suppress_hover,
                     cx,
@@ -2397,6 +2479,7 @@ impl AeraApp {
         pinned: &[PinnedAgentEntry],
         has_projects_below: bool,
         is_query_empty: bool,
+        search_query_lower: Option<&str>,
         active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
         cx: &mut Context<Self>,
@@ -2491,6 +2574,7 @@ impl AeraApp {
                     &entry.item,
                     Some(&entry.project_name),
                     true,
+                    search_query_lower,
                     active_agent_views,
                     suppress_hover,
                     cx,
@@ -2526,6 +2610,7 @@ impl AeraApp {
         panel_id: PanelId,
         group_ix: usize,
         group: &ProjectTreeGroup,
+        search_query_lower: Option<&str>,
         active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
         cx: &mut Context<Self>,
@@ -2625,7 +2710,9 @@ impl AeraApp {
                                                 theme.foreground.alpha(0.92)
                                             })
                                             .overflow_hidden()
-                                            .text_ellipsis()
+                                            .text_overflow(gpui::TextOverflow::Truncate(
+                                                SharedString::new_static("…"),
+                                            ))
                                             .whitespace_nowrap()
                                             .child(group.name.clone()),
                                     )
@@ -2674,7 +2761,9 @@ impl AeraApp {
                                     .text_size(aera_ui::rem_px(10.0))
                                     .text_color(theme.gutter_foreground)
                                     .overflow_hidden()
-                                    .text_ellipsis()
+                                    .text_overflow(gpui::TextOverflow::Truncate(
+                                        SharedString::new_static("…"),
+                                    ))
                                     .whitespace_nowrap()
                                     .child(group.subtitle.clone()),
                             ),
@@ -2734,6 +2823,7 @@ impl AeraApp {
                         item,
                         None,
                         false,
+                        search_query_lower,
                         active_agent_views,
                         suppress_hover,
                         cx,
@@ -2787,7 +2877,9 @@ impl AeraApp {
 
     fn status_color(&self, status: ProjectAgentStatus) -> gpui::Rgba {
         match status {
-            ProjectAgentStatus::NeedsApproval => self.theme.diff_deleted_gutter,
+            ProjectAgentStatus::NeedsApproval | ProjectAgentStatus::Error => {
+                self.theme.diff_deleted_gutter
+            }
             ProjectAgentStatus::Connecting | ProjectAgentStatus::Reconnecting(_) => {
                 self.theme.diff_modified_gutter
             }
@@ -2800,6 +2892,7 @@ impl AeraApp {
     fn render_project_status_indicator(
         row_id: usize,
         in_pinned: bool,
+        is_subagent: bool,
         status: ProjectAgentStatus,
         dot_color: gpui::Rgba,
         theme: &'static Theme,
@@ -2809,10 +2902,11 @@ impl AeraApp {
             mode: StatusDotMode::from_status(status),
         };
         if let Some(tip) = status.status_tooltip() {
-            let dot_id = if in_pinned {
-                ("pinned-agent-status-dot", row_id)
-            } else {
-                ("project-agent-status-dot", row_id)
+            let dot_id = match (in_pinned, is_subagent) {
+                (true, true) => ("pinned-subagent-status-dot", row_id),
+                (false, true) => ("project-subagent-status-dot", row_id),
+                (true, false) => ("pinned-agent-status-dot", row_id),
+                (false, false) => ("project-agent-status-dot", row_id),
             };
             div()
                 .id(dot_id)
@@ -2833,6 +2927,7 @@ impl AeraApp {
         item: &ProjectAgentItem,
         pinned_project_name: Option<&SharedString>,
         from_pinned_section: bool,
+        search_query_lower: Option<&str>,
         active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
         cx: &mut Context<Self>,
@@ -2849,11 +2944,25 @@ impl AeraApp {
         let kind_for_menu = Arc::clone(project_kind);
         let is_renaming = self.is_project_session_renaming(&item.target, from_pinned_section);
         let has_subagents = !item.subagents.is_empty();
+        let search_matches_subagent = search_query_lower.is_some_and(|q| {
+            item.subagents.iter().any(|sub| {
+                contains_icase(&sub.title, q)
+                    || sub
+                        .model_label
+                        .as_deref()
+                        .is_some_and(|m| contains_icase(m, q))
+                    || sub
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| contains_icase(d, q))
+            })
+        });
         let is_subagents_expanded = has_subagents
-            && self
-                .projects_panel
-                .expanded_subagent_parents
-                .contains(&item.dedup_key);
+            && (search_matches_subagent
+                || self
+                    .projects_panel
+                    .expanded_subagent_parents
+                    .contains(item.pin_key.as_ref()));
         let is_active_in_agent_panel = match item.target {
             ProjectAgentTarget::Running(sid) => active_agent_views
                 .iter()
@@ -2866,9 +2975,26 @@ impl AeraApp {
             ("project-agent-row", row_id)
         };
         let pinned_project_label = pinned_project_name.cloned();
-        let dedup_key_for_toggle = item.dedup_key.clone();
+        let expand_key_for_toggle = item.pin_key.to_string();
 
-        let left_indicator: gpui::AnyElement = if has_subagents {
+        let left_indicator: gpui::AnyElement = if item.status.is_live() {
+            Self::render_project_status_indicator(
+                row_id,
+                from_pinned_section,
+                false,
+                item.status,
+                dot_color,
+                theme,
+            )
+        } else {
+            div()
+                .w(px(STATUS_INDICATOR_SIZE))
+                .h(px(STATUS_INDICATOR_SIZE))
+                .flex_shrink_0()
+                .into_any_element()
+        };
+
+        let right_subagent_chevron = has_subagents.then(|| {
             let chevron_icon = if is_subagents_expanded {
                 Icon::ChevronDown
             } else {
@@ -2883,9 +3009,9 @@ impl AeraApp {
                     },
                     row_id,
                 ))
-                .w(px(STATUS_INDICATOR_SIZE))
-                .h(px(STATUS_INDICATOR_SIZE))
-                .rounded(px(3.0))
+                .w(px(16.0))
+                .h(px(16.0))
+                .rounded(px(4.0))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -2895,29 +3021,14 @@ impl AeraApp {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.toggle_subagent_parent_expanded(&dedup_key_for_toggle, cx);
+                    this.toggle_subagent_parent_expanded(&expand_key_for_toggle, cx);
                 }))
                 .child(crate::icons::render_icon(
                     chevron_icon,
                     11.0,
                     theme.gutter_foreground,
                 ))
-                .into_any_element()
-        } else if item.status.is_live() {
-            Self::render_project_status_indicator(
-                row_id,
-                from_pinned_section,
-                item.status,
-                dot_color,
-                theme,
-            )
-        } else {
-            div()
-                .w(px(STATUS_INDICATOR_SIZE))
-                .h(px(STATUS_INDICATOR_SIZE))
-                .flex_shrink_0()
-                .into_any_element()
-        };
+        });
 
         let parent_row = div()
             .id(row_id_pair)
@@ -2930,7 +3041,7 @@ impl AeraApp {
             })
             .w_full()
             .pl(px(8.0))
-            .pr(px(6.0))
+            .pr(px(if has_subagents { 4.0 } else { 6.0 }))
             .py(px(4.5))
             .rounded(px(6.0))
             .bg(if is_active_in_agent_panel {
@@ -2944,7 +3055,7 @@ impl AeraApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(4.0))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if is_renaming {
                     this.commit_project_session_rename(cx);
@@ -2969,7 +3080,7 @@ impl AeraApp {
                     );
                 }),
             )
-            .child(left_indicator)
+            .child(div().mr(px(2.0)).flex_shrink_0().child(left_indicator))
             .child(
                 div()
                     .flex_1()
@@ -3012,6 +3123,8 @@ impl AeraApp {
                             .into_any_element()
                     } else {
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .font_weight(if item.status.is_live() {
                                 gpui::FontWeight::MEDIUM
@@ -3024,7 +3137,9 @@ impl AeraApp {
                                 theme.foreground.alpha(0.84)
                             })
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .text_overflow(gpui::TextOverflow::Truncate(SharedString::new_static(
+                                "…",
+                            )))
                             .whitespace_nowrap()
                             .child(item.title.clone())
                             .into_any_element()
@@ -3070,7 +3185,9 @@ impl AeraApp {
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.foreground.alpha(0.72))
                                                 .overflow_hidden()
-                                                .text_ellipsis()
+                                                .text_overflow(gpui::TextOverflow::Truncate(
+                                                    SharedString::new_static("…"),
+                                                ))
                                                 .whitespace_nowrap()
                                                 .child(proj_name),
                                         )
@@ -3102,7 +3219,9 @@ impl AeraApp {
                                             .text_size(aera_ui::rem_px(10.0))
                                             .text_color(theme.gutter_foreground)
                                             .overflow_hidden()
-                                            .text_ellipsis()
+                                            .text_overflow(gpui::TextOverflow::Truncate(
+                                                SharedString::new_static("…"),
+                                            ))
                                             .whitespace_nowrap()
                                             .child(role_name),
                                     ),
@@ -3113,7 +3232,9 @@ impl AeraApp {
                                         .text_size(aera_ui::rem_px(10.0))
                                         .text_color(theme.gutter_foreground)
                                         .overflow_hidden()
-                                        .text_ellipsis()
+                                        .text_overflow(gpui::TextOverflow::Truncate(
+                                            SharedString::new_static("…"),
+                                        ))
                                         .whitespace_nowrap()
                                         .child(line),
                                 )
@@ -3134,7 +3255,9 @@ impl AeraApp {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.foreground.alpha(0.72))
                                     .overflow_hidden()
-                                    .text_ellipsis()
+                                    .text_overflow(gpui::TextOverflow::Truncate(
+                                        SharedString::new_static("…"),
+                                    ))
                                     .whitespace_nowrap()
                                     .child(proj_name),
                             )
@@ -3151,7 +3274,9 @@ impl AeraApp {
                                     .text_size(aera_ui::rem_px(10.0))
                                     .text_color(theme.gutter_foreground)
                                     .overflow_hidden()
-                                    .text_ellipsis()
+                                    .text_overflow(gpui::TextOverflow::Truncate(
+                                        SharedString::new_static("…"),
+                                    ))
                                     .whitespace_nowrap()
                                     .child(item.subtitle.clone()),
                             )
@@ -3161,7 +3286,9 @@ impl AeraApp {
                             .text_size(aera_ui::rem_px(10.0))
                             .text_color(theme.gutter_foreground)
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .text_overflow(gpui::TextOverflow::Truncate(SharedString::new_static(
+                                "…",
+                            )))
                             .whitespace_nowrap()
                             .child(item.subtitle.clone())
                             .into_any_element()
@@ -3206,18 +3333,7 @@ impl AeraApp {
                     )
                 },
             )
-            .when(
-                has_subagents && status_label.is_none() && item.status.is_live(),
-                |row| {
-                    row.child(Self::render_project_status_indicator(
-                        row_id,
-                        from_pinned_section,
-                        item.status,
-                        dot_color,
-                        theme,
-                    ))
-                },
-            );
+            .when_some(right_subagent_chevron, gpui::ParentElement::child);
 
         if !is_subagents_expanded {
             return div().w_full().child(parent_row);
@@ -3229,7 +3345,15 @@ impl AeraApp {
             _ => None,
         };
         for (sub_ix, sub) in item.subagents.iter().enumerate() {
-            let sub_row_id = row_id * 100 + sub_ix + 1;
+            let sub_row_id = {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                from_pinned_section.hash(&mut h);
+                row_id.hash(&mut h);
+                sub_ix.hash(&mut h);
+                sub.session_id.hash(&mut h);
+                usize::try_from(h.finish())
+                    .unwrap_or(row_id.wrapping_mul(1009).wrapping_add(sub_ix))
+            };
             let is_sub_selected = running_root_id.is_some_and(|root_sid| {
                 active_agent_views.iter().any(|slot| {
                     matches!(slot, Some((s, Some(active_sub))) if *s == root_sid && active_sub == &sub.session_id)
@@ -3247,38 +3371,39 @@ impl AeraApp {
                         self.status_color(ProjectAgentStatus::Streaming),
                     ))
                 } else if sub.state.is_error() {
-                    Some((ProjectAgentStatus::NeedsApproval, theme.diff_deleted_gutter))
+                    Some((ProjectAgentStatus::Error, theme.diff_deleted_gutter))
                 } else {
                     None
                 };
             let kind_open = Arc::clone(project_kind);
             let target_open = item.target.clone();
             let sub_sid_open = sub.session_id.clone();
-            let kind_split = Arc::clone(project_kind);
-            let target_split = item.target.clone();
-            let sub_sid_split = sub.session_id.clone();
             let sub_sid_stop = sub.session_id.clone();
             let can_stop = running_root_id.is_some() && sub.can_cancel && sub.state.is_active();
-            let group_name = SharedString::from(format!("subagent-tree-row-{sub_row_id}"));
+            let group_name = if from_pinned_section {
+                SharedString::from(format!("pinned-subagent-tree-row-{sub_row_id}"))
+            } else {
+                SharedString::from(format!("project-subagent-tree-row-{sub_row_id}"))
+            };
             let indent_px = 8.0 + f32::from(u16::try_from(sub.depth.min(8)).unwrap_or(8)) * 12.0;
 
-            let tooltip_text = {
-                let mut parts = vec![sub.title.clone()];
-                if let Some(ref desc) = sub.description
-                    && !desc.trim().is_empty()
-                {
-                    parts.push(desc.trim().to_string());
-                }
-                if let Some(err) = sub.state.error_message() {
-                    parts.push(format!("Error: {err}"));
-                } else if sub.state != SubagentWorkState::Unconfirmed {
-                    parts.push(sub.state.short_label().to_string());
-                }
-                if let Some(ref cwd) = sub.cwd {
-                    parts.push(cwd.clone());
-                }
-                SharedString::from(parts.join(" · "))
+            let sub_model = sub
+                .model_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sub_desc = sub
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sub_subtitle: Option<String> = match (sub_model, sub_desc) {
+                (Some(model), Some(desc)) => Some(format!("{model} · {desc}")),
+                (Some(model), None) => Some(model.to_string()),
+                (None, Some(desc)) => Some(desc.to_string()),
+                (None, None) => None,
             };
+            let tooltip_sub = sub.clone();
 
             let row_el = div()
                 .id((
@@ -3308,7 +3433,36 @@ impl AeraApp {
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
-                .tooltip(move |_, cx| IconTooltip::new(tooltip_text.clone(), theme, cx))
+                .tooltip(move |_, cx| {
+                    let mut parts = vec![tooltip_sub.title.as_str()];
+                    if let Some(model) = tooltip_sub
+                        .model_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(model);
+                    }
+                    if let Some(desc) = tooltip_sub
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(desc);
+                    }
+                    let err_owned;
+                    if let Some(err) = tooltip_sub.state.error_message() {
+                        err_owned = format!("Error: {err}");
+                        parts.push(&err_owned);
+                    } else if tooltip_sub.state != SubagentWorkState::Unconfirmed {
+                        parts.push(tooltip_sub.state.short_label());
+                    }
+                    if let Some(ref cwd) = tooltip_sub.cwd {
+                        parts.push(cwd.as_str());
+                    }
+                    IconTooltip::new(SharedString::from(parts.join(" · ")), theme, cx)
+                })
                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                     this.open_project_subagent_session(
                         &kind_open,
@@ -3341,21 +3495,46 @@ impl AeraApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
-                                .font_weight(if sub_status.is_some() || is_sub_selected {
-                                    gpui::FontWeight::MEDIUM
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(if is_sub_selected || sub_status.is_some() {
-                                    theme.foreground
-                                } else {
-                                    theme.foreground.alpha(0.82)
-                                })
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(sub.title.clone()),
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(if sub_status.is_some() || is_sub_selected {
+                                            gpui::FontWeight::MEDIUM
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_sub_selected || sub_status.is_some() {
+                                            theme.foreground
+                                        } else {
+                                            theme.foreground.alpha(0.82)
+                                        })
+                                        .overflow_hidden()
+                                        .text_overflow(gpui::TextOverflow::Truncate(
+                                            SharedString::new_static("…"),
+                                        ))
+                                        .whitespace_nowrap()
+                                        .child(sub.title.clone()),
+                                )
+                                .when_some(sub_subtitle, |col, subtitle| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(aera_ui::rem_px(10.0))
+                                            .text_color(theme.gutter_foreground)
+                                            .overflow_hidden()
+                                            .text_overflow(gpui::TextOverflow::Truncate(
+                                                SharedString::new_static("…"),
+                                            ))
+                                            .whitespace_nowrap()
+                                            .child(subtitle),
+                                    )
+                                }),
                         ),
                 )
                 .child(
@@ -3364,56 +3543,20 @@ impl AeraApp {
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .when(!suppress_hover, |el| {
-                            el.child(
-                                div()
-                                    .id(("subagent-row-split", sub_row_id))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(0.0)
-                                    .group_hover(group_name.clone(), |s| s.opacity(0.85))
-                                    .hover(move |s| {
-                                        s.opacity(1.0).bg(theme.button_hover_bg().alpha(0.9))
-                                    })
-                                    .tooltip(move |_, cx| {
-                                        IconTooltip::new(
-                                            SharedString::from("Open in new panel"),
-                                            theme,
-                                            cx,
-                                        )
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_project_subagent_session(
-                                            &kind_split,
-                                            target_split.clone(),
-                                            sub_sid_split.clone(),
-                                            true,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(crate::icons::render_icon(
-                                        Icon::Plus,
-                                        11.0,
-                                        theme.gutter_foreground,
-                                    )),
-                            )
-                        })
                         .when(can_stop, |el| {
                             let Some(root_sid) = running_root_id else {
                                 return el;
                             };
                             el.child(
                                 div()
-                                    .id(("subagent-row-stop", sub_row_id))
+                                    .id((
+                                        if from_pinned_section {
+                                            "pinned-subagent-row-stop"
+                                        } else {
+                                            "project-subagent-row-stop"
+                                        },
+                                        sub_row_id,
+                                    ))
                                     .w(px(18.0))
                                     .h(px(18.0))
                                     .rounded(px(4.0))
@@ -3461,6 +3604,7 @@ impl AeraApp {
                             el.child(Self::render_project_status_indicator(
                                 sub_row_id,
                                 from_pinned_section,
+                                true,
                                 st,
                                 color,
                                 theme,
@@ -3478,16 +3622,18 @@ impl AeraApp {
             .gap(px(1.0))
             .child(parent_row)
             .child(
-                div()
-                    .w_full()
-                    .ml(px(14.5))
-                    .pl(px(4.0))
-                    .border_l_1()
-                    .border_color(theme.gutter_foreground.alpha(0.32))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .children(child_rows),
+                div().w_full().min_w_0().pl(px(14.5)).child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(4.0))
+                        .border_l_1()
+                        .border_color(theme.gutter_foreground.alpha(0.32))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .children(child_rows),
+                ),
             )
     }
 
@@ -3854,6 +4000,7 @@ enum StatusDotMode {
     Ripple,
     Breathe,
     SolidLive,
+    SolidError,
     SolidSaved,
 }
 
@@ -3863,6 +4010,7 @@ impl StatusDotMode {
             ProjectAgentStatus::Streaming | ProjectAgentStatus::NeedsApproval => Self::Ripple,
             ProjectAgentStatus::Connecting | ProjectAgentStatus::Reconnecting(_) => Self::Breathe,
             ProjectAgentStatus::Live => Self::SolidLive,
+            ProjectAgentStatus::Error => Self::SolidError,
             ProjectAgentStatus::Saved => Self::SolidSaved,
         }
     }
@@ -4038,7 +4186,7 @@ impl gpui::Element for ProjectStatusDotElement {
                     gpui::Rgba::default(),
                 );
             }
-            StatusDotMode::SolidLive => {
+            StatusDotMode::SolidLive | StatusDotMode::SolidError => {
                 paint_centered_circle(window, center, 7.0, dot_color, 0.0, gpui::Rgba::default());
             }
             StatusDotMode::SolidSaved => {
@@ -4626,6 +4774,7 @@ mod tests {
             depth: 0,
             title: "Why AnyDiff tests are slow".to_string(),
             description: Some("Profiles swift test build".to_string()),
+            model_label: Some("6 Luna".to_string()),
             cwd: None,
             state: SubagentWorkState::Unconfirmed,
             can_cancel: false,
@@ -4644,6 +4793,31 @@ mod tests {
         assert_eq!(item.subagents.len(), 1);
         assert!(item.matches_query("anydiff"));
         assert!(item.matches_query("swift test"));
+        assert!(item.matches_query("6 luna"));
         assert!(!item.matches_query("unrelated-term"));
+
+        // `saved_seed_matches_query` and full tree assembly must also match saved subagents.
+        assert!(saved_seed_matches_query(&seed, "anydiff"));
+        assert!(saved_seed_matches_query(&seed, "6 luna"));
+        assert!(!saved_seed_matches_query(&seed, "unrelated-term"));
+
+        let assembled = assemble_projects_tree(
+            vec![sample_project("/tmp/repo", "repo", true)],
+            Vec::new(),
+            Vec::new(),
+            vec![seed],
+            &HashSet::new(),
+            &HashMap::new(),
+            "anydiff",
+        );
+        assert_eq!(assembled.len(), 1);
+        assert_eq!(assembled[0].agents.len(), 1);
+
+        // Errored subagent status must be static (no 12fps ripple) and show "Error" tooltip.
+        assert_eq!(
+            StatusDotMode::from_status(ProjectAgentStatus::Error),
+            StatusDotMode::SolidError
+        );
+        assert_eq!(ProjectAgentStatus::Error.status_tooltip(), Some("Error"));
     }
 }

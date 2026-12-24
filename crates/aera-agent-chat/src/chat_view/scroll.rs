@@ -119,7 +119,7 @@ impl ChatView {
         }
     }
 
-    fn prune_tool_multibuffers_after_list_prepaint(&mut self) {
+    fn prune_tool_multibuffers_after_list_prepaint(&mut self, cx: &App) {
         let cache_len = self.render_cache.tool_multibuffers.borrow().len();
         if cache_len == 0 {
             self.render_cache.pending_tool_mb_prune.set(false);
@@ -166,15 +166,36 @@ impl ChatView {
             return;
         }
 
-        let mut protected: std::collections::HashSet<u64> = self
-            .queue
-            .inline_quote_drafts
-            .iter()
-            .filter_map(|draft| {
-                let mb = draft.multibuffer.as_ref()?;
-                (!mb.detached).then_some(mb.item_id).flatten()
-            })
-            .collect();
+        let mut protected: std::collections::HashSet<u64> =
+            if let Some(ref role) = self.subagent_role {
+                role.root_chat.upgrade().map_or_default(|root| {
+                    root.read(cx)
+                        .queue
+                        .inline_quote_drafts
+                        .iter()
+                        .filter_map(|draft| {
+                            let mb = draft.multibuffer.as_ref()?;
+                            let sub = draft.subagent.as_ref()?;
+                            (!mb.detached
+                                && !sub.detached
+                                && sub.subagent_session_id == role.session_id)
+                                .then_some(mb.item_id)
+                                .flatten()
+                        })
+                        .collect()
+                })
+            } else {
+                self.queue
+                    .inline_quote_drafts
+                    .iter()
+                    .filter_map(|draft| {
+                        let mb = draft.multibuffer.as_ref()?;
+                        (draft.subagent.is_none() && !mb.detached)
+                            .then_some(mb.item_id)
+                            .flatten()
+                    })
+                    .collect()
+            };
 
         let mut to_evict = Vec::new();
         {
@@ -241,12 +262,11 @@ impl ChatView {
     pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
         self.prune_mermaid_cache_after_list_prepaint(cx);
         self.prune_inline_images_after_list_prepaint(cx);
-        self.prune_tool_multibuffers_after_list_prepaint();
+        self.prune_tool_multibuffers_after_list_prepaint(cx);
         if self.scroll.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let prev_top = self.list_state.logical_scroll_top();
             let inline_quote_active = self.scroll.pending_reveal_inline_quote.is_some()
-                || (!self.queue.inline_quote_drafts.is_empty()
-                    && !self.scroll.pending_reveal_composer);
+                || (self.has_any_inline_quote_for_view(cx) && !self.scroll.pending_reveal_composer);
             let suppress_follow_tail =
                 std::mem::take(&mut self.scroll.suppress_follow_tail_on_overflow);
             let follow_tail = !inline_quote_active
@@ -441,15 +461,45 @@ impl ChatView {
                     }
                 }
             }
-            for draft in &self.queue.inline_quote_drafts {
-                if draft.multibuffer.is_some() || draft.terminal.is_some() {
-                    continue;
+            if let Some(ref role) = self.subagent_role {
+                let subagent_inputs: Vec<(u64, Entity<PromptInput>)> =
+                    role.root_chat.upgrade().map_or_default(|root| {
+                        root.read(cx)
+                            .queue
+                            .inline_quote_drafts
+                            .iter()
+                            .filter_map(|d| {
+                                let sub = d.subagent.as_ref()?;
+                                (d.multibuffer.is_none()
+                                    && !sub.detached
+                                    && sub.subagent_session_id == role.session_id)
+                                    .then(|| (d.id, d.input.clone()))
+                            })
+                            .collect()
+                    });
+                for (draft_id, input) in subagent_inputs {
+                    let draft_visible = self
+                        .inline_quote_bounds(draft_id)
+                        .is_some_and(|r| r.bottom() > vp.top() && r.top() < vp.bottom());
+                    if !draft_visible && input.read(cx).has_blink_task() {
+                        input.update(cx, |inp, _| inp.pause_blink_if_active());
+                    }
                 }
-                let draft_visible = self
-                    .inline_quote_bounds(draft.id)
-                    .is_some_and(|r| r.bottom() > vp.top() && r.top() < vp.bottom());
-                if !draft_visible && draft.input.read(cx).has_blink_task() {
-                    draft.input.update(cx, |inp, _| inp.pause_blink_if_active());
+            } else {
+                for draft in &self.queue.inline_quote_drafts {
+                    if draft.multibuffer.is_some()
+                        || draft.terminal.is_some()
+                        || draft.markdown.is_some()
+                        || draft.subagent.is_some()
+                    {
+                        continue;
+                    }
+                    let draft_visible = self
+                        .inline_quote_bounds(draft.id)
+                        .is_some_and(|r| r.bottom() > vp.top() && r.top() < vp.bottom());
+                    if !draft_visible && draft.input.read(cx).has_blink_task() {
+                        draft.input.update(cx, |inp, _| inp.pause_blink_if_active());
+                    }
                 }
             }
         }
@@ -768,7 +818,7 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(crate) fn pin_scroll_to_visual_top(&mut self) {
+    pub(crate) fn pin_scroll_to_visual_top(&mut self, cx: &App) {
         if self.scroll.is_top_aligned {
             return;
         }
@@ -792,7 +842,7 @@ impl ChatView {
                 offset_in_item: (vp.top() - b.top()).max(px(0.)),
             });
         if let Some(offset) = anchor {
-            if !self.queue.inline_quote_drafts.is_empty() {
+            if self.has_any_inline_quote_for_view(cx) {
                 self.scroll.restore_tail_on_inline_quote_dismiss = true;
             }
             self.list_state.scroll_to(offset);

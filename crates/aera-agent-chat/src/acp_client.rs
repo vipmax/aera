@@ -426,6 +426,8 @@ pub enum AcpEvent {
         agent_name: Option<String>,
         config_options: Vec<SessionConfigOption>,
     },
+    /// Wire ACP session ID when distinct from the host/daemon session ID (e.g. remote ACP).
+    RootSessionAlias(SessionId),
     Notification(SessionNotification),
     FsWrite {
         session_id: Option<SessionId>,

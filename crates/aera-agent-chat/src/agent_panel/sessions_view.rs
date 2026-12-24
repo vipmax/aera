@@ -107,7 +107,7 @@ impl AgentPanel {
             HashMap::with_capacity(store_ref.sessions().len() * 2);
         for s in store_ref.sessions() {
             let avatar = s.chat.read(cx).avatars.agent_avatar.clone();
-            let streaming = s.is_streaming(cx);
+            let streaming = s.is_streaming(cx) || s.has_running_subagents(cx);
             let connecting = s.connecting_tick(cx).is_some();
             if let Some(pid) = s.persistent_id.as_deref() {
                 running_by_pid.insert(

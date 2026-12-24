@@ -3,11 +3,12 @@ use super::*;
 impl ChatView {
     pub(super) fn render_inline_quote_composer(
         &self,
-        draft: &InlineQuoteDraft,
+        draft: &RenderableInlineDraft,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
         let draft_id = draft.id;
+        let input = draft.input.clone();
         let preview_raw = draft
             .selected_text
             .split_whitespace()
@@ -21,6 +22,9 @@ impl ChatView {
 
         let danger_bg = t.danger_bg;
         let danger_fg = t.danger;
+        let owner_for_action = draft.owner_chat.clone();
+        let owner_for_esc = draft.owner_chat.clone();
+        let owner_for_close = draft.owner_chat.clone();
 
         let card = div()
             .id(("inline-quote-card", draft_id))
@@ -36,7 +40,7 @@ impl ChatView {
             .gap(px(8.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_drop({
-                let input = draft.input.clone();
+                let input = input.clone();
                 cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
                     cx.stop_propagation();
                     input.update(cx, |inp, cx| {
@@ -45,13 +49,29 @@ impl ChatView {
                 })
             })
             .capture_action(cx.listener(move |this, _: &ClearSelection, window, cx| {
-                this.dismiss_inline_quote(draft_id, Some(window), cx);
+                if let Some(ref owner) = owner_for_action {
+                    if let Some(root) = owner.upgrade() {
+                        root.update(cx, |root_view, cx| {
+                            root_view.dismiss_inline_quote(draft_id, Some(window), cx);
+                        });
+                    }
+                } else {
+                    this.dismiss_inline_quote(draft_id, Some(window), cx);
+                }
                 cx.stop_propagation();
             }))
             .capture_key_down(
                 cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "escape" {
-                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        if let Some(ref owner) = owner_for_esc {
+                            if let Some(root) = owner.upgrade() {
+                                root.update(cx, |root_view, cx| {
+                                    root_view.dismiss_inline_quote(draft_id, Some(window), cx);
+                                });
+                            }
+                        } else {
+                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        }
                         cx.stop_propagation();
                     }
                 }),
@@ -124,13 +144,29 @@ impl ChatView {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.dismiss_inline_quote(draft_id, Some(window), cx);
+                                            if let Some(ref owner) = owner_for_close {
+                                                if let Some(root) = owner.upgrade() {
+                                                    root.update(cx, |root_view, cx| {
+                                                        root_view.dismiss_inline_quote(
+                                                            draft_id,
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            } else {
+                                                this.dismiss_inline_quote(
+                                                    draft_id,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }
                                         }),
                                     )
                                     .child("×"),
                             ),
                     )
-                    .child(div().w_full().min_w_0().child(draft.input.clone())),
+                    .child(div().w_full().min_w_0().child(input)),
             );
         TrackQuoteBounds::new(
             draft_id,
@@ -235,11 +271,25 @@ impl ChatView {
             .is_none()
             && self.queue.pending_elicitation.is_none()
         {
-            if let Some((cid, ctitle, child_chat)) = self.first_pending_subagent_permission(cx) {
-                let perm = child_chat.read(cx).queue.pending_permission.clone();
-                perm.map(|p| {
-                    self.render_mirrored_subagent_permission_card(cid, &ctitle, child_chat, &p, cx)
-                })
+            if let Some((cid, child_order, ctitle, child_chat)) =
+                self.first_pending_subagent_permission(cx)
+            {
+                let weak_self = cx.weak_entity();
+                child_chat
+                    .read(cx)
+                    .queue
+                    .pending_permission
+                    .as_ref()
+                    .map(|perm| {
+                        self.render_mirrored_subagent_permission_card(
+                            cid,
+                            child_order,
+                            &ctitle,
+                            child_chat.clone(),
+                            perm,
+                            weak_self,
+                        )
+                    })
             } else if let Some((cid, ctitle, message, child_chat)) =
                 self.first_pending_subagent_elicitation(cx)
             {

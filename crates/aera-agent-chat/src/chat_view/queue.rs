@@ -236,6 +236,18 @@ impl ChatView {
             self.acp.is_acp && self.acp.cmd_tx.is_none() && !self.acp.is_auth_required();
         if needs_reconnect && self.acp.launch_config.is_none() {
             self.show_toast("Agent disconnected", cx);
+            let subagent_children: Vec<Entity<Self>> = self
+                .queue
+                .inline_quote_drafts
+                .iter()
+                .filter_map(|d| {
+                    let sub = d.subagent.as_ref()?;
+                    (!sub.detached).then(|| sub.child_chat.upgrade()).flatten()
+                })
+                .collect();
+            for child in subagent_children {
+                child.update(cx, |cv, cx| cv.show_toast("Agent disconnected", cx));
+            }
             return;
         }
 

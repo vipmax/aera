@@ -265,6 +265,20 @@ pub(crate) fn recompute_matches_incremental_with_cache(
                     &mut found,
                 );
             }
+            BlockKind::SessionMessage => {
+                if let Some(msg) = item.as_session_message()
+                    && !msg.markdown.trim().is_empty()
+                {
+                    let plain = crate::selection::session_message_plain_text(&msg.markdown);
+                    find_case_insensitive_in_text(
+                        &plain,
+                        &query_lower,
+                        &query_chars,
+                        idx,
+                        &mut found,
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -413,6 +427,7 @@ mod tests {
             text: RefCell::new(BoundedBlockCache::new()),
             code: RefCell::new(BoundedBlockCache::new()),
             table: RefCell::new(BoundedBlockCache::new()),
+            session_messages: RefCell::new(BoundedBlockCache::new()),
             table_scrolls: RefCell::new(HashMap::new()),
             mermaid: RefCell::new(aera_mermaid::MermaidCache::new()),
             mermaid_states: RefCell::new(HashMap::new()),

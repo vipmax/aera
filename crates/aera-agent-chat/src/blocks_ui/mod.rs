@@ -143,6 +143,7 @@ mod tests;
 mod tools;
 
 pub use subagents::SUBAGENT_ROBOT_SVG;
+pub(crate) use subagents::{CachedSessionMessage, subagent_state_colors};
 
 pub(crate) use compact_tool_row::compute_review_chip_bounds;
 pub(crate) use markdown_image::MarkdownImageCache;
@@ -313,7 +314,8 @@ impl ChatView {
             });
         let followed_by_permission = next_item.is_none()
             && (self.queue.pending_permission.is_some()
-                || self.queue.pending_elicitation.is_some())
+                || self.queue.pending_elicitation.is_some()
+                || self.has_any_subagent_needs_approval())
             && item.author == AuthorRole::Agent;
         let enforce_avatar_min_h =
             item.is_first_in_turn && !next_is_same_turn && !followed_by_permission;
@@ -356,7 +358,9 @@ impl ChatView {
             BlockKind::Image => self.render_image_block(item, cx),
             BlockKind::EditedFiles => self.render_edited_files_card(item, cx),
             BlockKind::SubagentCard => self.render_subagent_card(item, cx),
-            BlockKind::SessionMessage => self.render_session_message(item, cx),
+            BlockKind::SessionMessage => {
+                self.render_session_message(idx, item, resolved_sel, text_registry, cx)
+            }
             BlockKind::ThematicBreak => div()
                 .w_full()
                 .py(px(4.))
@@ -403,13 +407,19 @@ impl ChatView {
             | BlockKind::EditedFiles
             | BlockKind::SubagentCard
             | BlockKind::Thought => self.layout_widths.tool_max_width,
+            BlockKind::SessionMessage => {
+                if self.is_session_message_expanded(item) {
+                    self.layout_widths.text_max_width
+                } else {
+                    self.layout_widths.tool_max_width
+                }
+            }
             BlockKind::Text
             | BlockKind::Heading
             | BlockKind::ListItem
             | BlockKind::Quote
             | BlockKind::Plan
             | BlockKind::Image
-            | BlockKind::SessionMessage
             | BlockKind::ThematicBreak
             | BlockKind::Loading => self.layout_widths.text_max_width,
         };
@@ -641,8 +651,48 @@ impl ChatView {
             .insert_bounded(item.id, cached.clone(), limit);
         Some(cached)
     }
+}
 
-    fn inline_drafts_for_item(&self, item_id: u64) -> Vec<&InlineQuoteDraft> {
+pub(super) struct RenderableInlineDraft {
+    pub(super) id: u64,
+    pub(super) selected_range: Range<usize>,
+    pub(super) selected_text: String,
+    pub(super) input: gpui::Entity<crate::text_input::PromptInput>,
+    pub(super) owner_chat: Option<gpui::WeakEntity<ChatView>>,
+}
+
+impl ChatView {
+    pub(super) fn inline_drafts_for_item(
+        &self,
+        item_id: u64,
+        cx: &gpui::App,
+    ) -> Vec<RenderableInlineDraft> {
+        if let Some(ref role) = self.subagent_role {
+            let Some(root) = role.root_chat.upgrade() else {
+                return Vec::new();
+            };
+            let root_weak = role.root_chat.clone();
+            return root
+                .read(cx)
+                .queue
+                .inline_quote_drafts
+                .iter()
+                .filter(|d| {
+                    d.subagent.as_ref().is_some_and(|sub| {
+                        !sub.detached
+                            && sub.subagent_session_id == role.session_id
+                            && sub.child_item_id == item_id
+                    })
+                })
+                .map(|d| RenderableInlineDraft {
+                    id: d.id,
+                    selected_range: d.selected_range.clone(),
+                    selected_text: d.selected_text.clone(),
+                    input: d.input.clone(),
+                    owner_chat: Some(root_weak.clone()),
+                })
+                .collect();
+        }
         if self.queue.inline_quote_drafts.is_empty() {
             return Vec::new();
         }
@@ -653,7 +703,15 @@ impl ChatView {
                 d.multibuffer.is_none()
                     && d.terminal.is_none()
                     && d.markdown.is_none()
+                    && d.subagent.is_none()
                     && d.item_id == item_id
+            })
+            .map(|d| RenderableInlineDraft {
+                id: d.id,
+                selected_range: d.selected_range.clone(),
+                selected_text: d.selected_text.clone(),
+                input: d.input.clone(),
+                owner_chat: None,
             })
             .collect()
     }
@@ -674,7 +732,7 @@ impl ChatView {
             highlights: base_hl,
             links,
         } = content;
-        let drafts = self.inline_drafts_for_item(item_id);
+        let drafts = self.inline_drafts_for_item(item_id, cx);
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
 
         if drafts.is_empty() {
@@ -735,7 +793,7 @@ impl ChatView {
             }
 
             for draft_id in seg.draft_ids_after {
-                if let Some(draft) = drafts.iter().copied().find(|d| d.id == draft_id) {
+                if let Some(draft) = drafts.iter().find(|d| d.id == draft_id) {
                     children.push(self.render_inline_quote_composer(draft, cx));
                 }
             }
@@ -1004,7 +1062,7 @@ impl ChatView {
             highlights: base_hl,
         } = self.cached_code_render(item);
         let raw_for_copy = raw.clone();
-        let drafts = self.inline_drafts_for_item(item.id);
+        let drafts = self.inline_drafts_for_item(item.id, cx);
         let quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
@@ -1106,7 +1164,7 @@ impl ChatView {
             .child(code_card)
             .children(
                 drafts
-                    .into_iter()
+                    .iter()
                     .map(|draft| self.render_inline_quote_composer(draft, cx)),
             )
             .into_any_element()
@@ -1142,7 +1200,7 @@ impl ChatView {
         }
 
         let t = &self.theme;
-        let drafts = self.inline_drafts_for_item(item.id);
+        let drafts = self.inline_drafts_for_item(item.id, cx);
         let search_results = self.active_search_results();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, table.plain_text.len()));
 
@@ -1306,7 +1364,7 @@ impl ChatView {
             .child(table_card)
             .children(
                 drafts
-                    .into_iter()
+                    .iter()
                     .map(|draft| self.render_inline_quote_composer(draft, cx)),
             )
             .into_any_element()

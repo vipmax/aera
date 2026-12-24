@@ -1077,7 +1077,7 @@ impl ChatSessionModel {
 
     pub fn apply_acp_notification(&mut self, notif: SessionNotification) -> Vec<ListOp> {
         let mut ops = Vec::new();
-        let notif_sid = notif.session_id.0.as_ref().to_string();
+        let notif_session_id = notif.session_id;
         match notif.update {
             SessionUpdate::UserMessageChunk(chunk) => {
                 if self.try_push_content_block_image(AuthorRole::User, &chunk.content, &mut ops) {
@@ -1527,8 +1527,12 @@ impl ChatSessionModel {
                 });
             }
             SessionUpdate::ConfigOptionUpdate(cfg) => {
-                self.config_options =
-                    crate::acp_client::convert_acp_config_options(&cfg.config_options);
+                // Historical config_option_update during session/load replay must not
+                // overwrite confirmed live configuration returned by the session response.
+                if !self.is_replaying {
+                    self.config_options =
+                        crate::acp_client::convert_acp_config_options(&cfg.config_options);
+                }
             }
             SessionUpdate::SessionInfoUpdate(info) => match info.title {
                 MaybeUndefined::Undefined => {}
@@ -1539,7 +1543,7 @@ impl ChatSessionModel {
                 }
             },
             SessionUpdate::SessionMessage(msg) => {
-                self.apply_session_message_update(msg, &notif_sid, &mut ops);
+                self.apply_session_message_update(msg, notif_session_id.0.as_ref(), &mut ops);
             }
             SessionUpdate::SessionMessageChunk(chunk) => {
                 self.apply_session_message_chunk_update(&chunk, &mut ops);
@@ -1549,44 +1553,116 @@ impl ChatSessionModel {
         ops
     }
 
+    fn find_session_message_idx(&self, message_id: &str) -> Option<usize> {
+        if let Some(&idx) = self.session_message_index_by_id.get(message_id)
+            && self.items.get(idx).is_some_and(|item| {
+                item.as_session_message()
+                    .is_some_and(|existing| existing.message_id == message_id)
+            })
+        {
+            return Some(idx);
+        }
+        self.items.iter().rposition(|item| {
+            item.as_session_message()
+                .is_some_and(|existing| existing.message_id == message_id)
+        })
+    }
+
+    fn find_subagent_card_idx(&self, session_id: &str) -> Option<usize> {
+        if let Some(&idx) = self.subagent_card_index_by_id.get(session_id)
+            && self.items.get(idx).is_some_and(|item| {
+                item.as_subagent_card()
+                    .is_some_and(|existing| existing.session_id == session_id)
+            })
+        {
+            return Some(idx);
+        }
+        self.items.iter().rposition(|item| {
+            item.as_subagent_card()
+                .is_some_and(|existing| existing.session_id == session_id)
+        })
+    }
+
+    fn insert_pending_session_message(&mut self, message_id: String, block: SessionMessageBlock) {
+        const MAX_PENDING_SESSION_MESSAGES: usize = 256;
+        if !self.pending_session_messages.contains_key(&message_id)
+            && self.pending_session_messages.len() >= MAX_PENDING_SESSION_MESSAGES
+            && let Some(evict_key) = self.pending_session_messages.keys().next().cloned()
+        {
+            self.pending_session_messages.remove(&evict_key);
+        }
+        self.pending_session_messages.insert(message_id, block);
+    }
+
     fn apply_session_message_update(
         &mut self,
         msg: SessionMessage,
         enclosing_session_id: &str,
         ops: &mut Vec<ListOp>,
     ) {
-        let message_id = msg.message_id.0.to_string();
-        if let Some(idx) = self.items.iter().position(|item| {
-            item.as_session_message()
-                .is_some_and(|existing| existing.message_id == message_id)
-        }) {
-            if let Some(existing) = self.items[idx].as_session_message_mut() {
+        let message_id_str = msg.message_id.0.as_ref();
+        if let Some(idx) = self.find_session_message_idx(message_id_str) {
+            let became_empty = if let Some(existing) = self.items[idx].as_session_message_mut() {
                 patch_session_message_fields(existing, msg, enclosing_session_id);
+                existing.markdown.trim().is_empty()
+            } else {
+                false
+            };
+            if became_empty {
+                let removed = self.items.remove(idx);
+                if let BlockPayload::SessionMessage(block) = removed.payload {
+                    let mid = block.message_id.clone();
+                    self.insert_pending_session_message(mid, *block);
+                }
+                self.shift_cached_indices_after_splice(idx, 1, 0);
+                if idx < self.items.len() {
+                    self.recompute_turn_boundaries_around(idx..=idx);
+                } else if !self.items.is_empty() {
+                    let last = self.items.len() - 1;
+                    self.recompute_turn_boundaries_around(last..=last);
+                }
+                self.rebuild_tool_and_group_indices();
+                ops.push(ListOp::Splice {
+                    range: idx..idx + 1,
+                    count: 0,
+                });
+                if idx > 0 {
+                    ops.push(ListOp::Remeasure((idx - 1)..idx));
+                }
+                if idx < self.items.len() {
+                    ops.push(ListOp::Remeasure(idx..idx + 1));
+                }
+            } else {
                 ops.push(ListOp::Remeasure(idx..idx + 1));
             }
             return;
         }
 
-        self.finish_active_thought(ops);
-        self.begin_turn(AuthorRole::Agent, ops);
-        self.clear_active_tool_group(Some(ops));
-        self.reset_active_message_state();
-
-        let mut block = SessionMessageBlock {
-            message_id,
-            sender_session_id: None,
-            recipient_session_id: None,
-            sender_message_id: None,
-            recipient_message_id: None,
-            sender_label: None,
-            recipient_label: None,
-            is_outgoing: false,
-            markdown: String::new(),
-        };
+        let message_id = message_id_str.to_string();
+        let mut block = self
+            .pending_session_messages
+            .remove(&message_id)
+            .unwrap_or_else(|| SessionMessageBlock {
+                message_id: message_id.clone(),
+                sender_session_id: None,
+                recipient_session_id: None,
+                sender_message_id: None,
+                recipient_message_id: None,
+                sender_label: None,
+                recipient_label: None,
+                is_outgoing: false,
+                markdown: String::new(),
+            });
         patch_session_message_fields(&mut block, msg, enclosing_session_id);
-        let id = self.alloc_id();
-        let item = ChatBlockItem::session_message(id, self.current_turn_id, block);
-        self.push_block(item, ops);
+        // Keep metadata-only / opaque (e.g. encrypted Codex) messages out of the
+        // visible transcript until non-empty content arrives, so they neither
+        // render empty cards nor split active tool groups.
+        if block.markdown.trim().is_empty() {
+            self.insert_pending_session_message(message_id, block);
+            return;
+        }
+
+        self.push_visible_session_message(block, ops);
     }
 
     fn apply_session_message_chunk_update(
@@ -1594,51 +1670,68 @@ impl ChatSessionModel {
         chunk: &SessionMessageChunk,
         ops: &mut Vec<ListOp>,
     ) {
-        let message_id = chunk.message_id.0.to_string();
+        let message_id_str = chunk.message_id.0.as_ref();
+        if let Some(idx) = self.find_session_message_idx(message_id_str) {
+            if let Some(existing) = self.items[idx].as_session_message_mut() {
+                let prev_len = existing.markdown.len();
+                push_text_from_block(&chunk.content, &mut existing.markdown);
+                if existing.markdown.len() > prev_len {
+                    ops.push(ListOp::Remeasure(idx..idx + 1));
+                }
+            }
+            return;
+        }
+
         let mut piece = String::new();
         push_text_from_block(&chunk.content, &mut piece);
         if piece.is_empty() {
             return;
         }
-        if let Some(idx) = self.items.iter().position(|item| {
-            item.as_session_message()
-                .is_some_and(|existing| existing.message_id == message_id)
-        }) {
-            if let Some(existing) = self.items[idx].as_session_message_mut() {
-                existing.markdown.push_str(&piece);
-                ops.push(ListOp::Remeasure(idx..idx + 1));
-            }
+
+        let message_id = message_id_str.to_string();
+        let mut block = self
+            .pending_session_messages
+            .remove(&message_id)
+            .unwrap_or_else(|| SessionMessageBlock {
+                message_id: message_id.clone(),
+                sender_session_id: None,
+                recipient_session_id: None,
+                sender_message_id: None,
+                recipient_message_id: None,
+                sender_label: None,
+                recipient_label: None,
+                is_outgoing: false,
+                markdown: String::new(),
+            });
+        block.markdown.push_str(&piece);
+        if block.markdown.trim().is_empty() {
+            self.insert_pending_session_message(message_id, block);
             return;
         }
 
+        self.push_visible_session_message(block, ops);
+    }
+
+    fn push_visible_session_message(&mut self, block: SessionMessageBlock, ops: &mut Vec<ListOp>) {
         self.finish_active_thought(ops);
         self.begin_turn(AuthorRole::Agent, ops);
         self.clear_active_tool_group(Some(ops));
         self.reset_active_message_state();
 
-        let block = SessionMessageBlock {
-            message_id,
-            sender_session_id: None,
-            recipient_session_id: None,
-            sender_message_id: None,
-            recipient_message_id: None,
-            sender_label: None,
-            recipient_label: None,
-            is_outgoing: false,
-            markdown: piece,
-        };
         let id = self.alloc_id();
+        let message_id = block.message_id.clone();
         let item = ChatBlockItem::session_message(id, self.current_turn_id, block);
         self.push_block(item, ops);
+        if !message_id.is_empty() {
+            self.session_message_index_by_id
+                .insert(message_id, self.items.len() - 1);
+        }
     }
 
     /// Inserts or updates the in-stream [`SubagentCardBlock`] for `card.session_id`.
     pub fn upsert_subagent_card(&mut self, card: SubagentCardBlock) -> Vec<ListOp> {
         let mut ops = Vec::new();
-        if let Some(idx) = self.items.iter().position(|item| {
-            item.as_subagent_card()
-                .is_some_and(|existing| existing.session_id == card.session_id)
-        }) {
+        if let Some(idx) = self.find_subagent_card_idx(&card.session_id) {
             if self.items[idx]
                 .as_subagent_card()
                 .is_some_and(|existing| *existing == card)
@@ -1658,8 +1751,13 @@ impl ChatSessionModel {
         self.reset_active_message_state();
 
         let id = self.alloc_id();
+        let session_id = card.session_id.clone();
         let item = ChatBlockItem::subagent_card(id, self.current_turn_id, card);
         self.push_block(item, &mut ops);
+        if !session_id.is_empty() {
+            self.subagent_card_index_by_id
+                .insert(session_id, self.items.len() - 1);
+        }
         ops
     }
 
@@ -1668,6 +1766,9 @@ impl ChatSessionModel {
         &mut self,
         resolve_label: impl Fn(&str) -> Option<String>,
     ) -> Vec<ListOp> {
+        if !self.has_session_messages() {
+            return Vec::new();
+        }
         let mut ops = Vec::new();
         for (idx, item) in self.items.iter_mut().enumerate() {
             let needs_update = item.as_session_message().is_some_and(|msg| {
@@ -1680,6 +1781,10 @@ impl ChatSessionModel {
                 msg.recipient_label = msg.recipient_session_id.as_deref().and_then(&resolve_label);
                 ops.push(ListOp::Remeasure(idx..idx + 1));
             }
+        }
+        for msg in self.pending_session_messages.values_mut() {
+            msg.sender_label = msg.sender_session_id.as_deref().and_then(&resolve_label);
+            msg.recipient_label = msg.recipient_session_id.as_deref().and_then(&resolve_label);
         }
         ops
     }

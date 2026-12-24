@@ -48,10 +48,11 @@ use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp, ToolBadge};
 use crate::quote::{
     InlineQuoteDraft, MarkdownInlineQuoteRequest, MarkdownQuoteCallbacks, MarkdownQuoteTarget,
     MultibufferQuoteTarget, OpenedMarkdownInlineQuote, OpenedTerminalInlineQuote,
-    RenderMarkdownInlineQuoteSlotFn, RenderTerminalInlineQuoteSlotFn, TerminalInlineQuoteRequest,
-    TerminalQuoteCallbacks, TerminalQuoteTarget, extract_context_for_selection,
-    format_code_location, format_code_location_range, format_code_quote_prompt,
-    format_inline_quote_prompt, format_terminal_quote_prompt, terminal_source_label,
+    RenderMarkdownInlineQuoteSlotFn, RenderTerminalInlineQuoteSlotFn, SubagentQuoteTarget,
+    TerminalInlineQuoteRequest, TerminalQuoteCallbacks, TerminalQuoteTarget,
+    extract_context_for_selection, format_code_location, format_code_location_range,
+    format_code_quote_prompt, format_inline_quote_prompt, format_subagent_quote_prompt,
+    format_terminal_quote_prompt, terminal_source_label,
 };
 use crate::selection::{
     ChatSelection, HighlightRun, RenderedTextBlock, ShapedTextCache, SharedHighlights, SharedLinks,
@@ -572,6 +573,8 @@ pub(crate) struct ChatRenderCache {
     pub(crate) text: RefCell<BoundedBlockCache<CachedTextBlock>>,
     pub(crate) code: RefCell<BoundedBlockCache<CachedCodeBlock>>,
     pub(crate) table: RefCell<BoundedBlockCache<Rc<CachedTableBlock>>>,
+    pub(crate) session_messages:
+        RefCell<BoundedBlockCache<Rc<crate::blocks_ui::CachedSessionMessage>>>,
     pub(crate) table_scrolls: RefCell<HashMap<u64, TableScrollEntry>>,
     pub(crate) mermaid: RefCell<aera_mermaid::MermaidCache>,
     pub(crate) mermaid_states: RefCell<HashMap<u64, crate::blocks_ui::MermaidBlockViewState>>,
@@ -617,6 +620,7 @@ impl ChatRenderCache {
         self.text.borrow_mut().clear();
         self.code.borrow_mut().clear();
         self.table.borrow_mut().clear();
+        self.session_messages.borrow_mut().clear();
         self.table_scrolls.borrow_mut().clear();
         self.mermaid.borrow_mut().clear(cx);
         self.inline_images.borrow_mut().clear(Some(cx));
@@ -826,6 +830,7 @@ use elicitation_ui::PendingElicitation;
 impl ChatView {
     pub fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
         self.notifications_enabled = !self.notifications_enabled;
+        self.propagate_notifications_to_subagents(self.notifications_enabled, cx);
         cx.notify();
     }
 
@@ -977,6 +982,7 @@ impl ChatView {
                         if view.avatars.user_avatar.is_none() {
                             view.avatars.user_avatar = Some(img);
                             view.avatars.user_avatar_bytes = Some(bytes);
+                            view.propagate_avatars_to_subagents(cx);
                             cx.notify();
                         }
                     });
@@ -1006,6 +1012,7 @@ impl ChatView {
                         {
                             view.avatars.agent_avatar = Some(img);
                             view.avatars.agent_avatar_bytes = Some(bytes);
+                            view.propagate_avatars_to_subagents(cx);
                             cx.notify();
                         }
                     });
@@ -1468,6 +1475,7 @@ impl ChatView {
             self.render_cache.text.borrow_mut().clear();
             self.render_cache.code.borrow_mut().clear();
             self.render_cache.table.borrow_mut().clear();
+            self.render_cache.session_messages.borrow_mut().clear();
         }
         self.render_cache.tool_headers.borrow_mut().clear();
         self.render_cache.badge_labels.borrow_mut().clear();
@@ -1684,6 +1692,7 @@ impl ChatView {
                 text: RefCell::new(BoundedBlockCache::new()),
                 code: RefCell::new(BoundedBlockCache::new()),
                 table: RefCell::new(BoundedBlockCache::new()),
+                session_messages: RefCell::new(BoundedBlockCache::new()),
                 table_scrolls: RefCell::new(HashMap::new()),
                 mermaid: RefCell::new(aera_mermaid::MermaidCache::new()),
                 mermaid_states: RefCell::new(HashMap::new()),
@@ -2094,6 +2103,9 @@ impl Render for ChatView {
             }))
             .on_drop(
                 cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    if this.is_subagent() {
+                        return;
+                    }
                     this.input_state.update(cx, |input, cx| {
                         input.insert_image_paths(paths, window, cx);
                     });
@@ -2149,9 +2161,6 @@ impl Render for ChatView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .when_some(self.subagent_role.as_ref(), |d, role| {
-                        d.child(self.render_subagent_top_bar(role, cx))
-                    })
                     .when_some(top_banner_el, gpui::ParentElement::child)
                     .child(viewport_body),
             )

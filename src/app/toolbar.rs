@@ -771,8 +771,10 @@ impl AeraApp {
                 && let Some(agent_panel) = &self.slots[id.index()].agent
             {
                 let agent = agent_panel.read(cx);
+                let viewing_subagent = agent.is_viewing_subagent(cx);
                 panel = panel
                     .hide_icon(true)
+                    .hide_title(viewing_subagent)
                     .body(agent_panel.clone())
                     .with_back(agent.is_in_session());
                 if let Some(title) = agent.active_agent_title(cx) {

@@ -72,6 +72,15 @@ fn clone_item_for_persistence(item: &ChatBlockItem) -> ChatBlockItem {
                 zoom: img.zoom,
             }))
         }
+        BlockPayload::SubagentCard(card) => {
+            let mut normalized = card.as_ref().clone();
+            normalized.can_cancel = false;
+            normalized.has_pending_approval = false;
+            if normalized.state.is_active() {
+                normalized.state = super::SubagentWorkState::Unconfirmed;
+            }
+            BlockPayload::SubagentCard(Box::new(normalized))
+        }
         other => other.clone(),
     };
     ChatBlockItem {
@@ -155,13 +164,30 @@ impl ChatSessionModel {
         Option<super::PersistedComposerDraft>,
         Vec<super::PersistedSubagentSession>,
     ) {
-        let Some(mut session) = PersistedChatSession::from_json(json) else {
+        let Some(session) = PersistedChatSession::from_json(json) else {
             return (ListOp::Reset(self.items.len()), None, Vec::new());
         };
+        self.restore_persisted_session(session)
+    }
+
+    pub(crate) fn restore_persisted_session(
+        &mut self,
+        mut session: PersistedChatSession,
+    ) -> (
+        ListOp,
+        Option<super::PersistedComposerDraft>,
+        Vec<super::PersistedSubagentSession>,
+    ) {
         let composer_draft = session.composer_draft.take().filter(|d| !d.is_empty());
         let subagents = std::mem::take(&mut session.subagents);
         session.items.retain_mut(|item| {
             if item.is_loading() {
+                return false;
+            }
+            if item
+                .as_session_message()
+                .is_some_and(|msg| msg.markdown.trim().is_empty())
+            {
                 return false;
             }
             if item.author == AuthorRole::User
@@ -251,10 +277,18 @@ impl ChatSessionModel {
                         diff.backfill_line_counts();
                     }
                 }
+                BlockPayload::SubagentCard(card) => {
+                    card.can_cancel = false;
+                    card.has_pending_approval = false;
+                    if card.state.is_active() {
+                        card.state = super::SubagentWorkState::Unconfirmed;
+                    }
+                }
                 _ => {}
             }
         }
         self.items = session.items;
+        self.pending_session_messages.clear();
         self.collapsed_groups = session.collapsed_groups;
         self.checkpoints = session.checkpoints;
         self.turn_timestamps = session.turn_timestamps;

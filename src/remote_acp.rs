@@ -916,7 +916,7 @@ async fn drive_remote_acp(
                                 if let Ok(lifecycle) = serde_json::from_slice::<AcpLifecyclePayload>(&payload) {
                                     match lifecycle {
                                         AcpLifecyclePayload::Connected {
-                                            acp_session_id: _,
+                                            acp_session_id: wire_acp_sid,
                                             agent_name,
                                             config_options,
                                         } => {
@@ -926,6 +926,13 @@ async fn drive_remote_acp(
                                                 has_explicit_agent_name = true;
                                             }
                                             cached_config_options.clone_from(&converted);
+                                            if !wire_acp_sid.is_empty() {
+                                                let _ = event_tx
+                                                    .send(AcpEvent::RootSessionAlias(acp_session_id(
+                                                        wire_acp_sid,
+                                                    )))
+                                                    .await;
+                                            }
                                             emitted_connected = true;
                                             let _ = event_tx
                                                 .send(AcpEvent::Connected {
@@ -1150,6 +1157,16 @@ async fn drive_remote_acp(
                                     serde_json::from_slice::<ReplayCompletePayload>(&payload)
                                 {
                                     replay_is_streaming = replay.is_streaming;
+                                    if let Some(wire_acp_sid) = replay
+                                        .acp_session_id
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let _ = event_tx
+                                            .send(AcpEvent::RootSessionAlias(acp_session_id(
+                                                wire_acp_sid,
+                                            )))
+                                            .await;
+                                    }
                                     if !has_explicit_agent_name
                                         && let Some(name) = replay.agent_name
                                     {
@@ -1223,20 +1240,29 @@ async fn drive_remote_acp(
                         break;
                     }
                     Ok(AcpCommand::Cancel) => {
-                        let _ = client
-                            .call(RpcRequest::SessionCancel {
-                                session_id: remote_session_id.clone(),
-                                target_session_id: None,
-                            })
-                            .await;
+                        let c = Arc::clone(&client);
+                        let sid = remote_session_id.clone();
+                        tokio::spawn(async move {
+                            let _ = c
+                                .call(RpcRequest::SessionCancel {
+                                    session_id: sid,
+                                    target_session_id: None,
+                                })
+                                .await;
+                        });
                     }
                     Ok(AcpCommand::CancelSession(target_sid)) => {
-                        let _ = client
-                            .call(RpcRequest::SessionCancel {
-                                session_id: remote_session_id.clone(),
-                                target_session_id: Some(target_sid.0.to_string()),
-                            })
-                            .await;
+                        let c = Arc::clone(&client);
+                        let sid = remote_session_id.clone();
+                        let target = target_sid.0.to_string();
+                        tokio::spawn(async move {
+                            let _ = c
+                                .call(RpcRequest::SessionCancel {
+                                    session_id: sid,
+                                    target_session_id: Some(target),
+                                })
+                                .await;
+                        });
                     }
                     Ok(AcpCommand::Authenticate { method_id }) => {
                         if let Err(err) = client

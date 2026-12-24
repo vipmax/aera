@@ -2020,6 +2020,33 @@ pub(crate) fn table_plain_text(markdown: &str, allow_incomplete_links: bool) -> 
     }
 }
 
+pub(crate) fn session_message_plain_text(markdown: &str) -> String {
+    let blocks = crate::markdown::split_markdown_blocks(markdown);
+    let mut out = String::new();
+    for block in blocks {
+        let piece: std::borrow::Cow<'_, str> = match block.kind {
+            crate::markdown::ParsedBlockKind::Heading
+            | crate::markdown::ParsedBlockKind::Paragraph
+            | crate::markdown::ParsedBlockKind::ListItem
+            | crate::markdown::ParsedBlockKind::Table
+            | crate::markdown::ParsedBlockKind::Quote => {
+                parse_markdown_inline_plain(&block.markdown, false)
+            }
+            crate::markdown::ParsedBlockKind::Code => std::borrow::Cow::Owned(block.raw_text),
+            crate::markdown::ParsedBlockKind::Image { alt, url } => {
+                let label = if alt.trim().is_empty() { url } else { alt };
+                std::borrow::Cow::Owned(label)
+            }
+            crate::markdown::ParsedBlockKind::ThematicBreak => continue,
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(piece.as_ref());
+    }
+    out
+}
+
 pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
     match item.kind() {
         BlockKind::Text | BlockKind::Heading | BlockKind::ListItem => {
@@ -2034,6 +2061,10 @@ pub fn plain_text_for_item(item: &ChatBlockItem) -> Option<String> {
         }
         BlockKind::Code => Some(item.raw_text().to_string()),
         BlockKind::Table => Some(table_plain_text(item.markdown(), false)),
+        BlockKind::SessionMessage => item
+            .as_session_message()
+            .filter(|m| !m.markdown.trim().is_empty())
+            .map(|m| session_message_plain_text(&m.markdown)),
         _ => None,
     }
 }

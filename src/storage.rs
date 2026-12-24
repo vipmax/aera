@@ -103,7 +103,8 @@ impl Database {
                 last_seq       INTEGER NOT NULL DEFAULT 0,
                 role_id        TEXT,
                 role_name      TEXT,
-                custom_title   TEXT
+                custom_title   TEXT,
+                subagents_json TEXT
             );
             CREATE TABLE IF NOT EXISTS agent_session_images (
                 hash      TEXT PRIMARY KEY,
@@ -1789,15 +1790,22 @@ fn decode_session_json(items_json: String, data_type: &str, data: Option<&[u8]>)
     }
 }
 
-fn extract_items_search_text(session: &PersistedChatSession) -> String {
-    let mut out = String::new();
+fn append_session_search_text(session: &PersistedChatSession, out: &mut String) {
     for item in session
         .items
         .iter()
         .chain(session.collapsed_groups.values().flatten())
     {
-        item.append_search_text(&mut out);
+        item.append_search_text(out);
     }
+    for sub in &session.subagents {
+        append_session_search_text(&sub.session, out);
+    }
+}
+
+fn extract_items_search_text(session: &PersistedChatSession) -> String {
+    let mut out = String::new();
+    append_session_search_text(session, &mut out);
     out
 }
 
@@ -1816,29 +1824,25 @@ fn prepare_session_payload(conn: &Connection, items_json: &str) -> Result<Prepar
     prepare_session_payload_from_session(conn, session, Vec::new())
 }
 
-fn prepare_session_payload_from_session(
-    conn: &Connection,
-    mut session: PersistedChatSession,
-    precomputed_tool_blobs: Vec<PreparedToolBlob>,
-) -> Result<PreparedSessionPayload> {
-    let mut search_text = extract_items_search_text(&session);
-    let precomputed_by_hash: HashMap<String, String> = precomputed_tool_blobs
-        .into_iter()
-        .map(|blob| (blob.hash, blob.json))
-        .collect();
-    let mut seen_image_blobs = HashSet::new();
-    let mut image_refs = HashSet::new();
-    let mut images = Vec::new();
-    let mut seen_tool_blobs = HashSet::new();
-    let mut indexed_precomputed_blobs = HashSet::new();
-    let mut tool_blob_refs = HashSet::new();
-    let mut tool_blobs = Vec::new();
-    let mut offloaded_blob_hashes = HashSet::new();
-    let mut image_exists_stmt =
-        conn.prepare_cached("SELECT 1 FROM agent_session_images WHERE hash = ?1")?;
-    let mut tool_blob_exists_stmt =
-        conn.prepare_cached("SELECT 1 FROM agent_session_tool_blobs WHERE hash = ?1")?;
+struct PayloadExtractionState<'a> {
+    search_text: &'a mut String,
+    precomputed_by_hash: &'a HashMap<String, String>,
+    seen_image_blobs: HashSet<String>,
+    image_refs: HashSet<String>,
+    images: Vec<(String, String, Vec<u8>)>,
+    seen_tool_blobs: HashSet<String>,
+    indexed_precomputed_blobs: HashSet<String>,
+    tool_blob_refs: HashSet<String>,
+    tool_blobs: Vec<(String, Vec<u8>, String)>,
+    offloaded_blob_hashes: HashSet<String>,
+}
 
+fn extract_session_blobs_recursive(
+    session: &mut PersistedChatSession,
+    image_exists_stmt: &mut rusqlite::CachedStatement<'_>,
+    tool_blob_exists_stmt: &mut rusqlite::CachedStatement<'_>,
+    st: &mut PayloadExtractionState<'_>,
+) -> Result<()> {
     for item in session
         .items
         .iter_mut()
@@ -1849,11 +1853,11 @@ fn prepare_session_payload_from_session(
         {
             if let Some(ref hash) = persisted.hash
                 && !hash.is_empty()
-                && (image_refs.contains(hash.as_str())
+                && (st.image_refs.contains(hash.as_str())
                     || image_exists_stmt.exists(params![hash])?)
             {
-                if !image_refs.contains(hash.as_str()) {
-                    image_refs.insert(hash.clone());
+                if !st.image_refs.contains(hash.as_str()) {
+                    st.image_refs.insert(hash.clone());
                 }
                 persisted.data.clear();
             } else if let Some(raw_bytes) = img
@@ -1867,16 +1871,16 @@ fn prepare_session_payload_from_session(
                     .clone()
                     .filter(|h| !h.is_empty())
                     .unwrap_or_else(|| sha256_hex(raw_bytes));
-                if !seen_image_blobs.contains(hash.as_str()) {
-                    seen_image_blobs.insert(hash.clone());
-                    images.push((
+                if !st.seen_image_blobs.contains(hash.as_str()) {
+                    st.seen_image_blobs.insert(hash.clone());
+                    st.images.push((
                         hash.clone(),
                         persisted.mime_type.clone(),
                         raw_bytes.to_vec(),
                     ));
                 }
-                if !image_refs.contains(hash.as_str()) {
-                    image_refs.insert(hash.clone());
+                if !st.image_refs.contains(hash.as_str()) {
+                    st.image_refs.insert(hash.clone());
                 }
                 persisted.hash = Some(hash);
                 persisted.data.clear();
@@ -1885,84 +1889,86 @@ fn prepare_session_payload_from_session(
                 && !raw_bytes.is_empty()
             {
                 let hash = sha256_hex(&raw_bytes);
-                if !seen_image_blobs.contains(hash.as_str()) {
-                    seen_image_blobs.insert(hash.clone());
-                    images.push((hash.clone(), persisted.mime_type.clone(), raw_bytes));
+                if !st.seen_image_blobs.contains(hash.as_str()) {
+                    st.seen_image_blobs.insert(hash.clone());
+                    st.images
+                        .push((hash.clone(), persisted.mime_type.clone(), raw_bytes));
                 }
-                if !image_refs.contains(hash.as_str()) {
-                    image_refs.insert(hash.clone());
+                if !st.image_refs.contains(hash.as_str()) {
+                    st.image_refs.insert(hash.clone());
                 }
                 persisted.hash = Some(hash);
                 persisted.data.clear();
             } else if let Some(ref hash) = persisted.hash
                 && !hash.is_empty()
-                && !image_refs.contains(hash.as_str())
+                && !st.image_refs.contains(hash.as_str())
             {
-                image_refs.insert(hash.clone());
+                st.image_refs.insert(hash.clone());
             }
         } else if let Some(tool) = item.as_tool_call_mut()
             && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
         {
             if tool.has_loaded_body() {
                 if let Some(ref hash) = tool.body_blob
-                    && (seen_tool_blobs.contains(hash.as_str())
+                    && (st.seen_tool_blobs.contains(hash.as_str())
                         || tool_blob_exists_stmt.exists(params![hash])?)
                 {
-                    if !tool_blob_refs.contains(hash.as_str()) {
-                        tool_blob_refs.insert(hash.clone());
+                    if !st.tool_blob_refs.contains(hash.as_str()) {
+                        st.tool_blob_refs.insert(hash.clone());
                     }
                     tool.evict_body();
                 } else if let Some(ref hash) = tool.body_blob
-                    && let Some(json) = precomputed_by_hash.get(hash.as_str())
+                    && let Some(json) = st.precomputed_by_hash.get(hash.as_str())
                 {
-                    if !seen_tool_blobs.contains(hash.as_str()) {
+                    if !st.seen_tool_blobs.contains(hash.as_str()) {
                         let compressed = compress_gzip(json.as_bytes())?;
                         let detail_text = tool.detail.trim().to_string();
-                        seen_tool_blobs.insert(hash.clone());
-                        tool_blobs.push((hash.clone(), compressed, detail_text));
+                        st.seen_tool_blobs.insert(hash.clone());
+                        st.tool_blobs.push((hash.clone(), compressed, detail_text));
                     }
-                    if !tool_blob_refs.contains(hash.as_str()) {
-                        tool_blob_refs.insert(hash.clone());
+                    if !st.tool_blob_refs.contains(hash.as_str()) {
+                        st.tool_blob_refs.insert(hash.clone());
                     }
                     tool.evict_body();
                 } else if let Some(prepared) = compact_and_extract_tool_blob(tool) {
-                    if !seen_tool_blobs.contains(prepared.hash.as_str())
+                    if !st.seen_tool_blobs.contains(prepared.hash.as_str())
                         && !tool_blob_exists_stmt.exists(params![&prepared.hash])?
                     {
                         let compressed = compress_gzip(prepared.json.as_bytes())?;
                         let detail_text = tool.detail.trim().to_string();
-                        seen_tool_blobs.insert(prepared.hash.clone());
-                        tool_blobs.push((prepared.hash.clone(), compressed, detail_text));
+                        st.seen_tool_blobs.insert(prepared.hash.clone());
+                        st.tool_blobs
+                            .push((prepared.hash.clone(), compressed, detail_text));
                     }
-                    if !tool_blob_refs.contains(prepared.hash.as_str()) {
-                        tool_blob_refs.insert(prepared.hash);
+                    if !st.tool_blob_refs.contains(prepared.hash.as_str()) {
+                        st.tool_blob_refs.insert(prepared.hash);
                     }
                     tool.evict_body();
                 }
             } else if let Some(ref hash) = tool.body_blob {
-                if let Some(json) = precomputed_by_hash.get(hash.as_str()) {
-                    let detail_text = if indexed_precomputed_blobs.contains(hash.as_str()) {
+                if let Some(json) = st.precomputed_by_hash.get(hash.as_str()) {
+                    let detail_text = if st.indexed_precomputed_blobs.contains(hash.as_str()) {
                         None
                     } else {
                         let extracted = extract_detail_text_from_blob_json(json);
-                        append_trimmed_search_part(&mut search_text, &extracted);
-                        indexed_precomputed_blobs.insert(hash.clone());
+                        append_trimmed_search_part(st.search_text, &extracted);
+                        st.indexed_precomputed_blobs.insert(hash.clone());
                         Some(extracted)
                     };
-                    if !seen_tool_blobs.contains(hash.as_str())
+                    if !st.seen_tool_blobs.contains(hash.as_str())
                         && !tool_blob_exists_stmt.exists(params![hash])?
                     {
                         let compressed = compress_gzip(json.as_bytes())?;
                         let dt =
                             detail_text.unwrap_or_else(|| extract_detail_text_from_blob_json(json));
-                        seen_tool_blobs.insert(hash.clone());
-                        tool_blobs.push((hash.clone(), compressed, dt));
+                        st.seen_tool_blobs.insert(hash.clone());
+                        st.tool_blobs.push((hash.clone(), compressed, dt));
                     }
-                } else if !offloaded_blob_hashes.contains(hash.as_str()) {
-                    offloaded_blob_hashes.insert(hash.clone());
+                } else if !st.offloaded_blob_hashes.contains(hash.as_str()) {
+                    st.offloaded_blob_hashes.insert(hash.clone());
                 }
-                if !tool_blob_refs.contains(hash.as_str()) {
-                    tool_blob_refs.insert(hash.clone());
+                if !st.tool_blob_refs.contains(hash.as_str()) {
+                    st.tool_blob_refs.insert(hash.clone());
                 }
             }
         }
@@ -1973,11 +1979,11 @@ fn prepare_session_payload_from_session(
             let persisted = &mut draft_img.data;
             if let Some(ref hash) = persisted.hash
                 && !hash.is_empty()
-                && (image_refs.contains(hash.as_str())
+                && (st.image_refs.contains(hash.as_str())
                     || image_exists_stmt.exists(params![hash])?)
             {
-                if !image_refs.contains(hash.as_str()) {
-                    image_refs.insert(hash.clone());
+                if !st.image_refs.contains(hash.as_str()) {
+                    st.image_refs.insert(hash.clone());
                 }
                 persisted.data.clear();
             } else if let Some(raw_bytes) = draft_img
@@ -1991,16 +1997,16 @@ fn prepare_session_payload_from_session(
                     .clone()
                     .filter(|h| !h.is_empty())
                     .unwrap_or_else(|| sha256_hex(raw_bytes));
-                if !seen_image_blobs.contains(hash.as_str()) {
-                    seen_image_blobs.insert(hash.clone());
-                    images.push((
+                if !st.seen_image_blobs.contains(hash.as_str()) {
+                    st.seen_image_blobs.insert(hash.clone());
+                    st.images.push((
                         hash.clone(),
                         persisted.mime_type.clone(),
                         raw_bytes.to_vec(),
                     ));
                 }
-                if !image_refs.contains(hash.as_str()) {
-                    image_refs.insert(hash.clone());
+                if !st.image_refs.contains(hash.as_str()) {
+                    st.image_refs.insert(hash.clone());
                 }
                 persisted.hash = Some(hash);
                 persisted.data.clear();
@@ -2009,25 +2015,81 @@ fn prepare_session_payload_from_session(
                 && !raw_bytes.is_empty()
             {
                 let hash = sha256_hex(&raw_bytes);
-                if !seen_image_blobs.contains(hash.as_str()) {
-                    seen_image_blobs.insert(hash.clone());
-                    images.push((hash.clone(), persisted.mime_type.clone(), raw_bytes));
+                if !st.seen_image_blobs.contains(hash.as_str()) {
+                    st.seen_image_blobs.insert(hash.clone());
+                    st.images
+                        .push((hash.clone(), persisted.mime_type.clone(), raw_bytes));
                 }
-                if !image_refs.contains(hash.as_str()) {
-                    image_refs.insert(hash.clone());
+                if !st.image_refs.contains(hash.as_str()) {
+                    st.image_refs.insert(hash.clone());
                 }
                 persisted.hash = Some(hash);
                 persisted.data.clear();
             } else if let Some(ref hash) = persisted.hash
                 && !hash.is_empty()
-                && !image_refs.contains(hash.as_str())
+                && !st.image_refs.contains(hash.as_str())
             {
-                image_refs.insert(hash.clone());
+                st.image_refs.insert(hash.clone());
             }
         }
     }
 
+    for sub in &mut session.subagents {
+        extract_session_blobs_recursive(
+            &mut sub.session,
+            image_exists_stmt,
+            tool_blob_exists_stmt,
+            st,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn prepare_session_payload_from_session(
+    conn: &Connection,
+    mut session: PersistedChatSession,
+    precomputed_tool_blobs: Vec<PreparedToolBlob>,
+) -> Result<PreparedSessionPayload> {
+    let mut search_text = extract_items_search_text(&session);
+    let precomputed_by_hash: HashMap<String, String> = precomputed_tool_blobs
+        .into_iter()
+        .map(|blob| (blob.hash, blob.json))
+        .collect();
+    let mut image_exists_stmt =
+        conn.prepare_cached("SELECT 1 FROM agent_session_images WHERE hash = ?1")?;
+    let mut tool_blob_exists_stmt =
+        conn.prepare_cached("SELECT 1 FROM agent_session_tool_blobs WHERE hash = ?1")?;
+
+    let mut st = PayloadExtractionState {
+        search_text: &mut search_text,
+        precomputed_by_hash: &precomputed_by_hash,
+        seen_image_blobs: HashSet::new(),
+        image_refs: HashSet::new(),
+        images: Vec::new(),
+        seen_tool_blobs: HashSet::new(),
+        indexed_precomputed_blobs: HashSet::new(),
+        tool_blob_refs: HashSet::new(),
+        tool_blobs: Vec::new(),
+        offloaded_blob_hashes: HashSet::new(),
+    };
+
+    extract_session_blobs_recursive(
+        &mut session,
+        &mut image_exists_stmt,
+        &mut tool_blob_exists_stmt,
+        &mut st,
+    )?;
+
     let compressed_json = compress_json_gzip(&session)?;
+    let PayloadExtractionState {
+        images,
+        image_refs,
+        tool_blobs,
+        tool_blob_refs,
+        offloaded_blob_hashes,
+        ..
+    } = st;
 
     Ok(PreparedSessionPayload {
         compressed_json,
@@ -2040,17 +2102,12 @@ fn prepare_session_payload_from_session(
     })
 }
 
-fn rehydrate_session_images(conn: &Connection, json: String) -> Result<String> {
-    if !json.contains("\"hash\"") {
-        return Ok(json);
-    }
-    let Some(mut session) = PersistedChatSession::from_json(&json) else {
-        return Ok(json);
-    };
-    let mut cache: HashMap<String, Option<String>> = HashMap::new();
+fn rehydrate_session_images_recursive(
+    session: &mut PersistedChatSession,
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Result<bool> {
     let mut modified = false;
-    let mut stmt = conn.prepare_cached("SELECT data FROM agent_session_images WHERE hash = ?1")?;
-
     for item in session
         .items
         .iter_mut()
@@ -2107,6 +2164,26 @@ fn rehydrate_session_images(conn: &Connection, json: String) -> Result<String> {
             }
         }
     }
+
+    for sub in &mut session.subagents {
+        if rehydrate_session_images_recursive(&mut sub.session, stmt, cache)? {
+            modified = true;
+        }
+    }
+
+    Ok(modified)
+}
+
+fn rehydrate_session_images(conn: &Connection, json: String) -> Result<String> {
+    if !json.contains("\"hash\"") {
+        return Ok(json);
+    }
+    let Some(mut session) = PersistedChatSession::from_json(&json) else {
+        return Ok(json);
+    };
+    let mut cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut stmt = conn.prepare_cached("SELECT data FROM agent_session_images WHERE hash = ?1")?;
+    let modified = rehydrate_session_images_recursive(&mut session, &mut stmt, &mut cache)?;
 
     if modified {
         serde_json::to_string(&session)
@@ -3510,6 +3587,7 @@ mod tests {
                     depth: 0,
                     title: "Test investigator".to_string(),
                     description: Some("Runs tests".to_string()),
+                    model_label: Some("6 Luna".to_string()),
                     cwd: None,
                     state: aera_agent_chat::SubagentWorkState::Running,
                     can_cancel: true,
@@ -3524,6 +3602,7 @@ mod tests {
                     depth: 0,
                     title: "Failing worker".to_string(),
                     description: None,
+                    model_label: None,
                     cwd: Some("/tmp/repo/.worktrees/wt".to_string()),
                     state: aera_agent_chat::SubagentWorkState::Idle {
                         stop_reason: Some("error".to_string()),
@@ -3564,5 +3643,153 @@ mod tests {
             "persisted terminal error outcome should be preserved"
         );
         assert_eq!(loaded.subagents[1].state.error_message(), Some("Timeout"));
+    }
+
+    #[test]
+    fn subagent_inline_images_tool_blobs_and_search_text_roundtrip() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let png_bytes = vec![137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4];
+        let gpui_img = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::PNG,
+            png_bytes.clone(),
+        ));
+
+        let child_img_item = aera_agent_chat::ChatBlockItem::image(
+            2,
+            1,
+            aera_agent_chat::AuthorRole::Agent,
+            aera_agent_chat::ImageBlock {
+                image: Some(gpui_img),
+                size: Some((16, 16)),
+                // Matches `clone_item_for_persistence` which clears base64 when `img.image.is_some()`.
+                data: Some(aera_agent_chat::PersistedImage {
+                    data: String::new(),
+                    mime_type: "image/png".to_string(),
+                    hash: None,
+                }),
+                ..Default::default()
+            },
+        );
+
+        let mut child_tool = aera_agent_chat::ChatBlockItem::tool_call(
+            3,
+            1,
+            aera_agent_chat::ToolCallBlock {
+                tool_id: "sub-tool-1".into(),
+                badge: aera_agent_chat::ToolBadge::Run,
+                status: aera_agent_chat::ToolStatus::Completed,
+                title: "cargo test subagent_blob".into(),
+                detail: "unique_subagent_tool_output_marker_77".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        );
+        child_tool.expanded = false;
+
+        let child_text = aera_agent_chat::ChatBlockItem::text(
+            4,
+            1,
+            aera_agent_chat::AuthorRole::Agent,
+            aera_agent_chat::TextKind::Paragraph,
+            "Investigated unique_subagent_phrase_42 in worker".to_string(),
+            None,
+        );
+
+        let session = PersistedChatSession {
+            items: vec![aera_agent_chat::ChatBlockItem::text(
+                1,
+                1,
+                aera_agent_chat::AuthorRole::User,
+                aera_agent_chat::TextKind::Paragraph,
+                "Root prompt".to_string(),
+                None,
+            )],
+            subagents: vec![aera_agent_chat::PersistedSubagentSession {
+                session_id: "sub-img-1".to_string(),
+                parent_session_id: "parent-blob-1".to_string(),
+                title: Some("Worker".to_string()),
+                session_info_title: None,
+                description: None,
+                model_label: None,
+                cwd: None,
+                state: aera_agent_chat::SubagentWorkState::Idle {
+                    stop_reason: Some("end_turn".to_string()),
+                    error_code: None,
+                    error_message: None,
+                },
+                order: 0,
+                session: PersistedChatSession {
+                    items: vec![child_img_item, child_tool, child_text],
+                    ..PersistedChatSession::default()
+                },
+            }],
+            ..PersistedChatSession::default()
+        };
+
+        let meta = SavedAgentSession {
+            id: "parent-blob-1".to_string(),
+            agent_id: "claude".to_string(),
+            agent_name: "Claude".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/repo".to_string(),
+            title: "Root prompt".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 100,
+            updated_at: 200,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+            subagents: Vec::new(),
+        };
+
+        db.upsert_agent_session_with_payload(&meta, session)
+            .expect("upsert payload");
+
+        let loaded_json = db
+            .load_agent_session_items("parent-blob-1")
+            .expect("load items")
+            .expect("present");
+        let restored = PersistedChatSession::from_json(&loaded_json).expect("valid json");
+        assert_eq!(restored.subagents.len(), 1);
+        let sub_items = &restored.subagents[0].session.items;
+
+        let restored_img = sub_items[0].as_image().expect("image block");
+        let persisted_img = restored_img.data.as_ref().expect("persisted image data");
+        assert!(
+            persisted_img.hash.is_some(),
+            "subagent image must be deduplicated into agent_session_images"
+        );
+        assert_eq!(
+            aera_agent_chat::decode_base64(&persisted_img.data),
+            Some(png_bytes),
+            "subagent image bytes must be rehydrated on load"
+        );
+
+        let restored_tool = sub_items[1].as_tool_call().expect("tool block");
+        let blob_hash = restored_tool
+            .body_blob
+            .as_deref()
+            .expect("subagent tool body must be offloaded to tool_blobs");
+        assert!(
+            restored_tool.detail.is_empty(),
+            "offloaded subagent tool detail should be evicted from main JSON"
+        );
+        let blob_json = db
+            .load_agent_tool_blob(blob_hash)
+            .expect("load blob")
+            .expect("blob present");
+        assert!(blob_json.contains("unique_subagent_tool_output_marker_77"));
+
+        let snippets = db
+            .search_agent_session_snippets(&["/tmp/repo".to_string()], "unique_subagent_phrase_42")
+            .expect("search snippets");
+        assert_eq!(snippets.len(), 1);
+        assert_eq!(snippets[0].0, "parent-blob-1");
+        assert!(snippets[0].1.contains("unique_subagent_phrase_42"));
     }
 }

@@ -124,6 +124,15 @@ pub struct MarkdownQuoteTarget {
     pub callbacks: MarkdownQuoteCallbacks,
 }
 
+#[derive(Clone, Debug)]
+pub struct SubagentQuoteTarget {
+    pub child_chat: WeakEntity<crate::chat_view::ChatView>,
+    pub subagent_session_id: String,
+    pub subagent_title: String,
+    pub child_item_id: u64,
+    pub detached: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkdownInlineQuoteRequest {
     pub file_path: String,
@@ -171,6 +180,7 @@ pub struct InlineQuoteDraft {
     pub multibuffer: Option<MultibufferQuoteTarget>,
     pub terminal: Option<TerminalQuoteTarget>,
     pub markdown: Option<MarkdownQuoteTarget>,
+    pub subagent: Option<SubagentQuoteTarget>,
     #[allow(clippy::pub_underscore_fields)]
     pub _subscriptions: Vec<Subscription>,
 }
@@ -372,6 +382,22 @@ pub fn format_inline_quote_prompt(
         (true, _) => clean_user,
         (false, true) => quote_block,
         (false, false) => format!("{quote_block}\n\n{clean_user}"),
+    }
+}
+
+/// Formats an inline quote taken from a read-only subagent view for submission to the parent agent.
+pub fn format_subagent_quote_prompt(
+    subagent_title: &str,
+    context_text: &str,
+    selected_text: &str,
+    user_text: &str,
+) -> String {
+    let body = format_inline_quote_prompt(context_text, selected_text, user_text);
+    let title = subagent_title.trim();
+    if title.is_empty() || body.is_empty() {
+        body
+    } else {
+        format!("From subagent \"{title}\":\n{body}")
     }
 }
 

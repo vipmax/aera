@@ -1052,7 +1052,7 @@ impl AeraApp {
                 self.slots[id.index()]
                     .agent
                     .as_ref()
-                    .and_then(|panel| panel.read(cx).active_chat_view(cx))
+                    .and_then(|panel| panel.read(cx).root_chat_view(cx))
             })
     }
 
@@ -1254,7 +1254,7 @@ impl AeraApp {
     pub(super) fn handle_terminal_slots_removed(&mut self, ids: &[u64], cx: &mut Context<Self>) {
         let mut seen = Vec::new();
         for panel in self.slots.iter().filter_map(|s| s.agent.as_ref()) {
-            if let Some(chat) = panel.read(cx).active_chat_view(cx)
+            if let Some(chat) = panel.read(cx).root_chat_view(cx)
                 && !seen
                     .iter()
                     .any(|c: &Entity<aera_agent_chat::ChatView>| c == &chat)

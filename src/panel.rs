@@ -52,6 +52,7 @@ pub struct PanelView {
     header_extra: Option<AnyElement>,
     show_back: bool,
     show_icon: bool,
+    hide_title: bool,
     title_override: Option<SharedString>,
     focus_handle: Option<FocusHandle>,
 }
@@ -77,6 +78,7 @@ impl PanelView {
             header_extra: None,
             show_back: false,
             show_icon: true,
+            hide_title: false,
             title_override: None,
             focus_handle: None,
         }
@@ -108,6 +110,12 @@ impl PanelView {
     /// Hides the content icon next to the panel title.
     pub fn hide_icon(mut self, hide: bool) -> Self {
         self.show_icon = !hide;
+        self
+    }
+
+    /// Hides the panel title button so `header_extra` can own the header content.
+    pub fn hide_title(mut self, hide: bool) -> Self {
+        self.hide_title = hide;
         self
     }
 
@@ -197,63 +205,65 @@ impl PanelView {
             .when(!self.show_back && self.show_icon, |header| {
                 header.child(render_icon(content.icon(), 14.0, content.accent_color()))
             })
-            .child({
+            .when(!self.hide_title, |header| {
                 let hover_bg = theme.button_hover_bg();
                 let show_back = self.show_back;
                 let bounds_for_canvas = Rc::clone(&self.header_title_bounds);
                 let bounds_for_click = Rc::clone(&self.header_title_bounds);
                 let on_title_click = Rc::clone(&self.on_event);
-                div()
-                    .id(("panel-title", id.index()))
-                    .relative()
-                    .h(aera_ui::rem_px(22.))
-                    .when(show_back, |el| el.px(px(6.)))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.foreground)
-                    .flex_shrink_0()
-                    .when(show_back, |el| {
-                        el.cursor(CursorStyle::PointingHand)
-                            .hover(move |s| s.bg(hover_bg))
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| {
-                                        bounds_for_canvas.set(bounds);
-                                    },
-                                    |_, (), _, _| {},
+                header.child(
+                    div()
+                        .id(("panel-title", id.index()))
+                        .relative()
+                        .h(aera_ui::rem_px(22.))
+                        .when(show_back, |el| el.px(px(6.)))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.foreground)
+                        .flex_shrink_0()
+                        .when(show_back, |el| {
+                            el.cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(hover_bg))
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            bounds_for_canvas.set(bounds);
+                                        },
+                                        |_, (), _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
                                 )
-                                .absolute()
-                                .inset_0(),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |ev: &MouseDownEvent, window, cx| {
-                                    let b = bounds_for_click.get();
-                                    let anchor = if b.size.width > px(0.) {
-                                        Point::new(b.origin.x, b.bottom() + px(4.))
-                                    } else {
-                                        Point::new(ev.position.x, ev.position.y + px(12.))
-                                    };
-                                    on_title_click(
-                                        &PanelEvent::TitleClick { panel: id, anchor },
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )
-                    })
-                    .child(title)
-                    .when(show_back, |el| {
-                        el.child(render_icon(
-                            Icon::ChevronDown,
-                            11.0,
-                            theme.fold_placeholder_foreground,
-                        ))
-                    })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |ev: &MouseDownEvent, window, cx| {
+                                        let b = bounds_for_click.get();
+                                        let anchor = if b.size.width > px(0.) {
+                                            Point::new(b.origin.x, b.bottom() + px(4.))
+                                        } else {
+                                            Point::new(ev.position.x, ev.position.y + px(12.))
+                                        };
+                                        on_title_click(
+                                            &PanelEvent::TitleClick { panel: id, anchor },
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )
+                        })
+                        .child(title)
+                        .when(show_back, |el| {
+                            el.child(render_icon(
+                                Icon::ChevronDown,
+                                11.0,
+                                theme.fold_placeholder_foreground,
+                            ))
+                        }),
+                )
             })
             .when_some(header_extra, gpui::ParentElement::child)
     }

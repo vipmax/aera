@@ -522,6 +522,7 @@ impl ChatView {
             self.avatars.size = next;
         }
         self.sync_composer_top_padding(cx);
+        self.propagate_avatar_size_to_subagents(next, cx);
         cx.notify();
     }
 
@@ -529,6 +530,7 @@ impl ChatView {
         if self.avatars.user_avatar.is_some() || self.avatars.user_avatar_bytes.is_some() {
             self.avatars.user_avatar = None;
             self.avatars.user_avatar_bytes = None;
+            self.propagate_avatars_to_subagents(cx);
             cx.notify();
         }
     }
@@ -537,6 +539,7 @@ impl ChatView {
         if self.avatars.agent_avatar.is_some() || self.avatars.agent_avatar_bytes.is_some() {
             self.avatars.agent_avatar = None;
             self.avatars.agent_avatar_bytes = None;
+            self.propagate_avatars_to_subagents(cx);
             cx.notify();
         }
     }
@@ -549,6 +552,7 @@ impl ChatView {
     ) {
         self.avatars.user_avatar = Some(image);
         self.avatars.user_avatar_bytes = Some(bytes);
+        self.propagate_avatars_to_subagents(cx);
         cx.notify();
     }
 
@@ -560,6 +564,7 @@ impl ChatView {
     ) {
         self.avatars.agent_avatar = Some(image);
         self.avatars.agent_avatar_bytes = Some(bytes);
+        self.propagate_avatars_to_subagents(cx);
         cx.notify();
     }
 
@@ -589,6 +594,7 @@ impl ChatView {
                 self.avatars.agent_avatar_bytes = Some(Arc::new(bytes));
             }
         }
+        self.propagate_avatars_to_subagents(cx);
         cx.notify();
     }
 

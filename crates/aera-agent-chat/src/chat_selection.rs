@@ -325,6 +325,18 @@ impl ChatView {
             return;
         }
         self.overlays.last_escape_at = None;
+        if let Some(ref role) = self.subagent_role {
+            if role.can_cancel && role.state.is_active() {
+                let sid = role.session_id.clone();
+                let root = role.root_chat.clone();
+                cx.defer(move |cx| {
+                    let _ = root.update(cx, |root_view, cx| {
+                        root_view.cancel_subagent(&sid, cx);
+                    });
+                });
+            }
+            return;
+        }
         self.cancel_turn(cx);
     }
 
@@ -550,18 +562,7 @@ impl ChatView {
                             .when(can_reply, |d| {
                                 d.on_click(cx.listener(|this, _, window, cx| {
                                     this.close_selection_menu(cx);
-                                    if this.is_subagent() {
-                                        if let Some(text) = this
-                                            .selection_state
-                                            .selection
-                                            .map(|sel| sel.extract_text(&this.model.items))
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            this.forward_quote_to_root_parent(&text, cx);
-                                        }
-                                    } else {
-                                        this.open_inline_quote_from_selection(window, cx);
-                                    }
+                                    this.open_inline_quote_from_selection(window, cx);
                                 }))
                             }),
                         )

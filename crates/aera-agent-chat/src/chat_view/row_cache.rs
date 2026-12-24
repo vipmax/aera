@@ -183,29 +183,68 @@ pub(crate) fn item_replay_signature(item: &ChatBlockItem) -> u64 {
             hash_u64(&mut h, 11);
             hash_str_bytes(&mut h, &card.session_id);
             hash_str_bytes(&mut h, &card.title);
+            if let Some(desc) = &card.description {
+                hash_bool(&mut h, true);
+                hash_str_bytes(&mut h, desc);
+            } else {
+                hash_bool(&mut h, false);
+            }
+            if let Some(model) = &card.model_label {
+                hash_bool(&mut h, true);
+                hash_str_bytes(&mut h, model);
+            } else {
+                hash_bool(&mut h, false);
+            }
             hash_str_bytes(&mut h, card.state.short_label());
             hash_bool(&mut h, card.can_cancel);
             hash_bool(&mut h, card.has_pending_approval);
             hash_usize(&mut h, card.tool_count);
             if let Some(act) = &card.latest_activity {
+                hash_bool(&mut h, true);
                 hash_str_bytes(&mut h, act);
+            } else {
+                hash_bool(&mut h, false);
             }
             if let Some(err) = card.state.error_message() {
+                hash_bool(&mut h, true);
                 hash_str_bytes(&mut h, err);
+            } else {
+                hash_bool(&mut h, false);
             }
             if let Some(cwd) = &card.cwd {
+                hash_bool(&mut h, true);
                 hash_str_bytes(&mut h, cwd);
+            } else {
+                hash_bool(&mut h, false);
             }
         }
         BlockPayload::SessionMessage(msg) => {
             hash_u64(&mut h, 12);
             hash_str_bytes(&mut h, &msg.message_id);
             hash_bool(&mut h, msg.is_outgoing);
+            if let Some(sid) = &msg.sender_session_id {
+                hash_bool(&mut h, true);
+                hash_str_bytes(&mut h, sid);
+            } else {
+                hash_bool(&mut h, false);
+            }
+            if let Some(sid) = &msg.recipient_session_id {
+                hash_bool(&mut h, true);
+                hash_str_bytes(&mut h, sid);
+            } else {
+                hash_bool(&mut h, false);
+            }
             if let Some(lbl) = &msg.sender_label {
+                hash_bool(&mut h, true);
                 hash_str_bytes(&mut h, lbl);
+            } else {
+                hash_bool(&mut h, false);
             }
             if let Some(lbl) = &msg.recipient_label {
+                hash_bool(&mut h, true);
                 hash_str_bytes(&mut h, lbl);
+            } else {
+                hash_bool(&mut h, false);
             }
             hash_str_bytes(&mut h, &msg.markdown);
         }
@@ -324,30 +363,72 @@ pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
         }
         BlockPayload::SubagentCard(card) => {
             hash_u64(&mut h, 11);
-            hash_str_bytes(&mut h, &card.session_id);
-            hash_str_bytes(&mut h, &card.title);
-            hash_str_bytes(&mut h, card.state.short_label());
+            hash_str_identity(&mut h, &card.session_id);
+            hash_str_identity(&mut h, &card.title);
+            if let Some(desc) = &card.description {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, desc);
+            } else {
+                hash_bool(&mut h, false);
+            }
+            if let Some(model) = &card.model_label {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, model);
+            } else {
+                hash_bool(&mut h, false);
+            }
+            if let Some(cwd) = &card.cwd {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, cwd);
+            } else {
+                hash_bool(&mut h, false);
+            }
+            hash_str_identity(&mut h, card.state.short_label());
             hash_bool(&mut h, card.can_cancel);
             hash_bool(&mut h, card.has_pending_approval);
             hash_usize(&mut h, card.tool_count);
             if let Some(act) = &card.latest_activity {
-                hash_str_bytes(&mut h, act);
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, act);
+            } else {
+                hash_bool(&mut h, false);
             }
             if let Some(err) = card.state.error_message() {
-                hash_str_bytes(&mut h, err);
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, err);
+            } else {
+                hash_bool(&mut h, false);
             }
         }
         BlockPayload::SessionMessage(msg) => {
             hash_u64(&mut h, 12);
-            hash_str_bytes(&mut h, &msg.message_id);
+            hash_str_identity(&mut h, &msg.message_id);
             hash_bool(&mut h, msg.is_outgoing);
+            if let Some(sid) = &msg.sender_session_id {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, sid);
+            } else {
+                hash_bool(&mut h, false);
+            }
+            if let Some(sid) = &msg.recipient_session_id {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, sid);
+            } else {
+                hash_bool(&mut h, false);
+            }
             if let Some(lbl) = &msg.sender_label {
-                hash_str_bytes(&mut h, lbl);
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, lbl);
+            } else {
+                hash_bool(&mut h, false);
             }
             if let Some(lbl) = &msg.recipient_label {
-                hash_str_bytes(&mut h, lbl);
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, lbl);
+            } else {
+                hash_bool(&mut h, false);
             }
-            hash_usize(&mut h, msg.markdown.len());
+            hash_str_identity(&mut h, &msg.markdown);
         }
     }
 
@@ -750,7 +831,7 @@ impl Element for CachedRowTextReplay {
 }
 
 impl ChatView {
-    fn is_row_cacheable(&self, item: &ChatBlockItem) -> bool {
+    fn is_row_cacheable(&self, item: &ChatBlockItem, cx: &App) -> bool {
         let kind = item.kind();
         if kind == BlockKind::Loading {
             return false;
@@ -781,11 +862,7 @@ impl ChatView {
         {
             return false;
         }
-        !self
-            .queue
-            .inline_quote_drafts
-            .iter()
-            .any(|d| d.multibuffer.is_none() && d.terminal.is_none() && d.item_id == item.id)
+        !self.has_active_inline_quote_for_item(item.id, cx)
     }
 
     fn wrap_row_with_live_aura(
@@ -880,7 +957,7 @@ impl ChatView {
         let has_live_inline_aura = show_inline_avatar && aura_state != AuraState::Hidden;
         let allow_inline_avatar = !has_live_inline_aura;
 
-        if !self.is_row_cacheable(item) {
+        if !self.is_row_cacheable(item, cx) {
             self.render_cache.row_cache.remove(item.id);
             return self.render_uncached_row(
                 idx,
@@ -913,7 +990,8 @@ impl ChatView {
             });
         let followed_by_permission = next_item.is_none()
             && (self.queue.pending_permission.is_some()
-                || self.queue.pending_elicitation.is_some())
+                || self.queue.pending_elicitation.is_some()
+                || self.has_any_subagent_needs_approval())
             && item.author == AuthorRole::Agent;
         let has_turn_diff_backend = self.turn_diff.backend.is_some();
         let has_user_checkpoint = item.author == AuthorRole::User

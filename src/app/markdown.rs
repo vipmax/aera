@@ -124,7 +124,7 @@ impl AeraApp {
     ) {
         let mut seen = Vec::new();
         for panel in self.slots.iter().filter_map(|s| s.agent.as_ref()) {
-            if let Some(chat) = panel.read(cx).active_chat_view(cx)
+            if let Some(chat) = panel.read(cx).root_chat_view(cx)
                 && !seen
                     .iter()
                     .any(|c: &Entity<aera_agent_chat::ChatView>| c == &chat)

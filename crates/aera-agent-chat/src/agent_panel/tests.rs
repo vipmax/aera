@@ -3428,3 +3428,176 @@ fn test_registry_install_error_renders_banner_and_inline_card_and_dismisses(
             .is_none()
     );
 }
+
+#[gpui::test]
+fn subagent_panel_header_and_back_navigation_step_through_hierarchy(cx: &mut TestAppContext) {
+    use agent_client_protocol::v1::schema::{
+        RunningStateUpdate, SessionId, SessionNotification, SessionUpdate, StateUpdate,
+        SubagentUpdate,
+    };
+
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
+
+    let root_id = window.update(|window, cx| {
+        panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        panel.read(cx).active_session_id().expect("active root")
+    });
+
+    window.update(|_, cx| {
+        let root_chat = store.read(cx).get(root_id).expect("session").chat.clone();
+        root_chat.update(cx, |chat, cx| {
+            chat.acp.is_acp = true;
+            chat.model.session_id = SessionId::new("root_1");
+            chat.handle_acp_event(
+                crate::acp_client::AcpEvent::Notification(SessionNotification::new(
+                    "root_1",
+                    SessionUpdate::SubagentUpdate(
+                        SubagentUpdate::new("child_1")
+                            .title("Reviewer")
+                            .state(StateUpdate::Running(RunningStateUpdate::new())),
+                    ),
+                )),
+                cx,
+            );
+            chat.handle_acp_event(
+                crate::acp_client::AcpEvent::Notification(SessionNotification::new(
+                    "child_1",
+                    SessionUpdate::SubagentUpdate(
+                        SubagentUpdate::new("grandchild_1")
+                            .title("Diff reader")
+                            .state(StateUpdate::Running(RunningStateUpdate::new())),
+                    ),
+                )),
+                cx,
+            );
+        });
+    });
+
+    window.update(|window, cx| {
+        let t = ChatTheme::vesper();
+        assert!(!panel.read(cx).is_viewing_subagent(cx));
+
+        panel.update(cx, |p, cx| {
+            p.open_subagent(root_id, "grandchild_1".to_string(), window, cx);
+        });
+        assert!(panel.read(cx).is_viewing_subagent(cx));
+        assert_eq!(panel.read(cx).active_subagent_id(), Some("grandchild_1"));
+        assert!(
+            panel
+                .read(cx)
+                .render_header_selector(t.accent, t.dim, cx)
+                .is_some()
+        );
+
+        // Back from grandchild steps up to child.
+        panel.update(cx, AgentPanel::go_back);
+        assert!(panel.read(cx).is_viewing_subagent(cx));
+        assert_eq!(panel.read(cx).active_session_id(), Some(root_id));
+        assert_eq!(panel.read(cx).active_subagent_id(), Some("child_1"));
+
+        // Back from child steps up to root session (stays in session).
+        panel.update(cx, AgentPanel::go_back);
+        assert!(!panel.read(cx).is_viewing_subagent(cx));
+        assert_eq!(panel.read(cx).active_session_id(), Some(root_id));
+        assert_eq!(panel.read(cx).active_subagent_id(), None);
+
+        // Back from root returns to empty picker.
+        panel.update(cx, AgentPanel::go_back);
+        assert_eq!(panel.read(cx).active_session_id(), None);
+
+        // return_to_picker jumps directly from subagent to empty picker.
+        panel.update(cx, |p, cx| {
+            p.open_subagent(root_id, "child_1".to_string(), window, cx);
+        });
+        assert!(panel.read(cx).is_viewing_subagent(cx));
+        panel.update(cx, AgentPanel::return_to_picker);
+        assert_eq!(panel.read(cx).active_session_id(), None);
+        assert_eq!(panel.read(cx).active_subagent_id(), None);
+    });
+}
+
+#[gpui::test]
+fn split_panels_subagent_navigation_is_scoped_to_source_view(cx: &mut TestAppContext) {
+    use agent_client_protocol::v1::schema::{
+        RunningStateUpdate, SessionId, SessionNotification, SessionUpdate, StateUpdate,
+        SubagentUpdate,
+    };
+
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel_root, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let panel_sub = window.update(|_, cx| cx.new(|cx| AgentPanel::new(store.clone(), cx)));
+
+    let root_id = window.update(|window, cx| {
+        panel_root.update(cx, |p, cx| p.launch_mock_agent(window, cx));
+        panel_root.read(cx).active_session_id().expect("root id")
+    });
+
+    let root_chat =
+        window.update(|_, cx| store.read(cx).get(root_id).expect("session").chat.clone());
+
+    window.update(|_, cx| {
+        root_chat.update(cx, |chat, cx| {
+            chat.model.session_id = SessionId::new("root_split");
+            chat.handle_acp_event(
+                crate::AcpEvent::Notification(SessionNotification::new(
+                    "root_split",
+                    SessionUpdate::SubagentUpdate(
+                        SubagentUpdate::new("sub_a")
+                            .title("Sub A")
+                            .state(StateUpdate::Running(RunningStateUpdate::new())),
+                    ),
+                )),
+                cx,
+            );
+            chat.handle_acp_event(
+                crate::AcpEvent::Notification(SessionNotification::new(
+                    "root_split",
+                    SessionUpdate::SubagentUpdate(
+                        SubagentUpdate::new("sub_b")
+                            .title("Sub B")
+                            .state(StateUpdate::Running(RunningStateUpdate::new())),
+                    ),
+                )),
+                cx,
+            );
+        });
+    });
+
+    window.update(|window, cx| {
+        panel_sub.update(cx, |p, cx| {
+            p.open_subagent(root_id, "sub_a".to_string(), window, cx);
+        });
+        // `root_chat_view` must always point to the interactive parent even while viewing a subagent.
+        assert_eq!(
+            panel_sub.read(cx).root_chat_view(cx),
+            Some(root_chat.clone())
+        );
+    });
+
+    // Navigating from `panel_root` (source = None) to `sub_b` must NOT hijack `panel_sub` (on `sub_a`).
+    window.update(|_, cx| {
+        root_chat.update(cx, |cv, cx| {
+            cv.emit_subagent_navigate(Some("sub_b".to_string()), false, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    window.update(|_, cx| {
+        assert_eq!(panel_root.read(cx).active_subagent_id(), Some("sub_b"));
+        assert_eq!(panel_sub.read(cx).active_subagent_id(), Some("sub_a"));
+    });
+
+    // Opening a missing subagent falls back to root with `active_subagent_id == None`.
+    window.update(|window, cx| {
+        panel_sub.update(cx, |p, cx| {
+            p.open_subagent(root_id, "does_not_exist".to_string(), window, cx);
+        });
+        assert_eq!(panel_sub.read(cx).active_subagent_id(), None);
+    });
+}

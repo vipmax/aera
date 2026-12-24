@@ -720,12 +720,11 @@ impl AeraApp {
             &agent_store,
             window,
             |this, _, ev: &aera_agent_chat::SubagentPanelNavigation, window, cx| {
-                if ev.open_in_new_panel
-                    && let Some(ref sub_id) = ev.target_subagent_id
-                {
+                if ev.open_in_new_panel {
                     this.open_subagent_in_adjacent_panel(
                         ev.root_session_id,
-                        sub_id.clone(),
+                        ev.source_subagent_id.as_deref(),
+                        ev.target_subagent_id.clone(),
                         window,
                         cx,
                     );
@@ -1368,12 +1367,11 @@ impl AeraApp {
             &agent_store,
             window,
             |this, _, ev: &aera_agent_chat::SubagentPanelNavigation, window, cx| {
-                if ev.open_in_new_panel
-                    && let Some(ref sub_id) = ev.target_subagent_id
-                {
+                if ev.open_in_new_panel {
                     this.open_subagent_in_adjacent_panel(
                         ev.root_session_id,
-                        sub_id.clone(),
+                        ev.source_subagent_id.as_deref(),
+                        ev.target_subagent_id.clone(),
                         window,
                         cx,
                     );
@@ -1805,7 +1803,14 @@ impl AeraApp {
             PanelContent::Agent if self.slots[id].agent.is_none() => {
                 let store = self.agent_store.clone();
                 let entity = cx.new(|cx| AgentPanel::new(store, cx));
-                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                cx.observe(&entity, move |this, _, cx| {
+                    if this.workspace.panel(id).visible
+                        && this.workspace.panel(id).content == Some(PanelContent::Agent)
+                    {
+                        cx.notify();
+                    }
+                })
+                .detach();
                 self.slots[id].agent = Some(entity);
             }
             PanelContent::Editor if self.slots[id].editor.is_none() => {
@@ -1887,13 +1892,14 @@ impl Render for AeraApp {
                     }
                 }
                 Some(PanelContent::Agent) => {
-                    let agent_focused = self.slots[id.index()]
-                        .agent
-                        .as_ref()
-                        .and_then(|ap| ap.read(cx).active_chat_view(cx))
-                        .is_some_and(|chat| {
-                            chat.read(cx).input_focus_handle(cx).is_focused(window)
-                        });
+                    let agent_focused = self.slots[id.index()].agent.as_ref().is_some_and(|ap| {
+                        ap.focus_handle(cx).is_focused(window)
+                            || ap.read(cx).active_chat_view(cx).is_some_and(|chat| {
+                                let cv = chat.read(cx);
+                                cv.input_focus_handle(cx).is_focused(window)
+                                    || cv.focus_handle.is_focused(window)
+                            })
+                    });
                     if agent_focused {
                         self.last_focused_agent_panel = Some(id);
                     }

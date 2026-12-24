@@ -1,13 +1,16 @@
 use super::*;
 use crate::model::{
-    PersistedChatSession, PersistedSubagentSession, SubagentCardBlock, SubagentRecord,
-    SubagentSummary, SubagentTree, SubagentWorkState, extract_referenced_sessions,
+    PersistedChatSession, PersistedSubagentSession, PreparedToolBlob, SavedTurnTimestamp,
+    SavedUserTurnImages, SubagentCardBlock, SubagentRecord, SubagentSummary, SubagentTree,
+    SubagentWorkState, ToolDiff, extract_referenced_sessions,
 };
 
 /// Navigation request emitted by [`ChatView`] when the user clicks a subagent card,
 /// breadcrumb, running-subagents pill, or the `←` back button inside a subagent view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubagentNavigateRequested {
+    /// Subagent session ID of the view that emitted this navigation (`None` = root view).
+    pub source_subagent_id: Option<String>,
     /// `None` returns to the root parent session; `Some(id)` opens that child session.
     pub target_subagent_id: Option<String>,
     /// When `true` (`Shift+Click` or Split button), open in an adjacent `AgentPanel`.
@@ -24,13 +27,24 @@ pub struct SubagentRoleState {
     pub root_session_id: String,
     pub title: String,
     pub description: Option<String>,
+    pub model_label: Option<String>,
     pub parent_title: String,
     pub breadcrumbs: Vec<(Option<String>, String)>,
     pub state: SubagentWorkState,
     pub can_cancel: bool,
     pub effective_cwd: Option<PathBuf>,
     pub differs_from_parent_cwd: bool,
+    /// Weak reference to the top-level chat, shared by every nested subagent view.
     pub root_chat: WeakEntity<ChatView>,
+}
+
+pub(crate) struct ReplayedSubagentSnapshot {
+    expanded_groups: Vec<i32>,
+    expanded_tools: Vec<String>,
+    tool_group_elapsed: Vec<(i32, u32)>,
+    turn_timestamps: Vec<SavedTurnTimestamp>,
+    tool_diffs: Vec<(Vec<ToolDiff>, Option<String>)>,
+    user_images: Vec<SavedUserTurnImages>,
 }
 
 /// Host-side registry of announced subagents owned by a root [`ChatView`].
@@ -39,6 +53,8 @@ pub(crate) struct SubagentHostState {
     pub(crate) tree: SubagentTree,
     pub(crate) views: HashMap<String, Entity<ChatView>>,
     pub(crate) subscriptions: HashMap<String, Vec<Subscription>>,
+    /// Real wire ACP root session ID when distinct from `model.session_id` (e.g. remote `rsess-*`).
+    pub(crate) root_wire_session_id: Option<String>,
     pub(crate) revision: u64,
 }
 
@@ -56,6 +72,19 @@ impl ChatView {
     #[must_use]
     pub const fn subagents_revision(&self) -> u64 {
         self.subagents.revision
+    }
+
+    pub(crate) fn emit_subagent_navigate(
+        &self,
+        target_subagent_id: Option<String>,
+        open_in_new_panel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(SubagentNavigateRequested {
+            source_subagent_id: self.subagent_role.as_ref().map(|r| r.session_id.clone()),
+            target_subagent_id,
+            open_in_new_panel,
+        });
     }
 
     #[must_use]
@@ -79,41 +108,38 @@ impl ChatView {
     }
 
     #[must_use]
+    pub(crate) fn effective_root_session_id(&self) -> &str {
+        self.subagents
+            .root_wire_session_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.model.session_id.0.as_ref())
+    }
+
+    #[must_use]
     pub fn subagent_summaries(&self) -> Vec<SubagentSummary> {
         self.subagents.tree.preorder_summaries(
-            self.model.session_id.0.as_ref(),
+            self.effective_root_session_id(),
             self.turn_diff.working_dir.as_deref(),
         )
     }
 
-    #[must_use]
-    pub(crate) fn active_subagent_pills(&self) -> Vec<(String, String, SubagentWorkState, bool)> {
-        self.subagents
-            .tree
-            .active_records()
-            .into_iter()
-            .map(|rec| {
-                (
-                    rec.session_id.clone(),
-                    rec.display_title(),
-                    rec.state.clone(),
-                    rec.has_pending_approval,
-                )
-            })
-            .collect()
-    }
-
-    /// Returns `(child_session_id, child_title, child_chat)` for the first subagent currently
-    /// awaiting a permission decision, so the parent composer can mirror it.
+    /// Returns `(child_session_id, child_order, child_title, child_chat)` for the first subagent
+    /// currently awaiting a permission decision, so the parent composer can mirror it.
     pub(crate) fn first_pending_subagent_permission(
         &self,
         cx: &App,
-    ) -> Option<(String, String, Entity<ChatView>)> {
+    ) -> Option<(String, usize, String, Entity<ChatView>)> {
         for rec in self.subagents.tree.iter() {
             if let Some(child) = self.subagents.views.get(&rec.session_id)
                 && child.read(cx).queue.pending_permission.is_some()
             {
-                return Some((rec.session_id.clone(), rec.display_title(), child.clone()));
+                return Some((
+                    rec.session_id.clone(),
+                    rec.order,
+                    rec.display_title(),
+                    child.clone(),
+                ));
             }
         }
         None
@@ -138,28 +164,6 @@ impl ChatView {
             }
         }
         None
-    }
-
-    /// Sends a quote selected inside a read-only subagent view into the root parent's composer.
-    pub(crate) fn forward_quote_to_root_parent(&self, quote_markdown: &str, cx: &mut App) {
-        let Some(ref role) = self.subagent_role else {
-            return;
-        };
-        let root = role.root_chat.clone();
-        let label = role.title.clone();
-        let prefixed = format!("> From subagent **{label}**:\n{quote_markdown}\n\n");
-        let _ = root.update(cx, |root_view, cx| {
-            root_view.input_state.update(cx, |input, cx| {
-                let existing = input.value();
-                if existing.is_empty() {
-                    input.set_value(prefixed, cx);
-                } else {
-                    input.set_value(format!("{existing}\n{prefixed}"), cx);
-                }
-            });
-            root_view.show_toast(format!("Quoted from \"{label}\" into parent"), cx);
-            cx.notify();
-        });
     }
 
     /// Creates a child [`ChatView`] configured in read-only ACP subagent mode.
@@ -256,7 +260,7 @@ impl ChatView {
 
     fn build_role_state(&self, session_id: &str, cx: &Context<Self>) -> Option<SubagentRoleState> {
         let rec = self.subagents.tree.get(session_id)?;
-        let root_sid = self.model.session_id.0.as_ref();
+        let root_sid = self.effective_root_session_id();
         let root_title = self.root_display_title();
         let parent_title = if rec.parent_session_id == root_sid || rec.parent_session_id.is_empty()
         {
@@ -281,6 +285,10 @@ impl ChatView {
             .subagents
             .tree
             .breadcrumbs(session_id, root_sid, &root_title);
+        let root_chat = self
+            .subagent_role
+            .as_ref()
+            .map_or_else(|| cx.weak_entity(), |role| role.root_chat.clone());
 
         Some(SubagentRoleState {
             session_id: rec.session_id.clone(),
@@ -288,13 +296,14 @@ impl ChatView {
             root_session_id: root_sid.to_string(),
             title: rec.display_title(),
             description: rec.description.clone(),
+            model_label: rec.model_label.clone(),
             parent_title,
             breadcrumbs,
             state: rec.state.clone(),
             can_cancel: rec.can_cancel,
             effective_cwd,
             differs_from_parent_cwd,
-            root_chat: cx.weak_entity(),
+            root_chat,
         })
     }
 
@@ -330,16 +339,10 @@ impl ChatView {
         let sub_nav = cx.subscribe(&child, |_, _, ev: &SubagentNavigateRequested, cx| {
             cx.emit(ev.clone());
         });
-        let sid_owned = session_id.to_string();
-        let sub_obs = cx.observe(&child, move |this, _, cx| {
-            this.sync_subagent_approval_state(&sid_owned, cx);
-        });
 
         self.subagents.subscriptions.insert(
             session_id.to_string(),
-            vec![
-                sub_review, sub_img, sub_md, sub_file, sub_att, sub_nav, sub_obs,
-            ],
+            vec![sub_review, sub_img, sub_md, sub_file, sub_att, sub_nav],
         );
         self.subagents
             .views
@@ -360,6 +363,7 @@ impl ChatView {
             session_id: rec.session_id.clone(),
             title: rec.display_title(),
             description: rec.description.clone(),
+            model_label: rec.model_label.clone(),
             cwd: diff_cwd,
             state: rec.state.clone(),
             can_cancel: rec.can_cancel,
@@ -369,9 +373,14 @@ impl ChatView {
         })
     }
 
-    fn sync_subagent_card_on_parent(&mut self, child_session_id: &str, cx: &mut Context<Self>) {
+    fn sync_subagent_card_on_parent_inner(
+        &mut self,
+        child_session_id: &str,
+        apply_root_ops: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(card) = self.build_card_for_subagent(child_session_id) else {
-            return;
+            return false;
         };
         let Some(parent_sid) = self
             .subagents
@@ -379,29 +388,43 @@ impl ChatView {
             .get(child_session_id)
             .map(|r| r.parent_session_id.clone())
         else {
-            return;
+            return false;
         };
-        let root_sid = self.model.session_id.0.as_ref();
+        let root_sid = self.effective_root_session_id();
         if parent_sid == root_sid
             || parent_sid.is_empty()
-            || !self.subagents.views.contains_key(&parent_sid)
+            || !self.subagents.tree.contains(&parent_sid)
         {
             let ops = self.model.upsert_subagent_card(card);
-            if !ops.is_empty() {
+            let changed = !ops.is_empty();
+            if changed && apply_root_ops {
                 self.apply_ops(ops);
             }
+            changed
         } else if let Some(parent_view) = self.subagents.views.get(&parent_sid).cloned() {
             parent_view.update(cx, |pv, cx| {
                 let ops = pv.model.upsert_subagent_card(card);
-                if !ops.is_empty() {
+                let changed = !ops.is_empty();
+                if changed && apply_root_ops {
                     pv.apply_ops(ops);
                     cx.notify();
                 }
-            });
+                changed
+            })
+        } else {
+            false
         }
     }
 
-    fn sync_child_role_state(&mut self, session_id: &str, cx: &mut Context<Self>) {
+    fn sync_subagent_card_on_parent(
+        &mut self,
+        child_session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_subagent_card_on_parent_inner(child_session_id, true, cx)
+    }
+
+    pub(super) fn sync_child_role_state(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let Some(role) = self.build_role_state(session_id, cx) else {
             return;
         };
@@ -410,17 +433,40 @@ impl ChatView {
         let working_dir = role.effective_cwd.clone();
         if let Some(child) = self.subagents.views.get(session_id).cloned() {
             child.update(cx, |cv, cx| {
+                let was_streaming = cv.model.is_streaming;
+                let prev_turn = cv.model.active_streaming_turn_id();
                 cv.subagent_role = Some(role);
-                cv.model.is_streaming = is_streaming;
-                cv.model.status_text = status_text;
                 cv.turn_diff.working_dir = working_dir;
+                if was_streaming && !is_streaming {
+                    let ops = cv.model.finish_acp_turn(&status_text);
+                    if !ops.is_empty() {
+                        cv.apply_ops(ops);
+                    }
+                    cv.start_aura_fade_if_needed(prev_turn, cx);
+                } else {
+                    cv.model.is_streaming = is_streaming;
+                    cv.model.status_text = status_text;
+                }
                 cx.notify();
             });
         }
     }
 
-    fn refresh_all_session_message_labels(&mut self, cx: &mut Context<Self>) {
-        let root_sid = self.model.session_id.0.to_string();
+    fn refresh_all_session_message_labels_inner(
+        &mut self,
+        apply_ops: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let any_has_msgs = self.model.has_session_messages()
+            || self
+                .subagents
+                .views
+                .values()
+                .any(|v| v.read(cx).model.has_session_messages());
+        if !any_has_msgs {
+            return;
+        }
+        let root_sid = self.effective_root_session_id().to_string();
         let root_title = self.root_display_title();
         let labels: HashMap<String, String> = self
             .subagents
@@ -435,20 +481,32 @@ impl ChatView {
                 labels.get(sid).cloned()
             }
         };
-        let ops = self.model.refresh_session_message_labels(resolve);
-        if !ops.is_empty() {
-            self.apply_ops(ops);
+        if self.model.has_session_messages() {
+            let ops = self.model.refresh_session_message_labels(resolve);
+            if !ops.is_empty() && apply_ops {
+                self.apply_ops(ops);
+            }
         }
-        let views: Vec<Entity<ChatView>> = self.subagents.views.values().cloned().collect();
+        let views: Vec<Entity<ChatView>> = self
+            .subagents
+            .views
+            .values()
+            .filter(|v| v.read(cx).model.has_session_messages())
+            .cloned()
+            .collect();
         for view in views {
             view.update(cx, |cv, cx| {
                 let ops = cv.model.refresh_session_message_labels(resolve);
-                if !ops.is_empty() {
+                if !ops.is_empty() && apply_ops {
                     cv.apply_ops(ops);
                     cx.notify();
                 }
             });
         }
+    }
+
+    pub(super) fn refresh_all_session_message_labels(&mut self, cx: &mut Context<Self>) {
+        self.refresh_all_session_message_labels_inner(true, cx);
     }
 
     /// Routes an incoming `SessionNotification` either to the root session, to a `SubagentUpdate`
@@ -459,15 +517,17 @@ impl ChatView {
         is_historical: bool,
         cx: &mut Context<Self>,
     ) {
-        let notif_sid = notif.session_id.0.to_string();
-        let root_sid = self.model.session_id.0.as_ref().to_string();
-
         if let SessionUpdate::SubagentUpdate(ref upd) = notif.update {
-            let parent_sid = if notif_sid.is_empty() {
-                root_sid.clone()
+            let parent_sid = if notif.session_id.0.is_empty() {
+                self.effective_root_session_id().to_string()
             } else {
-                notif_sid.clone()
+                notif.session_id.0.to_string()
             };
+            let prev_title = self
+                .subagents
+                .tree
+                .get(upd.session_id.0.as_ref())
+                .map(SubagentRecord::display_title);
             let Ok(outcome) = self
                 .subagents
                 .tree
@@ -477,6 +537,11 @@ impl ChatView {
             };
             let child_sid = outcome.session_id.clone();
             let _ = self.ensure_subagent_view(&child_sid, cx);
+            if is_historical {
+                // During replay, defer card/role/label sync until `finish_subagents_after_replay`
+                // so we avoid O(K*S*N) churn and out-of-sync root `list_state` ops.
+                return;
+            }
             self.sync_child_role_state(&child_sid, cx);
             // Also refresh descendant breadcrumbs/cwd if this node has children.
             for desc in self.subagents.tree.descendant_ids(&child_sid) {
@@ -487,10 +552,13 @@ impl ChatView {
                 && let Some(child_view) = self.subagents.views.get(&child_sid).cloned()
             {
                 child_view.update(cx, |cv, cx| {
-                    let _ = cv.cancel_pending_prompts();
+                    let had_perm = cv.cancel_pending_prompts();
                     let ops = cv.model.mark_unfinished_tools_cancelled();
                     if !ops.is_empty() {
                         cv.apply_ops(ops);
+                    }
+                    if had_perm {
+                        cv.remeasure_permission_rows();
                     }
                     cx.notify();
                 });
@@ -500,75 +568,191 @@ impl ChatView {
                 self.remeasure_permission_rows();
             }
 
+            let new_title = self
+                .subagents
+                .tree
+                .get(&child_sid)
+                .map(SubagentRecord::display_title);
             self.sync_subagent_card_on_parent(&child_sid, cx);
-            self.refresh_all_session_message_labels(cx);
+            if outcome.is_new || prev_title != new_title {
+                self.refresh_all_session_message_labels(cx);
+            }
             self.subagents.revision = self.subagents.revision.wrapping_add(1);
             self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
-            if !is_historical {
-                self.remeasure_composer_row();
-            }
+            self.remeasure_composer_row();
             cx.notify();
             return;
         }
 
-        let is_child_target = !notif_sid.is_empty()
-            && notif_sid != root_sid
-            && self.subagents.tree.contains(&notif_sid);
+        let is_child_target = {
+            let notif_sid = notif.session_id.0.as_ref();
+            let root_sid = self.effective_root_session_id();
+            !notif_sid.is_empty()
+                && notif_sid != root_sid
+                && self.subagents.tree.contains(notif_sid)
+        };
 
         if is_child_target {
-            let live_diff_trigger = !is_historical
-                && !self.turn_diff.external_watcher_active
-                && self.should_trigger_live_diff(&notif.update);
+            let notif_sid = notif.session_id.0.to_string();
             let referenced = extract_referenced_sessions(&notif.update);
             let is_config_opt = matches!(notif.update, SessionUpdate::ConfigOptionUpdate(_));
+            let is_info_update = matches!(notif.update, SessionUpdate::SessionInfoUpdate(_));
+            let is_session_msg = matches!(
+                notif.update,
+                SessionUpdate::SessionMessage(_) | SessionUpdate::SessionMessageChunk(_)
+            );
+            let is_tool_or_plan = matches!(
+                notif.update,
+                SessionUpdate::ToolCall(_)
+                    | SessionUpdate::ToolCallUpdate(_)
+                    | SessionUpdate::Plan(_)
+            );
+            let is_text_or_thought = matches!(
+                notif.update,
+                SessionUpdate::AgentMessageChunk(_) | SessionUpdate::AgentThoughtChunk(_)
+            );
+            let historical_observed_model = if is_historical
+                && let SessionUpdate::ConfigOptionUpdate(ref cfg) = notif.update
+            {
+                let converted = crate::acp_client::convert_acp_config_options(&cfg.config_options);
+                ChatSessionModel::observed_model_label_from_options(&converted)
+            } else {
+                None
+            };
+            let check_live_diff = !is_historical && !self.turn_diff.external_watcher_active;
             if let Some(child_view) = self.ensure_subagent_view(&notif_sid, cx) {
-                let (tool_count, latest_activity, info_title) = child_view.update(cx, |cv, cx| {
-                    let was_replaying = is_historical;
-                    cv.model.set_replaying(was_replaying);
-                    let ops = cv.model.apply_acp_notification(notif);
-                    cv.model.set_replaying(false);
-                    // Per ACP: historical `config_option_update` before `session/load` response
-                    // MUST NOT be presented as confirmed current configuration.
-                    if is_historical && is_config_opt {
-                        cv.model.config_options.clear();
+                if is_historical {
+                    child_view.update(cx, |cv, _| {
+                        cv.model.set_replaying(true);
+                        let _ = cv.model.apply_acp_notification(notif);
+                        cv.model.set_replaying(false);
+                        let _ = cv.model.take_pending_snapshot_ops();
+                    });
+                    if let Some(model) = historical_observed_model
+                        && let Some(rec) = self.subagents.tree.get_mut(&notif_sid)
+                    {
+                        rec.model_label = Some(model);
                     }
-                    if !ops.is_empty() {
-                        cv.apply_ops(ops);
-                    }
-                    cv.drain_pending_snapshot_ops(cx);
-                    cx.notify();
-                    let (tc, act) = cv.model.latest_activity_summary();
-                    (tc, act, cv.model.session_info_title.clone())
-                });
+                    return;
+                }
+
+                let should_update_activity = is_tool_or_plan
+                    || (is_text_or_thought
+                        && self
+                            .subagents
+                            .tree
+                            .get(&notif_sid)
+                            .is_some_and(|r| r.latest_activity.is_none()));
+
+                let (live_diff_trigger, activity_update, info_title, observed_model) = child_view
+                    .update(cx, |cv, cx| {
+                        let live_diff =
+                            check_live_diff && cv.should_trigger_live_diff(&notif.update);
+                        let ops = cv.model.apply_acp_notification(notif);
+                        let observed_model = if is_config_opt {
+                            cv.model.observed_model_label()
+                        } else {
+                            None
+                        };
+                        if !ops.is_empty() {
+                            cv.apply_ops(ops);
+                        }
+                        cv.drain_pending_snapshot_ops(cx);
+                        cx.notify();
+                        let activity =
+                            should_update_activity.then(|| cv.model.latest_activity_summary());
+                        let info_title =
+                            is_info_update.then(|| cv.model.session_info_title.clone());
+                        (live_diff, activity, info_title, observed_model)
+                    });
+
+                let mut role_changed = false;
+                let mut title_changed = false;
+                let mut tree_visible_changed = false;
+                let mut card_changed = false;
 
                 if let Some(rec) = self.subagents.tree.get_mut(&notif_sid) {
-                    rec.tool_count = tool_count;
-                    rec.latest_activity = latest_activity;
-                    if rec.session_info_title != info_title {
-                        rec.session_info_title = info_title;
+                    if let Some((tool_count, latest_activity)) = activity_update {
+                        if rec.tool_count != tool_count {
+                            rec.tool_count = tool_count;
+                            tree_visible_changed = true;
+                            card_changed = true;
+                        }
+                        if rec.latest_activity != latest_activity {
+                            rec.latest_activity = latest_activity;
+                            card_changed = true;
+                        }
+                    }
+                    if let Some(new_info_title) = info_title
+                        && rec.session_info_title != new_info_title
+                    {
+                        let prev_display = rec.display_title();
+                        rec.session_info_title = new_info_title;
+                        role_changed = true;
+                        tree_visible_changed = true;
+                        card_changed = true;
+                        if rec.display_title() != prev_display {
+                            title_changed = true;
+                        }
+                    }
+                    if let Some(model) = observed_model
+                        && rec.model_label.as_deref() != Some(model.as_str())
+                    {
+                        rec.model_label = Some(model);
+                        role_changed = true;
+                        tree_visible_changed = true;
+                        card_changed = true;
                     }
                 }
-                self.sync_child_role_state(&notif_sid, cx);
-                self.sync_subagent_card_on_parent(&notif_sid, cx);
+
+                if role_changed {
+                    self.sync_child_role_state(&notif_sid, cx);
+                    if title_changed {
+                        for desc in self.subagents.tree.descendant_ids(&notif_sid) {
+                            self.sync_child_role_state(&desc, cx);
+                        }
+                    }
+                }
+                let mut parent_card_updated = false;
+                if card_changed {
+                    parent_card_updated = self.sync_subagent_card_on_parent(&notif_sid, cx);
+                }
                 for ref_sid in referenced {
-                    if self.subagents.tree.contains(&ref_sid) {
-                        self.sync_subagent_card_on_parent(&ref_sid, cx);
+                    if self.subagents.tree.contains(&ref_sid)
+                        && self.sync_subagent_card_on_parent(&ref_sid, cx)
+                    {
+                        parent_card_updated = true;
                     }
                 }
-                self.refresh_all_session_message_labels(cx);
-                self.subagents.revision = self.subagents.revision.wrapping_add(1);
-                self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
+                if title_changed || is_session_msg {
+                    self.refresh_all_session_message_labels(cx);
+                }
+                if tree_visible_changed {
+                    self.subagents.revision = self.subagents.revision.wrapping_add(1);
+                    self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
+                }
                 if live_diff_trigger {
                     self.turn_diff.saw_fs_change_in_turn = true;
                     self.schedule_live_turn_diff(cx);
                 }
-                cx.notify();
+                if tree_visible_changed || parent_card_updated {
+                    cx.notify();
+                }
             }
             return;
         }
 
         // Root session notification.
-        let referenced = extract_referenced_sessions(&notif.update);
+        let referenced = if is_historical {
+            Vec::new()
+        } else {
+            extract_referenced_sessions(&notif.update)
+        };
+        let is_session_msg = matches!(
+            notif.update,
+            SessionUpdate::SessionMessage(_) | SessionUpdate::SessionMessageChunk(_)
+        );
+        let is_user_chunk = matches!(notif.update, SessionUpdate::UserMessageChunk(_));
         if !is_historical
             && self.acp.awaiting_attach_replay
             && super::acp::is_streaming_session_update(&notif.update)
@@ -579,6 +763,13 @@ impl ChatView {
         let live_diff_trigger = !is_historical
             && !self.turn_diff.external_watcher_active
             && self.should_trigger_live_diff(&notif.update);
+        let had_user_items = is_user_chunk
+            && !is_historical
+            && self
+                .model
+                .items
+                .iter()
+                .any(|i| i.author == AuthorRole::User);
         let ops = self.model.apply_acp_notification(notif);
         if !is_historical {
             self.apply_ops(ops);
@@ -595,24 +786,29 @@ impl ChatView {
                 self.sync_subagent_card_on_parent(&ref_sid, cx);
             }
         }
-        if !is_historical {
-            let root_sid_now = self.model.session_id.0.to_string();
-            let root_title = self.root_display_title();
-            let labels: HashMap<String, String> = self
-                .subagents
-                .tree
-                .iter()
-                .map(|r| (r.session_id.clone(), r.display_title()))
-                .collect();
-            let ops = self.model.refresh_session_message_labels(|sid| {
-                if sid == root_sid_now {
-                    Some(root_title.clone())
-                } else {
-                    labels.get(sid).cloned()
+        if !is_historical && (is_session_msg || (is_user_chunk && !had_user_items)) {
+            if self.model.has_session_messages() {
+                let root_sid_now = self.effective_root_session_id().to_string();
+                let root_title = self.root_display_title();
+                let labels: HashMap<String, String> = self
+                    .subagents
+                    .tree
+                    .iter()
+                    .map(|r| (r.session_id.clone(), r.display_title()))
+                    .collect();
+                let ops = self.model.refresh_session_message_labels(|sid| {
+                    if sid == root_sid_now {
+                        Some(root_title.clone())
+                    } else {
+                        labels.get(sid).cloned()
+                    }
+                });
+                if !ops.is_empty() {
+                    self.apply_ops(ops);
                 }
-            });
-            if !ops.is_empty() {
-                self.apply_ops(ops);
+            }
+            if is_user_chunk && !had_user_items && !self.subagents.views.is_empty() {
+                self.refresh_all_session_message_labels(cx);
             }
         }
     }
@@ -628,7 +824,7 @@ impl ChatView {
         reply: async_channel::Sender<Option<String>>,
         cx: &mut Context<Self>,
     ) {
-        let root_sid = self.model.session_id.0.as_ref();
+        let root_sid = self.effective_root_session_id();
         if let Some(sid) = session_id
             && sid.0.as_ref() != root_sid
             && self.subagents.tree.contains(sid.0.as_ref())
@@ -636,6 +832,9 @@ impl ChatView {
             let cid = sid.0.to_string();
             if let Some(child_view) = self.ensure_subagent_view(&cid, cx) {
                 child_view.update(cx, |cv, cx| {
+                    if let Some(prev) = cv.queue.pending_permission.take() {
+                        let _ = prev.reply.try_send(None);
+                    }
                     let at_bottom = cv.is_at_bottom();
                     cv.queue.pending_permission = Some(PendingPermission {
                         title,
@@ -669,6 +868,9 @@ impl ChatView {
             }
         }
 
+        if let Some(prev) = self.queue.pending_permission.take() {
+            let _ = prev.reply.try_send(None);
+        }
         let at_bottom = self.is_at_bottom();
         self.queue.pending_permission = Some(PendingPermission {
             title,
@@ -695,7 +897,7 @@ impl ChatView {
         reply: async_channel::Sender<crate::elicitation::ElicitationDecision>,
         cx: &mut Context<Self>,
     ) {
-        let root_sid = self.model.session_id.0.as_ref();
+        let root_sid = self.effective_root_session_id();
         if let Some(sid) = session_id
             && sid.0.as_ref() != root_sid
             && self.subagents.tree.contains(sid.0.as_ref())
@@ -816,7 +1018,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.turn_diff.saw_fs_change_in_turn = true;
-        let root_sid = self.model.session_id.0.as_ref();
+        let root_sid = self.effective_root_session_id();
         if let Some(sid) = session_id
             && sid.0.as_ref() != root_sid
             && let Some(child_view) = self.subagents.views.get(sid.0.as_ref()).cloned()
@@ -906,6 +1108,141 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Clears child subagent views that have replayed transcript items in `replay_buffer`
+    /// before replaying history, preventing duplicated messages when reconnecting to a
+    /// persisted session via `session/load`.
+    pub(crate) fn prepare_subagents_for_replay(
+        &mut self,
+        replay_buffer: &[agent_client_protocol::v1::schema::SessionNotification],
+        cx: &mut Context<Self>,
+    ) -> HashMap<String, ReplayedSubagentSnapshot> {
+        let root_sid = self.effective_root_session_id();
+        let mut replayed_child_ids: HashSet<String> = HashSet::new();
+        for notif in replay_buffer {
+            let sid = notif.session_id.0.as_ref();
+            if sid.is_empty() || sid == root_sid {
+                continue;
+            }
+            if matches!(
+                notif.update,
+                SessionUpdate::UserMessageChunk(_)
+                    | SessionUpdate::AgentMessageChunk(_)
+                    | SessionUpdate::AgentThoughtChunk(_)
+                    | SessionUpdate::ToolCall(_)
+                    | SessionUpdate::ToolCallUpdate(_)
+                    | SessionUpdate::Plan(_)
+                    | SessionUpdate::SessionMessage(_)
+                    | SessionUpdate::SessionMessageChunk(_)
+            ) && self.subagents.views.contains_key(sid)
+            {
+                replayed_child_ids.insert(sid.to_string());
+            }
+        }
+
+        let mut snapshots = HashMap::with_capacity(replayed_child_ids.len());
+        let affected_quote_ids: Vec<u64> = self
+            .queue
+            .inline_quote_drafts
+            .iter()
+            .filter_map(|d| {
+                let sub = d.subagent.as_ref()?;
+                (!sub.detached && replayed_child_ids.contains(&sub.subagent_session_id))
+                    .then_some(d.id)
+            })
+            .collect();
+        for draft_id in affected_quote_ids {
+            self.detach_or_dismiss_inline_quote(draft_id, cx);
+        }
+        for sid in replayed_child_ids {
+            if let Some(child_view) = self.subagents.views.get(&sid).cloned() {
+                let snap = child_view.update(cx, |cv, cx| {
+                    let (expanded_groups, expanded_tools) = cv.model.expanded_state_snapshot();
+                    let tool_group_elapsed = cv.model.tool_group_elapsed_snapshot();
+                    let turn_timestamps = cv.model.turn_timestamps_snapshot();
+                    let tool_diffs = cv.model.tool_diffs_snapshot();
+                    let user_images = cv.model.user_images_snapshot();
+                    cv.tool_blobs.in_flight.clear();
+                    cv.tool_blobs.pending_review.clear();
+                    cv.render_cache.clear_for_session_reset(&mut *cx);
+                    let _ = cv.model.clear_for_replay();
+                    ReplayedSubagentSnapshot {
+                        expanded_groups,
+                        expanded_tools,
+                        tool_group_elapsed,
+                        turn_timestamps,
+                        tool_diffs,
+                        user_images,
+                    }
+                });
+                if let Some(rec) = self.subagents.tree.get_mut(&sid) {
+                    rec.tool_count = 0;
+                    rec.latest_activity = None;
+                }
+                snapshots.insert(sid, snap);
+            }
+        }
+        snapshots
+    }
+
+    /// Restores preserved UI metadata (elapsed group times, diffs, images, timestamps,
+    /// and expansion state) on child subagent views after `session/load` replay, and
+    /// performs a single batched sync of cards, roles, and session message labels.
+    pub(crate) fn finish_subagents_after_replay(
+        &mut self,
+        mut snapshots: HashMap<String, ReplayedSubagentSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.subagents.tree.is_empty() && snapshots.is_empty() {
+            return;
+        }
+        let all_ids: Vec<String> = self
+            .subagents
+            .tree
+            .iter()
+            .map(|r| r.session_id.clone())
+            .collect();
+        for sid in &all_ids {
+            let _ = self.ensure_subagent_view(sid, cx);
+        }
+        for sid in &all_ids {
+            if let Some(child_view) = self.subagents.views.get(sid).cloned() {
+                let snap = snapshots.remove(sid);
+                let (tool_count, latest_activity, info_title) = child_view.update(cx, |cv, cx| {
+                    if let Some(snap) = snap {
+                        cv.model.restore_tool_diffs(&snap.tool_diffs);
+                        cv.model.restore_user_images(&snap.user_images);
+                        cv.model.restore_turn_timestamps(&snap.turn_timestamps);
+                        cv.model
+                            .restore_tool_group_elapsed(&snap.tool_group_elapsed);
+                        let _ = cv
+                            .model
+                            .restore_expanded_state(&snap.expanded_groups, &snap.expanded_tools);
+                        cv.rehydrate_expanded_offloaded_tools(cx);
+                    }
+                    let count = cv.model.items.len();
+                    cv.apply_ops(vec![ListOp::Reset(count)]);
+                    cx.notify();
+                    let (tc, act) = cv.model.latest_activity_summary();
+                    (tc, act, cv.model.session_info_title.clone())
+                });
+                if let Some(rec) = self.subagents.tree.get_mut(sid) {
+                    rec.tool_count = tool_count;
+                    rec.latest_activity = latest_activity;
+                    if info_title.is_some() {
+                        rec.session_info_title = info_title;
+                    }
+                }
+            }
+        }
+        for sid in &all_ids {
+            self.sync_child_role_state(sid, cx);
+            // Root `list_state` will be reset once by caller right after replay completes.
+            self.sync_subagent_card_on_parent_inner(sid, false, cx);
+        }
+        self.refresh_all_session_message_labels_inner(false, cx);
+        self.subagents.revision = self.subagents.revision.wrapping_add(1);
+    }
+
     /// Discards live subagent capabilities and active state when reconnecting via `load`/`resume`.
     pub(crate) fn discard_subagents_live_state_for_reconnect(&mut self, cx: &mut Context<Self>) {
         if self.subagents.tree.is_empty() {
@@ -950,16 +1287,58 @@ impl ChatView {
         self.subagents.revision = self.subagents.revision.wrapping_add(1);
     }
 
-    /// Cancels pending prompts across all descendants when closing the parent session.
+    /// Cancels pending prompts across all descendants and releases child entities on shutdown.
     pub(crate) fn shutdown_subagents(&mut self, cx: &mut Context<Self>) {
-        let views: Vec<Entity<ChatView>> = self.subagents.views.values().cloned().collect();
+        let views: Vec<Entity<ChatView>> = self.subagents.views.drain().map(|(_, v)| v).collect();
         for view in views {
             view.update(cx, |cv, cx| {
                 let _ = cv.cancel_pending_prompts();
+                cv.tool_blobs.in_flight.clear();
+                cv.tool_blobs.pending_review.clear();
                 cv.render_cache.clear_for_session_reset(&mut *cx);
             });
         }
         self.subagents.subscriptions.clear();
+    }
+
+    /// Prepares completed tool bodies for persistence across root and all child subagents.
+    pub(crate) fn prepare_completed_tools_for_persistence_with_subagents(
+        &mut self,
+        skip_turn: Option<i32>,
+        cx: &mut Context<Self>,
+    ) -> Vec<PreparedToolBlob> {
+        let mut blobs = self
+            .model
+            .prepare_completed_tools_for_persistence(skip_turn);
+        let views: Vec<Entity<ChatView>> = self.subagents.views.values().cloned().collect();
+        for child in views {
+            let child_blobs = child.update(cx, |cv, _| {
+                let child_skip = cv.model.active_streaming_turn_id();
+                cv.model.prepare_completed_tools_for_persistence(child_skip)
+            });
+            blobs.extend(child_blobs);
+        }
+        blobs
+    }
+
+    /// Offloads collapsed tool bodies and releases persisted image base64 across root and subagents.
+    pub(crate) fn offload_collapsed_tools_and_images_with_subagents(
+        &mut self,
+        skip_turn_id: Option<i32>,
+        cx: &mut Context<Self>,
+    ) {
+        let evicted_ids = self.model.offload_collapsed_tools(skip_turn_id);
+        self.evict_tool_multibuffers(&evicted_ids);
+        self.model.release_persisted_image_base64();
+        let views: Vec<Entity<ChatView>> = self.subagents.views.values().cloned().collect();
+        for child in views {
+            child.update(cx, |cv, _| {
+                let child_skip = cv.model.active_streaming_turn_id();
+                let child_evicted = cv.model.offload_collapsed_tools(child_skip);
+                cv.evict_tool_multibuffers(&child_evicted);
+                cv.model.release_persisted_image_base64();
+            });
+        }
     }
 
     /// Captures a [`PersistedChatSession`] including all announced subagent transcripts.
@@ -985,6 +1364,7 @@ impl ChatView {
                 title: rec.title.clone(),
                 session_info_title: rec.session_info_title.clone(),
                 description: rec.description.clone(),
+                model_label: rec.model_label.clone(),
                 cwd: rec.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
                 state,
                 order: rec.order,
@@ -1004,6 +1384,10 @@ impl ChatView {
         if subagents.is_empty() {
             return;
         }
+        // Pass 1: register all tree records before creating views / syncing cards so
+        // nested grandchildren never fall back onto the root view if out of order.
+        let mut sessions_to_restore: Vec<(String, PersistedChatSession)> =
+            Vec::with_capacity(subagents.len());
         for entry in subagents {
             let sid = entry.session_id.clone();
             let rec = SubagentRecord {
@@ -1012,6 +1396,7 @@ impl ChatView {
                 title: entry.title,
                 session_info_title: entry.session_info_title,
                 description: entry.description,
+                model_label: entry.model_label,
                 can_cancel: false,
                 state: entry.state,
                 cwd: entry.cwd.map(PathBuf::from),
@@ -1022,12 +1407,25 @@ impl ChatView {
                 order: entry.order,
             };
             self.subagents.tree.restore_record(rec);
+            sessions_to_restore.push((sid, entry.session));
+        }
+
+        // Pass 2: create child views and restore their models directly (zero JSON round-trip).
+        for (sid, persisted_session) in sessions_to_restore {
             if let Some(child_view) = self.ensure_subagent_view(&sid, cx) {
-                let json =
-                    serde_json::to_string(&entry.session).unwrap_or_else(|_| "[]".to_string());
                 let (tool_count, latest_activity) = child_view.update(cx, |cv, cx| {
-                    let op = cv.model.restore_items(&json);
+                    let (op, _, _) = cv.model.restore_persisted_session(persisted_session);
                     cv.apply_ops(vec![op]);
+                    if !cv.model.items.is_empty() {
+                        let total = cv.model.items.len() + 1;
+                        cv.list_state =
+                            ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
+                                .with_uniform_item_height(CHAT_LIST_ESTIMATED_ROW_HEIGHT);
+                        cv.list_state
+                            .set_smooth_scroll_enabled(cv.smooth_scroll_enabled);
+                        cv.scroll.is_top_aligned = false;
+                    }
+                    cv.rehydrate_expanded_offloaded_tools(cx);
                     cx.notify();
                     cv.model.latest_activity_summary()
                 });
@@ -1035,13 +1433,60 @@ impl ChatView {
                     rec.tool_count = tool_count;
                     rec.latest_activity = latest_activity;
                 }
-                self.sync_child_role_state(&sid, cx);
-                self.sync_subagent_card_on_parent(&sid, cx);
             }
+        }
+
+        // Pass 3: sync role state, parent cards, and session message labels once.
+        let ids: Vec<String> = self
+            .subagents
+            .tree
+            .iter()
+            .map(|r| r.session_id.clone())
+            .collect();
+        for sid in &ids {
+            self.sync_child_role_state(sid, cx);
+            self.sync_subagent_card_on_parent(sid, cx);
         }
         self.refresh_all_session_message_labels(cx);
         self.subagents.revision = self.subagents.revision.wrapping_add(1);
         cx.notify();
+    }
+
+    pub(crate) fn propagate_avatar_size_to_subagents(&self, size: f32, cx: &mut Context<Self>) {
+        for child in self.subagents.views.values() {
+            child.update(cx, |cv, cx| cv.set_avatar_size(size, cx));
+        }
+    }
+
+    pub(crate) fn propagate_avatars_to_subagents(&self, cx: &mut Context<Self>) {
+        let user_av = self.avatars.user_avatar.clone();
+        let user_bytes = self.avatars.user_avatar_bytes.clone();
+        let agent_av = self.avatars.agent_avatar.clone();
+        let agent_bytes = self.avatars.agent_avatar_bytes.clone();
+        for child in self.subagents.views.values() {
+            child.update(cx, |cv, cx| {
+                cv.avatars.user_avatar.clone_from(&user_av);
+                cv.avatars.user_avatar_bytes.clone_from(&user_bytes);
+                cv.avatars.agent_avatar.clone_from(&agent_av);
+                cv.avatars.agent_avatar_bytes.clone_from(&agent_bytes);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(crate) fn propagate_notifications_to_subagents(
+        &self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for child in self.subagents.views.values() {
+            child.update(cx, |cv, cx| {
+                if cv.notifications_enabled != enabled {
+                    cv.notifications_enabled = enabled;
+                    cx.notify();
+                }
+            });
+        }
     }
 
     pub(crate) fn propagate_theme_to_subagents(&self, theme: &ChatTheme, cx: &mut Context<Self>) {

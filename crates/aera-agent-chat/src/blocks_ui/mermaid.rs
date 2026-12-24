@@ -719,10 +719,10 @@ impl ChatView {
                     ),
             );
 
-        let drafts = self.inline_drafts_for_item(item_id);
+        let drafts = self.inline_drafts_for_item(item_id, cx);
 
         let body: AnyElement = if showing_code {
-            self.render_mermaid_code_body(idx, item, resolved_sel)
+            self.render_mermaid_code_body(idx, item, &drafts, resolved_sel)
         } else {
             match status {
                 Some(
@@ -846,7 +846,7 @@ impl ChatView {
                             .text_color(t.danger)
                             .child(format!("Mermaid render error: {err}")),
                     )
-                    .child(self.render_mermaid_code_body(idx, item, resolved_sel))
+                    .child(self.render_mermaid_code_body(idx, item, &drafts, resolved_sel))
                     .into_any_element(),
             }
         };
@@ -875,7 +875,7 @@ impl ChatView {
             .child(card)
             .children(
                 drafts
-                    .into_iter()
+                    .iter()
                     .map(|draft| self.render_inline_quote_composer(draft, cx)),
             )
             .into_any_element()
@@ -885,6 +885,7 @@ impl ChatView {
         &self,
         idx: usize,
         item: &ChatBlockItem,
+        drafts: &[super::RenderableInlineDraft],
         resolved_sel: Option<ResolvedSelection>,
     ) -> AnyElement {
         let super::CachedCodeRender {
@@ -892,7 +893,6 @@ impl ChatView {
             highlights: base_hl,
             ..
         } = self.cached_code_render(item);
-        let drafts = self.inline_drafts_for_item(item.id);
         let quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));

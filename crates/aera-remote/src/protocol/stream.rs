@@ -201,6 +201,8 @@ pub struct AcpElicitationCompletePayload {
 pub struct ReplayCompletePayload {
     pub after_seq: u64,
     pub head_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
     #[serde(default)]
     pub agent_name: Option<String>,
     #[serde(default)]

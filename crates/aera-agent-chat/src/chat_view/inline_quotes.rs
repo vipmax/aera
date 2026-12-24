@@ -73,6 +73,7 @@ impl ChatView {
             let mut grew = false;
             let mut term_cb = None;
             let mut mb_ent = None;
+            let mut subagent_target = None;
             let mut cur_item_id = None;
 
             if let Some(d) = this
@@ -103,6 +104,11 @@ impl ChatView {
                     .as_ref()
                     .filter(|mb| !mb.detached)
                     .and_then(|mb| mb.mb_view.upgrade());
+                subagent_target = d
+                    .subagent
+                    .as_ref()
+                    .filter(|sub| !sub.detached)
+                    .and_then(|sub| sub.child_chat.upgrade().map(|c| (c, sub.child_item_id)));
                 cur_item_id = (d.item_id != u64::MAX).then_some(d.item_id);
             }
 
@@ -121,20 +127,35 @@ impl ChatView {
                 match role {
                     QuoteInputRole::Inline => {
                         if let Some(chat_item_id) = cur_item_id {
-                            this.pin_scroll_to_visual_top();
+                            this.pin_scroll_to_visual_top(cx);
                             this.scroll.pending_reveal_inline_quote =
                                 Some((chat_item_id, draft_id));
                             this.remeasure_item_by_id(chat_item_id);
+                        } else if let Some((ref child, child_item_id)) = subagent_target {
+                            child.update(cx, |cv, cx| {
+                                cv.pin_scroll_to_visual_top(cx);
+                                cv.scroll.pending_reveal_inline_quote =
+                                    Some((child_item_id, draft_id));
+                                cv.remeasure_item_by_id(child_item_id);
+                                cx.notify();
+                            });
                         }
                     }
                     QuoteInputRole::Composer => {
                         this.scroll.pending_reveal_composer = true;
                         if let Some(chat_item_id) = cur_item_id {
                             this.remeasure_item_by_id(chat_item_id);
+                        } else if let Some((ref child, child_item_id)) = subagent_target {
+                            child.update(cx, |cv, cx| {
+                                cv.remeasure_item_by_id(child_item_id);
+                                cx.notify();
+                            });
                         }
                     }
                 }
                 this.remeasure_composer_row();
+            } else if synced && let Some((ref child, _)) = subagent_target {
+                child.update(cx, |_, cx| cx.notify());
             }
             if synced || size_changed {
                 cx.notify();
@@ -222,6 +243,40 @@ impl ChatView {
         })
     }
 
+    pub(crate) fn has_active_inline_quote_for_item(&self, item_id: u64, cx: &App) -> bool {
+        if let Some(ref role) = self.subagent_role {
+            return role.root_chat.upgrade().is_some_and(|root| {
+                root.read(cx).queue.inline_quote_drafts.iter().any(|d| {
+                    d.subagent.as_ref().is_some_and(|sub| {
+                        !sub.detached
+                            && sub.subagent_session_id == role.session_id
+                            && sub.child_item_id == item_id
+                    })
+                })
+            });
+        }
+        self.queue.inline_quote_drafts.iter().any(|d| {
+            d.multibuffer.is_none()
+                && d.terminal.is_none()
+                && d.markdown.is_none()
+                && d.subagent.is_none()
+                && d.item_id == item_id
+        })
+    }
+
+    pub(crate) fn has_any_inline_quote_for_view(&self, cx: &App) -> bool {
+        if let Some(ref role) = self.subagent_role {
+            return role.root_chat.upgrade().is_some_and(|root| {
+                root.read(cx).queue.inline_quote_drafts.iter().any(|d| {
+                    d.subagent.as_ref().is_some_and(|sub| {
+                        !sub.detached && sub.subagent_session_id == role.session_id
+                    })
+                })
+            });
+        }
+        !self.queue.inline_quote_drafts.is_empty()
+    }
+
     pub(super) fn inline_quote_sort_key(
         &self,
         d: &InlineQuoteDraft,
@@ -235,7 +290,26 @@ impl ChatView {
                 .position(|b| b.id == d.item_id)
                 .unwrap_or(usize::MAX)
         };
-        if let Some(ref mb) = d.multibuffer {
+        if let Some(ref sub) = d.subagent {
+            let sub_order = self
+                .subagents
+                .tree
+                .get(&sub.subagent_session_id)
+                .map_or(usize::MAX, |r| r.order);
+            let inner = if let Some(ref mb) = d.multibuffer {
+                mb.start_code_offset
+            } else {
+                d.selected_range.start
+            };
+            (
+                usize::MAX,
+                4,
+                sub_order,
+                usize::try_from(sub.child_item_id).unwrap_or(usize::MAX),
+                inner,
+                d.id,
+            )
+        } else if let Some(ref mb) = d.multibuffer {
             (
                 item_ix,
                 1,
@@ -366,6 +440,32 @@ impl ChatView {
         self.selection_state.is_selecting = false;
         self.selection_state.drag_pos = None;
 
+        if let Some(role) = self.subagent_role.clone() {
+            let root = role.root_chat.upgrade()?;
+            let child_weak = cx.weak_entity();
+            let (draft_id, input) = root.update(cx, |root_view, cx| {
+                root_view.open_inline_quote_from_subagent(
+                    child_weak,
+                    role.session_id,
+                    role.title,
+                    item_id,
+                    selected_range,
+                    selected_text,
+                    context_text,
+                    window,
+                    cx,
+                )
+            });
+            self.pin_scroll_to_visual_top(cx);
+            self.scroll.pending_reveal_inline_quote = Some((item_id, draft_id));
+            self.remeasure_item_by_id(item_id);
+            if self.row_bounds(target_ix).is_none() {
+                self.list_state.scroll_to_reveal_item(target_ix);
+            }
+            cx.notify();
+            return Some(input);
+        }
+
         if let Some(existing) = self
             .queue
             .inline_quote_drafts
@@ -406,11 +506,12 @@ impl ChatView {
             multibuffer: None,
             terminal: None,
             markdown: None,
+            subagent: None,
             _subscriptions: subscriptions,
         });
 
         window.focus(&focus, cx);
-        self.pin_scroll_to_visual_top();
+        self.pin_scroll_to_visual_top(cx);
         self.scroll.pending_reveal_inline_quote = Some((item_id, draft_id));
         self.remeasure_item_by_id(item_id);
         self.remeasure_composer_row();
@@ -419,6 +520,79 @@ impl ChatView {
         }
         cx.notify();
         Some(return_input)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_inline_quote_from_subagent(
+        &mut self,
+        child_chat: WeakEntity<Self>,
+        subagent_session_id: String,
+        subagent_title: String,
+        child_item_id: u64,
+        selected_range: std::ops::Range<usize>,
+        selected_text: String,
+        context_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (u64, Entity<PromptInput>) {
+        if let Some(existing) = self.queue.inline_quote_drafts.iter().find(|d| {
+            d.subagent.as_ref().is_some_and(|sub| {
+                !sub.detached
+                    && sub.subagent_session_id == subagent_session_id
+                    && sub.child_item_id == child_item_id
+            }) && d.selected_range == selected_range
+        }) {
+            let focus = existing.input.focus_handle(cx);
+            let id = existing.id;
+            let input = existing.input.clone();
+            window.focus(&focus, cx);
+            cx.notify();
+            return (id, input);
+        }
+
+        let draft_id = self.queue.next_inline_quote_id;
+        self.queue.next_inline_quote_id += 1;
+
+        let source_label: SharedString = if subagent_title.trim().is_empty() {
+            "Subagent".into()
+        } else {
+            subagent_title.clone().into()
+        };
+
+        let (input, composer_input, subscriptions, initial_len, initial_lines) =
+            Self::create_inline_quote_inputs(draft_id, InlineQuoteStyle::Compact, "", cx);
+        let focus = input.focus_handle(cx);
+        let return_input = input.clone();
+        self.queue.inline_quote_drafts.push(InlineQuoteDraft {
+            id: draft_id,
+            item_id: u64::MAX,
+            source_label,
+            selected_range,
+            selected_text,
+            context_text,
+            input,
+            composer_input,
+            last_content_len: initial_len,
+            last_image_count: 0,
+            last_explicit_lines: initial_lines,
+            multibuffer: None,
+            terminal: None,
+            markdown: None,
+            subagent: Some(SubagentQuoteTarget {
+                child_chat,
+                subagent_session_id,
+                subagent_title,
+                child_item_id,
+                detached: false,
+            }),
+            _subscriptions: subscriptions,
+        });
+
+        window.focus(&focus, cx);
+        self.scroll.pending_reveal_composer = true;
+        self.remeasure_composer_row();
+        cx.notify();
+        (draft_id, return_input)
     }
 
     pub(crate) fn update_inline_quote_mb_view(
@@ -802,6 +976,7 @@ impl ChatView {
                 detached: false,
                 callbacks,
             }),
+            subagent: None,
             _subscriptions: subscriptions,
         });
 
@@ -876,6 +1051,7 @@ impl ChatView {
                 callbacks,
             }),
             markdown: None,
+            subagent: None,
             _subscriptions: subscriptions,
         });
 
@@ -909,8 +1085,50 @@ impl ChatView {
             {
                 (md.callbacks.remove_slot)(md.slot_id, cx);
             }
+            if let Some(sub) = draft.subagent
+                && !sub.detached
+                && let Some(child) = sub.child_chat.upgrade()
+            {
+                child.update(cx, |cv, cx| {
+                    cv.remeasure_item_by_id(sub.child_item_id);
+                    cx.notify();
+                });
+            }
         }
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_inline_quote_from_subagent_multibuffer_event(
+        &mut self,
+        child_chat: WeakEntity<Self>,
+        subagent_session_id: String,
+        subagent_title: String,
+        mb_view: &Entity<aera_multibuffer::MultiBufferView>,
+        child_item_id: u64,
+        ev: &aera_multibuffer::MultiBufferEvent,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PromptInput>> {
+        let input = self.open_inline_quote_from_multibuffer_event(mb_view, None, ev, cx)?;
+        if let Some(draft) = self
+            .queue
+            .inline_quote_drafts
+            .iter_mut()
+            .rev()
+            .find(|d| d.input == input)
+        {
+            if let Some(ref mut mb) = draft.multibuffer {
+                mb.item_id = Some(child_item_id);
+            }
+            draft.subagent = Some(SubagentQuoteTarget {
+                child_chat,
+                subagent_session_id,
+                subagent_title,
+                child_item_id,
+                detached: false,
+            });
+        }
+        Some(input)
     }
 
     pub fn open_inline_quote_from_multibuffer_event(
@@ -1051,12 +1269,13 @@ impl ChatView {
             }),
             terminal: None,
             markdown: None,
+            subagent: None,
             _subscriptions: subscriptions,
         });
 
         self.scroll.pending_focus_handle = Some(focus);
         if let Some(chat_item_id) = item_id {
-            self.pin_scroll_to_visual_top();
+            self.pin_scroll_to_visual_top(cx);
             self.scroll.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
             self.remeasure_item_by_id(chat_item_id);
             if let Some(target_ix) = self.model.items.iter().position(|b| b.id == chat_item_id)
@@ -1154,6 +1373,20 @@ impl ChatView {
         if let Some(ref mut md) = d.markdown {
             md.detached = true;
         }
+        let detached_subagent = d
+            .subagent
+            .as_mut()
+            .filter(|sub| !sub.detached)
+            .and_then(|sub| {
+                sub.detached = true;
+                sub.child_chat.upgrade().map(|c| (c, sub.child_item_id))
+            });
+        if let Some((child, child_item_id)) = detached_subagent {
+            child.update(cx, |cv, cx| {
+                cv.remeasure_item_by_id(child_item_id);
+                cx.notify();
+            });
+        }
         if old_item_id != u64::MAX {
             self.remeasure_item_by_id(old_item_id);
         }
@@ -1195,6 +1428,34 @@ impl ChatView {
             (m.callbacks.remove_slot)(m.slot_id, cx);
             m.callbacks.focus_source.clone()
         });
+        let removed_subagent_sid = removed
+            .subagent
+            .as_ref()
+            .filter(|s| !s.detached)
+            .map(|s| s.subagent_session_id.clone());
+        let removed_subagent_child = removed
+            .subagent
+            .as_ref()
+            .filter(|s| !s.detached)
+            .and_then(|s| s.child_chat.upgrade().map(|c| (c, s.child_item_id)));
+        if let Some((ref child, child_item_id)) = removed_subagent_child {
+            let child_has_remaining = removed_subagent_sid.as_deref().is_some_and(|sid| {
+                self.queue.inline_quote_drafts.iter().any(|d| {
+                    d.subagent
+                        .as_ref()
+                        .is_some_and(|s| !s.detached && s.subagent_session_id == sid)
+                })
+            });
+            child.update(cx, |cv, cx| {
+                cv.remeasure_item_by_id(child_item_id);
+                if !child_has_remaining
+                    && std::mem::take(&mut cv.scroll.restore_tail_on_inline_quote_dismiss)
+                {
+                    cv.scroll_to_end();
+                }
+                cx.notify();
+            });
+        }
         if removed.item_id != u64::MAX {
             self.remeasure_item_by_id(removed.item_id);
         }
@@ -1206,16 +1467,32 @@ impl ChatView {
         }
         if let Some(window) = window {
             let from_composer = removed.composer_input.focus_handle(cx).is_focused(window);
-            if let Some(last) = self.queue.inline_quote_drafts.last() {
-                let focus = if from_composer {
-                    last.composer_input.focus_handle(cx)
+            if from_composer {
+                if let Some(last) = self.queue.inline_quote_drafts.last() {
+                    let focus = last.composer_input.focus_handle(cx);
+                    window.focus(&focus, cx);
                 } else {
-                    last.input.focus_handle(cx)
-                };
-                window.focus(&focus, cx);
-            } else if from_composer {
-                let focus = self.input_state.focus_handle(cx);
-                window.focus(&focus, cx);
+                    let focus = self.input_state.focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            } else if let Some((child, _)) = removed_subagent_child {
+                let next_same_subagent = removed_subagent_sid.as_deref().and_then(|sid| {
+                    self.queue.inline_quote_drafts.iter().rev().find(|d| {
+                        d.subagent
+                            .as_ref()
+                            .is_some_and(|s| !s.detached && s.subagent_session_id == sid)
+                    })
+                });
+                if let Some(next_d) = next_same_subagent {
+                    let focus = next_d.input.focus_handle(cx);
+                    window.focus(&focus, cx);
+                } else if let Some(mb_ent) = removed_mb_view {
+                    let focus = mb_ent.focus_handle(cx);
+                    window.focus(&focus, cx);
+                } else {
+                    let focus = child.read(cx).focus_handle.clone();
+                    window.focus(&focus, cx);
+                }
             } else if let Some(mb_ent) = removed_mb_view {
                 let focus = mb_ent.focus_handle(cx);
                 window.focus(&focus, cx);
@@ -1223,6 +1500,14 @@ impl ChatView {
                 focus_source(window, cx);
             } else if let Some(focus_source) = removed_md_focus {
                 focus_source(window, cx);
+            } else if let Some(last) = self.queue.inline_quote_drafts.iter().rev().find(|d| {
+                d.subagent.is_none()
+                    && d.multibuffer.is_none()
+                    && d.terminal.is_none()
+                    && d.markdown.is_none()
+            }) {
+                let focus = last.input.focus_handle(cx);
+                window.focus(&focus, cx);
             } else {
                 window.focus(&self.focus_handle, cx);
             }
@@ -1270,7 +1555,7 @@ impl ChatView {
 ",
             );
             let formatted = if let Some(ref mb) = draft.multibuffer {
-                format_code_quote_prompt(
+                let code_body = format_code_quote_prompt(
                     &mb.file_path,
                     mb.end_file_path.as_deref(),
                     mb.start_lineno,
@@ -1278,7 +1563,17 @@ impl ChatView {
                     &draft.context_text,
                     &draft.selected_text,
                     &joined_user_text,
-                )
+                );
+                if let Some(ref sub) = draft.subagent {
+                    let title = sub.subagent_title.trim();
+                    if title.is_empty() || code_body.is_empty() {
+                        code_body
+                    } else {
+                        format!("From subagent \"{title}\":\n{code_body}")
+                    }
+                } else {
+                    code_body
+                }
             } else if let Some(ref term) = draft.terminal {
                 format_terminal_quote_prompt(
                     &term.command,
@@ -1293,6 +1588,13 @@ impl ChatView {
                     None,
                     md.start_lineno,
                     md.end_lineno,
+                    &draft.context_text,
+                    &draft.selected_text,
+                    &joined_user_text,
+                )
+            } else if let Some(ref sub) = draft.subagent {
+                format_subagent_quote_prompt(
+                    &sub.subagent_title,
                     &draft.context_text,
                     &draft.selected_text,
                     &joined_user_text,
@@ -1333,7 +1635,25 @@ impl ChatView {
             .iter()
             .filter_map(|d| (d.item_id != u64::MAX).then_some(d.item_id))
             .collect();
+        let subagent_children_to_restore: Vec<Entity<Self>> = self
+            .queue
+            .inline_quote_drafts
+            .iter()
+            .filter_map(|d| {
+                let sub = d.subagent.as_ref()?;
+                (!sub.detached).then(|| sub.child_chat.upgrade()).flatten()
+            })
+            .collect();
         self.clear_all_inline_quote_drafts(cx);
+        for child in subagent_children_to_restore {
+            child.update(cx, |cv, cx| {
+                cv.scroll.pending_focus_handle = Some(cv.focus_handle.clone());
+                if std::mem::take(&mut cv.scroll.restore_tail_on_inline_quote_dismiss) {
+                    cv.scroll_to_end();
+                }
+                cx.notify();
+            });
+        }
         self.scroll.pending_restore_focus = true;
 
         let mut parts = Vec::new();

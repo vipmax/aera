@@ -55,13 +55,13 @@ pub(super) const TRASH_SVG: &[u8] = br#"<svg width="16" height="16" viewBox="0 0
 pub(super) const BELL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M12.2 5.75a4.2 4.2 0 1 0-8.4 0c0 4-1.55 5.15-1.55 5.15h11.5c0 0-1.55-1.15-1.55-5.15"/><path d="M6.65 13.95a1.55 1.55 0 0 0 2.7 0"/></svg>"#;
 pub(super) const BELL_OFF_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M5.9 2.11A4.2 4.2 0 0 1 12.2 5.75c0 1.85.32 3.15.72 3.95"/><path d="M4.13 4.13A4.2 4.2 0 0 0 3.8 5.75c0 4-1.55 5.15-1.55 5.15h7.6"/><path d="M6.65 13.95a1.55 1.55 0 0 0 2.7 0"/><path d="M2.25 2.25l11.5 11.5"/></svg>"#;
 
-pub(super) struct HeaderTooltip {
+pub(crate) struct HeaderTooltip {
     text: SharedString,
 }
 
 impl HeaderTooltip {
     #[allow(clippy::new_ret_no_self)]
-    pub(super) fn new(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+    pub(crate) fn new(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
         let text = text.into();
         cx.new(|_| Self { text }).into()
     }
@@ -312,8 +312,38 @@ impl AgentPanel {
         });
 
         let store_nav_sub = cx.subscribe(&store, |this, _, ev: &SubagentPanelNavigation, cx| {
-            if !ev.open_in_new_panel && this.active_session == Some(ev.root_session_id) {
-                this.active_subagent_id.clone_from(&ev.target_subagent_id);
+            if !ev.open_in_new_panel
+                && this.active_session == Some(ev.root_session_id)
+                && this.active_subagent_id == ev.source_subagent_id
+            {
+                this.sessions_popover = None;
+                this.context_menu = None;
+                let (validated_target, target_chat, is_subagent) = {
+                    let store_ref = this.store.read(cx);
+                    if let Some(sess) = store_ref.get(ev.root_session_id) {
+                        if let Some(ref tid) = ev.target_subagent_id
+                            && let Some(child) = sess.subagent_chat(tid, cx)
+                        {
+                            (Some(tid.clone()), Some(child), true)
+                        } else {
+                            (None, Some(sess.chat.clone()), false)
+                        }
+                    } else {
+                        (None, None, false)
+                    }
+                };
+                this.active_subagent_id = validated_target;
+                if let Some(chat) = target_chat {
+                    let focus = if is_subagent {
+                        chat.read(cx).focus_handle.clone()
+                    } else {
+                        chat.read(cx).input_focus_handle(cx)
+                    };
+                    chat.update(cx, |cv, cx| {
+                        cv.scroll.pending_focus_handle = Some(focus);
+                        cx.notify();
+                    });
+                }
                 cx.notify();
             }
         });
@@ -443,6 +473,21 @@ impl AgentPanel {
         self.active_subagent_id.as_deref()
     }
 
+    /// Returns `true` when this panel is currently displaying a child subagent view.
+    pub fn is_viewing_subagent(&self, cx: &App) -> bool {
+        let Some(id) = self.active_session else {
+            return false;
+        };
+        let Some(ref sub_id) = self.active_subagent_id else {
+            return false;
+        };
+        self.store
+            .read(cx)
+            .get(id)
+            .and_then(|session| session.subagent_chat(sub_id, cx))
+            .is_some_and(|child| child.read(cx).is_subagent())
+    }
+
     /// Active [`ChatView`] open in this panel (child subagent view if viewing one, else root).
     pub fn active_chat_view(&self, cx: &App) -> Option<Entity<crate::ChatView>> {
         let id = self.active_session?;
@@ -453,6 +498,16 @@ impl AgentPanel {
             return Some(child);
         }
         Some(session.chat.clone())
+    }
+
+    /// Root [`ChatView`] for the active session in this panel (always the interactive parent chat,
+    /// even when this panel is currently inspecting a read-only subagent).
+    pub fn root_chat_view(&self, cx: &App) -> Option<Entity<crate::ChatView>> {
+        let id = self.active_session?;
+        self.store
+            .read(cx)
+            .get(id)
+            .map(|session| session.chat.clone())
     }
 
     /// Name of the active session's agent, if a session is currently open.
@@ -488,18 +543,10 @@ impl AgentPanel {
             .map_or_else(|| root_chat.clone(), |(_, c)| c.clone());
         let chat_ref = chat.read(cx);
         let subagent_role = chat_ref.subagent_role().cloned();
-        let is_subagent = subagent_role.is_some();
         let has_config_options = !chat_ref.model.config_options.is_empty();
         let label = chat_ref.model.selected_model_label().to_string();
-        let is_streaming = if let Some(ref role) = subagent_role {
-            role.state.is_active()
-        } else {
-            chat_ref.model.is_streaming
-        };
-        let can_cancel_subagent = subagent_role
-            .as_ref()
-            .is_some_and(|r| r.can_cancel && r.state.is_active());
-        let can_send = !is_subagent && chat_ref.can_send(cx);
+        let is_streaming = chat_ref.model.is_streaming;
+        let can_send = subagent_role.is_none() && chat_ref.can_send(cx);
         let notifications_enabled = root_chat.read(cx).notifications_enabled;
         let context_usage = chat_ref.model.context_usage;
         let context_pct = context_usage.map_or(0, |u| u.percentage());
@@ -507,30 +554,334 @@ impl AgentPanel {
             .map_or_else(|| "Context usage: 0%".to_string(), |u| u.tooltip_text())
             .into();
 
+        let icon_scale = aera_ui::icon_scale();
+        let header_btn_w = px((24.0 * icon_scale).max(20.0));
+        let header_btn_h = px((22.0 * icon_scale).max(18.0));
+
+        let build_context_ring = || {
+            div()
+                .id(("header-context-ring", id))
+                .w(header_btn_w)
+                .h(header_btn_h)
+                .rounded(aera_ui::rem_px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .tooltip(move |_, cx| HeaderTooltip::new(context_tooltip.clone(), cx))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            let scale = aera_ui::icon_scale();
+                            let center = Point::new(
+                                bounds.origin.x + bounds.size.width * 0.5,
+                                bounds.origin.y + bounds.size.height * 0.5,
+                            );
+                            let radius = 5.2_f32 * scale;
+                            let stroke = px(1.4 * scale);
+
+                            let mut track = PathBuilder::stroke(stroke);
+                            for i in 0..=32 {
+                                let angle = (i as f32 / 32.0) * std::f32::consts::TAU;
+                                let pt = Point::new(
+                                    center.x + px(radius * angle.cos()),
+                                    center.y + px(radius * angle.sin()),
+                                );
+                                if i == 0 {
+                                    track.move_to(pt);
+                                } else {
+                                    track.line_to(pt);
+                                }
+                            }
+                            if let Ok(path) = track.build() {
+                                window.paint_path(path, icon_color.opacity(0.35));
+                            }
+
+                            if context_pct > 0 {
+                                let fraction = (f32::from(context_pct) / 100.0).clamp(0.0, 1.0);
+                                let steps = ((fraction * 32.0).ceil() as usize).max(2);
+                                let total_angle = fraction * std::f32::consts::TAU;
+                                let start_angle = -std::f32::consts::FRAC_PI_2;
+
+                                let mut arc = PathBuilder::stroke(stroke);
+                                for i in 0..=steps {
+                                    let angle =
+                                        start_angle + (i as f32 / steps as f32) * total_angle;
+                                    let pt = Point::new(
+                                        center.x + px(radius * angle.cos()),
+                                        center.y + px(radius * angle.sin()),
+                                    );
+                                    if i == 0 {
+                                        arc.move_to(pt);
+                                    } else {
+                                        arc.line_to(pt);
+                                    }
+                                }
+                                if let Ok(path) = arc.build() {
+                                    window.paint_path(path, icon_color);
+                                }
+                            }
+                        },
+                    )
+                    .size(aera_ui::icon_px(13.)),
+                )
+        };
+
+        if let Some(role) = subagent_role {
+            let has_pending_approval =
+                chat_ref.has_pending_permission() || chat_ref.has_pending_elicitation();
+            let can_cancel_subagent = role.can_cancel && role.state.is_active();
+            let (status_color, status_label) =
+                crate::blocks_ui::subagent_state_colors(&role.state, has_pending_approval, &theme);
+            let panel_for_crumbs = self.self_handle.clone();
+            let chat_for_crumb_split = root_chat.clone();
+            let chat_for_cancel = root_chat.clone();
+            let cancel_sid = role.session_id.clone();
+            let source_sid = Some(role.session_id.clone());
+
+            let has_nested_crumbs = role.breadcrumbs.len() > 2;
+            let mut crumb_row = div()
+                .min_w_0()
+                .overflow_hidden()
+                .h(aera_ui::rem_px(22.))
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .gap(px(5.));
+            if has_nested_crumbs {
+                let last_ix = role.breadcrumbs.len().saturating_sub(1);
+                for (ix, (crumb_target, crumb_label)) in role.breadcrumbs.iter().enumerate() {
+                    let is_last = ix == last_ix;
+                    if ix > 0 {
+                        crumb_row = crumb_row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.dim)
+                                .child("/"),
+                        );
+                    }
+                    if is_last {
+                        crumb_row = crumb_row.child(
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.fg)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(crumb_label.clone()),
+                        );
+                    } else {
+                        let target = crumb_target.clone();
+                        let source = source_sid.clone();
+                        let panel_nav = panel_for_crumbs.clone();
+                        let root_nav = chat_for_crumb_split.clone();
+                        crumb_row = crumb_row.child(
+                            div()
+                                .id(("header-subagent-crumb", ix))
+                                .min_w_0()
+                                .max_w(px(120.))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .hover(move |s| s.bg(hover_bg))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(crumb_label.clone())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if ev.modifiers.shift {
+                                            root_nav.update(cx, |_, cx| {
+                                                cx.emit(
+                                                    super::chat_view::SubagentNavigateRequested {
+                                                        source_subagent_id: source.clone(),
+                                                        target_subagent_id: target.clone(),
+                                                        open_in_new_panel: true,
+                                                    },
+                                                );
+                                            });
+                                        } else if let Some(panel) = panel_nav.upgrade() {
+                                            panel.update(cx, |p, cx| {
+                                                p.navigate_in_place_with_window(
+                                                    target.as_deref(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                ),
+                        );
+                    }
+                }
+            } else {
+                crumb_row = crumb_row
+                    .child(
+                        svg()
+                            .data(crate::blocks_ui::SUBAGENT_ROBOT_SVG)
+                            .size(aera_ui::icon_px(13.))
+                            .flex_shrink_0()
+                            .text_color(theme.purple),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.fg)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(role.title),
+                    );
+            }
+
+            let agent_name = session.agent_name.trim();
+            let observed_model = chat_ref
+                .model
+                .observed_model_label()
+                .or_else(|| role.model_label.clone());
+            let subagent_meta_text: Option<String> = match (agent_name.is_empty(), observed_model) {
+                (false, Some(model)) => Some(format!("{agent_name} · {model}")),
+                (true, Some(model)) => Some(model),
+                (false, None) => Some(agent_name.to_string()),
+                (true, None) => None,
+            };
+            let subagent_meta_tooltip: Option<SharedString> =
+                subagent_meta_text.as_ref().map(|meta| {
+                    let desc = role
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match desc {
+                        Some(d) => SharedString::from(format!("{meta} — {d} (read-only)")),
+                        None => SharedString::from(format!("{meta} (read-only)")),
+                    }
+                });
+            let subagent_model =
+                subagent_meta_text
+                    .zip(subagent_meta_tooltip)
+                    .map(|(meta_label, tip)| {
+                        div()
+                            .id(("header-subagent-model", id))
+                            .h(aera_ui::rem_px(22.))
+                            .max_w(px(220.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted)
+                            .tooltip(move |_, cx| HeaderTooltip::new(tip.clone(), cx))
+                            .child(div().truncate().child(meta_label))
+                    });
+
+            let status_dot: AnyElement = if role.state.is_running() && !has_pending_approval {
+                crate::aura::synced_pulse_element(
+                    ("header-subagent-dot", id),
+                    div().size(px(6.)).rounded_full().bg(status_color),
+                    std::time::Duration::from_millis(crate::aura::AURA_BREATHE_DURATION_MS),
+                    |el, delta| {
+                        let v = gpui::pulsating_between(0.0, 1.0)(delta);
+                        el.opacity(0.35 + 0.65 * v)
+                    },
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(status_color)
+                    .flex_shrink_0()
+                    .into_any_element()
+            };
+
+            let stop_btn = can_cancel_subagent.then(|| {
+                div()
+                    .id(("header-subagent-stop-btn", id))
+                    .w(header_btn_w)
+                    .h(header_btn_h)
+                    .rounded(aera_ui::rem_px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(|_, cx| HeaderTooltip::new("Stop Subagent", cx))
+                    .child(
+                        div()
+                            .size(aera_ui::icon_px(10.))
+                            .rounded(aera_ui::icon_px(2.5))
+                            .bg(theme.danger.opacity(0.9)),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        chat_for_cancel.update(cx, |root, cx| {
+                            root.cancel_subagent(&cancel_sid, cx);
+                        });
+                    })
+            });
+
+            return Some(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(crumb_row)
+                    .when_some(subagent_model, gpui::ParentElement::child)
+                    .when(context_usage.is_some(), |d| d.child(build_context_ring()))
+                    .when_some(stop_btn, gpui::ParentElement::child)
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(status_dot)
+                            .child(
+                                div()
+                                    .text_size(aera_ui::rem_px(11.))
+                                    .text_color(
+                                        if role.state.is_active()
+                                            || role.state.is_error()
+                                            || has_pending_approval
+                                        {
+                                            status_color
+                                        } else {
+                                            theme.dim
+                                        },
+                                    )
+                                    .child(status_label),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let context_ring = build_context_ring();
         let bounds_for_canvas = Rc::clone(&self.selector_bounds);
         let bounds_for_click = Rc::clone(&self.selector_bounds);
         let chat_for_menu = root_chat.clone();
         let chat_for_bell = root_chat.clone();
         let chat_for_action = root_chat.clone();
-        let subagent_id_for_cancel = viewing_subagent.as_ref().map(|(sid, _)| sid.clone());
         let panel_for_new = self.self_handle.clone();
 
-        let model_selector = if is_subagent {
-            has_config_options.then(|| {
-                div()
-                    .id(("header-subagent-model", id))
-                    .h(aera_ui::rem_px(22.))
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.muted)
-                    .tooltip(|_, cx| HeaderTooltip::new("Subagent model (read-only)", cx))
-                    .child(div().truncate().child(label))
-                    .into_any_element()
-            })
-        } else if chat_ref.acp.is_connecting && !has_config_options {
+        let model_selector = if chat_ref.acp.is_connecting && !has_config_options {
             let dots = match chat_ref.acp.connecting_tick % 4 {
                 0 => "",
                 1 => ".",
@@ -600,77 +951,6 @@ impl AgentPanel {
             })
         };
 
-        let icon_scale = aera_ui::icon_scale();
-        let header_btn_w = px((24.0 * icon_scale).max(20.0));
-        let header_btn_h = px((22.0 * icon_scale).max(18.0));
-
-        let context_ring = div()
-            .id(("header-context-ring", id))
-            .w(header_btn_w)
-            .h(header_btn_h)
-            .rounded(aera_ui::rem_px(5.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .tooltip(move |_, cx| HeaderTooltip::new(context_tooltip.clone(), cx))
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, (), window, _| {
-                        let scale = aera_ui::icon_scale();
-                        let center = Point::new(
-                            bounds.origin.x + bounds.size.width * 0.5,
-                            bounds.origin.y + bounds.size.height * 0.5,
-                        );
-                        let radius = 5.2_f32 * scale;
-                        let stroke = px(1.4 * scale);
-
-                        let mut track = PathBuilder::stroke(stroke);
-                        for i in 0..=32 {
-                            let angle = (i as f32 / 32.0) * std::f32::consts::TAU;
-                            let pt = Point::new(
-                                center.x + px(radius * angle.cos()),
-                                center.y + px(radius * angle.sin()),
-                            );
-                            if i == 0 {
-                                track.move_to(pt);
-                            } else {
-                                track.line_to(pt);
-                            }
-                        }
-                        if let Ok(path) = track.build() {
-                            window.paint_path(path, icon_color.opacity(0.35));
-                        }
-
-                        if context_pct > 0 {
-                            let fraction = (f32::from(context_pct) / 100.0).clamp(0.0, 1.0);
-                            let steps = ((fraction * 32.0).ceil() as usize).max(2);
-                            let total_angle = fraction * std::f32::consts::TAU;
-                            let start_angle = -std::f32::consts::FRAC_PI_2;
-
-                            let mut arc = PathBuilder::stroke(stroke);
-                            for i in 0..=steps {
-                                let angle = start_angle + (i as f32 / steps as f32) * total_angle;
-                                let pt = Point::new(
-                                    center.x + px(radius * angle.cos()),
-                                    center.y + px(radius * angle.sin()),
-                                );
-                                if i == 0 {
-                                    arc.move_to(pt);
-                                } else {
-                                    arc.line_to(pt);
-                                }
-                            }
-                            if let Ok(path) = arc.build() {
-                                window.paint_path(path, icon_color);
-                            }
-                        }
-                    },
-                )
-                .size(aera_ui::icon_px(13.)),
-            );
-
         let bell_tooltip = if notifications_enabled {
             "Sound notifications enabled (Click to mute)"
         } else {
@@ -708,36 +988,7 @@ impl AgentPanel {
                 chat_for_bell.update(cx, super::chat_view::ChatView::toggle_notifications);
             });
 
-        let send_or_stop = if is_subagent {
-            can_cancel_subagent.then(|| {
-                let target_sid = subagent_id_for_cancel.clone().unwrap_or_default();
-                div()
-                    .id(("header-subagent-stop-btn", id))
-                    .w(header_btn_w)
-                    .h(header_btn_h)
-                    .rounded(aera_ui::rem_px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(hover_bg))
-                    .tooltip(|_, cx| HeaderTooltip::new("Stop Subagent", cx))
-                    .child(
-                        div()
-                            .size(aera_ui::icon_px(10.))
-                            .rounded(aera_ui::icon_px(2.5))
-                            .bg(theme.danger.opacity(0.9)),
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        chat_for_action.update(cx, |root, cx| {
-                            root.cancel_subagent(&target_sid, cx);
-                        });
-                    })
-                    .into_any_element()
-            })
-        } else if is_streaming {
+        let send_or_stop = if is_streaming {
             Some(
                 div()
                     .id(("header-stop-btn", id))
@@ -942,12 +1193,105 @@ impl AgentPanel {
         }
     }
 
-    /// Returns from the active chat session back to the empty agent panel.
+    /// Steps back one level: from a child subagent to its parent session (or root),
+    fn navigate_in_place_with_window(
+        &mut self,
+        target: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions_popover = None;
+        self.context_menu = None;
+        let Some(id) = self.active_session else {
+            self.active_subagent_id = None;
+            cx.notify();
+            return;
+        };
+        let (validated_target, focus) = {
+            let store = self.store.read(cx);
+            if let Some(session) = store.get(id) {
+                if let Some(sub_id) = target
+                    && let Some(child) = session.subagent_chat(sub_id, cx)
+                {
+                    (
+                        Some(sub_id.to_string()),
+                        Some(child.read(cx).focus_handle.clone()),
+                    )
+                } else {
+                    (None, Some(session.chat.read(cx).input_focus_handle(cx)))
+                }
+            } else {
+                (None, None)
+            }
+        };
+        self.active_subagent_id = validated_target;
+        if let Some(focus) = focus {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// or from a root session back to the empty agent panel.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
         self.sessions_popover = None;
         self.armed_session_action = None;
+        if let Some(sub_id) = self.active_subagent_id.as_deref()
+            && let Some(id) = self.active_session
+        {
+            let (parent_target, target_chat, is_subagent) = {
+                let store = self.store.read(cx);
+                if let Some(session) = store.get(id) {
+                    let parent_id = session
+                        .subagent_chat(sub_id, cx)
+                        .and_then(|child| child.read(cx).subagent_role().cloned())
+                        .and_then(|role| {
+                            if role.parent_session_id.is_empty()
+                                || role.parent_session_id == role.root_session_id
+                            {
+                                None
+                            } else {
+                                Some(role.parent_session_id)
+                            }
+                        });
+                    if let Some(pid) = parent_id
+                        && let Some(parent_child) = session.subagent_chat(&pid, cx)
+                    {
+                        (Some(pid), Some(parent_child), true)
+                    } else {
+                        (None, Some(session.chat.clone()), false)
+                    }
+                } else {
+                    (None, None, false)
+                }
+            };
+            self.active_subagent_id = parent_target;
+            if let Some(chat) = target_chat {
+                let focus = if is_subagent {
+                    chat.read(cx).focus_handle.clone()
+                } else {
+                    chat.read(cx).input_focus_handle(cx)
+                };
+                chat.update(cx, |cv, cx| {
+                    cv.scroll.pending_focus_handle = Some(focus);
+                    cx.notify();
+                });
+            }
+            cx.notify();
+            return;
+        }
         self.active_subagent_id = None;
         if self.active_session.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Returns directly to the empty agent picker, closing any active root or subagent view.
+    pub fn return_to_picker(&mut self, cx: &mut Context<Self>) {
+        self.sessions_popover = None;
+        self.armed_session_action = None;
+        let changed =
+            self.active_subagent_id.take().is_some() | self.active_session.take().is_some();
+        if changed {
             cx.notify();
         }
     }
@@ -1189,15 +1533,21 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         self.sessions_popover = None;
+        self.context_menu = None;
         if let Some(session) = self.store.read(cx).get(root_session_id) {
-            let target_chat = session
-                .subagent_chat(&subagent_session_id, cx)
-                .unwrap_or_else(|| session.chat.clone());
-            let focus = target_chat.read(cx).focus_handle.clone();
-            window.focus(&focus, cx);
-            self.active_session = Some(root_session_id);
-            self.last_selected = Some(root_session_id);
-            self.active_subagent_id = Some(subagent_session_id);
+            if let Some(child) = session.subagent_chat(&subagent_session_id, cx) {
+                let focus = child.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+                self.active_session = Some(root_session_id);
+                self.last_selected = Some(root_session_id);
+                self.active_subagent_id = Some(subagent_session_id);
+            } else {
+                let focus = session.chat.read(cx).input_focus_handle(cx);
+                window.focus(&focus, cx);
+                self.active_session = Some(root_session_id);
+                self.last_selected = Some(root_session_id);
+                self.active_subagent_id = None;
+            }
             cx.notify();
         }
     }
@@ -1491,7 +1841,7 @@ impl AgentPanel {
                 };
                 let title = session.title(cx);
                 let (msgs, tools) = session.msg_and_tool_counts(cx);
-                let streaming = session.is_streaming(cx);
+                let streaming = session.is_streaming(cx) || session.has_running_subagents(cx);
                 let connecting_tick = session.connecting_tick(cx);
                 let reconnecting_attempt = session.reconnecting_attempt(cx);
                 let needs_attention = session.needs_attention(cx);

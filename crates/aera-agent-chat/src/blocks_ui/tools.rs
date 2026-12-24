@@ -1052,29 +1052,66 @@ impl ChatView {
                 };
                 let theme = self.render_cache.tool_mb_theme.clone();
                 let line_h = theme.line_height;
-                let weak_chat = cx.weak_entity();
-                let matching_drafts: Vec<_> = self
-                    .queue
-                    .inline_quote_drafts
-                    .iter()
-                    .filter_map(|d| {
-                        let mb = d.multibuffer.as_ref()?;
-                        (!mb.detached && mb.item_id == Some(item.id)).then(|| {
-                            let explicit_lines = d.input.read(cx).value().matches('\n').count() + 1;
-                            (
-                                d.id,
-                                d.input.clone(),
-                                explicit_lines,
-                                mb.start_excerpt_index,
-                                mb.start_code_offset,
-                                mb.start_col,
-                                mb.end_excerpt_index,
-                                mb.end_code_offset,
-                                mb.end_col,
-                            )
-                        })
+                let owner_weak = self
+                    .subagent_role
+                    .as_ref()
+                    .map_or_else(|| cx.weak_entity(), |role| role.root_chat.clone());
+                let matching_drafts: Vec<_> = if let Some(ref role) = self.subagent_role {
+                    role.root_chat.upgrade().map_or_default(|root| {
+                        root.read(cx)
+                            .queue
+                            .inline_quote_drafts
+                            .iter()
+                            .filter_map(|d| {
+                                let mb = d.multibuffer.as_ref()?;
+                                let sub = d.subagent.as_ref()?;
+                                (!mb.detached
+                                    && !sub.detached
+                                    && sub.subagent_session_id == role.session_id
+                                    && mb.item_id == Some(item.id))
+                                .then(|| {
+                                    let explicit_lines =
+                                        d.input.read(cx).value().matches('\n').count() + 1;
+                                    (
+                                        d.id,
+                                        d.input.clone(),
+                                        explicit_lines,
+                                        mb.start_excerpt_index,
+                                        mb.start_code_offset,
+                                        mb.start_col,
+                                        mb.end_excerpt_index,
+                                        mb.end_code_offset,
+                                        mb.end_col,
+                                    )
+                                })
+                            })
+                            .collect()
                     })
-                    .collect();
+                } else {
+                    self.queue
+                        .inline_quote_drafts
+                        .iter()
+                        .filter_map(|d| {
+                            let mb = d.multibuffer.as_ref()?;
+                            (d.subagent.is_none() && !mb.detached && mb.item_id == Some(item.id))
+                                .then(|| {
+                                    let explicit_lines =
+                                        d.input.read(cx).value().matches('\n').count() + 1;
+                                    (
+                                        d.id,
+                                        d.input.clone(),
+                                        explicit_lines,
+                                        mb.start_excerpt_index,
+                                        mb.start_code_offset,
+                                        mb.start_col,
+                                        mb.end_excerpt_index,
+                                        mb.end_code_offset,
+                                        mb.end_col,
+                                    )
+                                })
+                        })
+                        .collect()
+                };
                 let file_icon_painter = self.turn_diff.file_icon_painter.clone();
                 let entity = cx.new(|cx| {
                     let mut view = aera_multibuffer::MultiBufferView::new(dm, theme, cx)
@@ -1093,7 +1130,7 @@ impl ChatView {
                     ) in &matching_drafts
                     {
                         let render_fn = Self::make_multibuffer_inline_quote_render(
-                            weak_chat.clone(),
+                            owner_weak.clone(),
                             *draft_id,
                             slot_input.clone(),
                             line_h,
@@ -1124,7 +1161,7 @@ impl ChatView {
                     let weak_mb = entity.downgrade();
                     let draft_ids: Vec<u64> = matching_drafts.iter().map(|t| t.0).collect();
                     cx.defer(move |cx| {
-                        let _ = weak_chat.update(cx, |this, _| {
+                        let _ = owner_weak.update(cx, |this, _| {
                             for id in draft_ids {
                                 this.update_inline_quote_mb_view(id, weak_mb.clone());
                             }
@@ -1141,20 +1178,65 @@ impl ChatView {
                 let item_id = item.id;
                 let sub_ev = cx.subscribe(&entity, move |this, mb_ent, ev, cx| match ev {
                     aera_multibuffer::MultiBufferEvent::InlineQuoteRequested { .. } => {
-                        let _ = this.open_inline_quote_from_multibuffer_event(
-                            &mb_ent,
-                            Some(item_id),
-                            ev,
-                            cx,
-                        );
+                        if let Some(role) = this.subagent_role.clone()
+                            && let Some(root) = role.root_chat.upgrade()
+                        {
+                            let child_weak = cx.weak_entity();
+                            let input = root.update(cx, |root_view, cx| {
+                                root_view.open_inline_quote_from_subagent_multibuffer_event(
+                                    child_weak,
+                                    role.session_id,
+                                    role.title,
+                                    &mb_ent,
+                                    item_id,
+                                    ev,
+                                    cx,
+                                )
+                            });
+                            if let Some(input) = input {
+                                this.scroll.pending_focus_handle = Some(input.focus_handle(cx));
+                                this.pin_scroll_to_visual_top(cx);
+                                this.remeasure_item_by_id(item_id);
+                                cx.notify();
+                            }
+                        } else {
+                            let _ = this.open_inline_quote_from_multibuffer_event(
+                                &mb_ent,
+                                Some(item_id),
+                                ev,
+                                cx,
+                            );
+                        }
                     }
                     aera_multibuffer::MultiBufferEvent::InlineQuoteSlotsRemoved(ids) => {
-                        for &id in ids {
-                            this.detach_or_dismiss_inline_quote(id, cx);
+                        if let Some(root) = this
+                            .subagent_role
+                            .as_ref()
+                            .and_then(|role| role.root_chat.upgrade())
+                        {
+                            root.update(cx, |root_view, cx| {
+                                for &id in ids {
+                                    root_view.detach_or_dismiss_inline_quote(id, cx);
+                                }
+                            });
+                        } else {
+                            for &id in ids {
+                                this.detach_or_dismiss_inline_quote(id, cx);
+                            }
                         }
                     }
                     aera_multibuffer::MultiBufferEvent::InlineQuoteSlotsRemapped(remapped) => {
-                        this.remap_inline_quotes(remapped, cx);
+                        if let Some(root) = this
+                            .subagent_role
+                            .as_ref()
+                            .and_then(|role| role.root_chat.upgrade())
+                        {
+                            root.update(cx, |root_view, cx| {
+                                root_view.remap_inline_quotes(remapped, cx);
+                            });
+                        } else {
+                            this.remap_inline_quotes(remapped, cx);
+                        }
                     }
                     aera_multibuffer::MultiBufferEvent::CloseFileRequested(_)
                     | aera_multibuffer::MultiBufferEvent::Edited { .. }

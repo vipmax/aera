@@ -243,7 +243,22 @@ impl ChatView {
         let _ = self.cancel_pending_prompts();
         self.selection_state.clear();
         self.turn_diff.reset();
+        self.shutdown_subagents(cx);
+        self.subagents.tree.clear();
+        self.subagents.root_wire_session_id = None;
+        self.subagents.revision = self.subagents.revision.wrapping_add(1);
         self.queue.inline_quote_drafts.retain_mut(|d| {
+            if d.subagent.is_some() {
+                let has_content = d.input.read(cx).has_sendable_content()
+                    || d.composer_input.read(cx).has_sendable_content();
+                if !has_content {
+                    return false;
+                }
+                if let Some(ref mut sub) = d.subagent {
+                    sub.detached = true;
+                }
+                return true;
+            }
             if d.item_id == u64::MAX {
                 return true;
             }
@@ -266,12 +281,15 @@ impl ChatView {
         {
             self.scroll.pending_reveal_inline_quote = None;
         }
+        let replay_buffer = std::mem::take(&mut self.acp.replay_buffer);
+        let subagent_replay_snaps = self.prepare_subagents_for_replay(&replay_buffer, cx);
         let _ = self.model.clear_for_replay();
         self.model.set_replaying(true);
-        for notif in std::mem::take(&mut self.acp.replay_buffer) {
+        for notif in replay_buffer {
             self.route_acp_notification(notif, true, cx);
         }
         self.model.set_replaying(false);
+        self.finish_subagents_after_replay(subagent_replay_snaps, cx);
         let _ = self.model.take_pending_snapshot_ops();
         let count = self.model.items.len();
         self.apply_ops(vec![ListOp::Reset(count)]);
@@ -558,12 +576,16 @@ impl ChatView {
                         self.render_cache.hovered_review_item.set(None);
                         self.render_cache.shaped_texts.borrow_mut().clear();
                         self.overlays.zoom_pill.clear();
+                        let replay_buffer = std::mem::take(&mut self.acp.replay_buffer);
+                        let subagent_replay_snaps =
+                            self.prepare_subagents_for_replay(&replay_buffer, cx);
                         let _ = self.model.clear_for_replay();
                         self.model.set_replaying(true);
-                        for notif in std::mem::take(&mut self.acp.replay_buffer) {
+                        for notif in replay_buffer {
                             self.route_acp_notification(notif, true, cx);
                         }
                         self.model.set_replaying(false);
+                        self.finish_subagents_after_replay(subagent_replay_snaps, cx);
                         let _ = self.model.take_pending_snapshot_ops();
                         self.model.restore_tool_diffs(&saved_diffs);
                         self.model.restore_user_images(&saved_user_images);
@@ -701,13 +723,34 @@ impl ChatView {
                         }
                     } else {
                         for notif in std::mem::take(&mut self.acp.replay_buffer) {
-                            self.route_acp_notification(notif, true, cx);
+                            let is_cfg =
+                                matches!(notif.update, SessionUpdate::ConfigOptionUpdate(_));
+                            self.route_acp_notification(notif, is_cfg, cx);
                         }
                         self.drain_pending_snapshot_ops(cx);
                     }
                 }
                 self.sync_input_placeholder(cx);
                 let _ = self.dispatch_next_queued_if_ready(cx);
+            }
+            AcpEvent::RootSessionAlias(wire_sid) => {
+                let next = (!wire_sid.0.is_empty()).then(|| wire_sid.0.to_string());
+                if self.subagents.root_wire_session_id != next {
+                    self.subagents.root_wire_session_id = next;
+                    if !self.subagents.tree.is_empty() {
+                        let ids: Vec<String> = self
+                            .subagents
+                            .tree
+                            .iter()
+                            .map(|r| r.session_id.clone())
+                            .collect();
+                        for sid in &ids {
+                            self.sync_child_role_state(sid, cx);
+                        }
+                        self.refresh_all_session_message_labels(cx);
+                        self.subagents.revision = self.subagents.revision.wrapping_add(1);
+                    }
+                }
             }
             AcpEvent::Notification(notif) => {
                 self.acp.is_connecting = false;

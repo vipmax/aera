@@ -597,6 +597,8 @@ pub struct SubagentCardBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default)]
     pub state: subagents::SubagentWorkState,
@@ -1250,6 +1252,8 @@ pub struct PersistedSubagentSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default)]
     pub state: subagents::SubagentWorkState,
@@ -1443,6 +1447,9 @@ pub struct ChatSessionModel {
     is_replaying: bool,
 
     tool_index_by_id: HashMap<String, usize>,
+    session_message_index_by_id: HashMap<String, usize>,
+    subagent_card_index_by_id: HashMap<String, usize>,
+    pending_session_messages: HashMap<String, SessionMessageBlock>,
     pending_edit_snapshots: HashMap<String, EditSnapshotSlot>,
     pending_snapshot_ops: Vec<PendingSnapshotOp>,
     pending_fs_writes: Vec<(String, Option<String>, String)>,
@@ -1489,6 +1496,9 @@ impl Default for ChatSessionModel {
             turn_timestamps: HashMap::new(),
             is_replaying: false,
             tool_index_by_id: HashMap::new(),
+            session_message_index_by_id: HashMap::new(),
+            subagent_card_index_by_id: HashMap::new(),
+            pending_session_messages: HashMap::new(),
             pending_edit_snapshots: HashMap::new(),
             pending_snapshot_ops: Vec::new(),
             pending_fs_writes: Vec::new(),
@@ -1553,6 +1563,27 @@ impl ChatSessionModel {
             .map_or("Model", SessionConfigOption::current_label)
     }
 
+    /// Returns the observed model label when `config_options` carries a non-empty model selection.
+    #[must_use]
+    pub fn observed_model_label(&self) -> Option<String> {
+        Self::observed_model_label_from_options(&self.config_options)
+    }
+
+    #[must_use]
+    pub fn observed_model_label_from_options(options: &[SessionConfigOption]) -> Option<String> {
+        let opt = options
+            .iter()
+            .find(|opt| opt.id == "model" || opt.category == "model")
+            .or_else(|| options.first())?;
+        let label = opt.current_label().trim();
+        (!label.is_empty()).then(|| label.to_string())
+    }
+
+    #[must_use]
+    pub fn has_session_messages(&self) -> bool {
+        !self.session_message_index_by_id.is_empty() || !self.pending_session_messages.is_empty()
+    }
+
     pub fn set_config_option(&mut self, id: &str, value: String) -> bool {
         let Some(opt) = self.config_options.iter_mut().find(|opt| opt.id == id) else {
             return false;
@@ -1595,6 +1626,9 @@ impl ChatSessionModel {
         self.checkpoints.clear();
         self.turn_timestamps.clear();
         self.tool_index_by_id.clear();
+        self.session_message_index_by_id.clear();
+        self.subagent_card_index_by_id.clear();
+        self.pending_session_messages.clear();
         self.pending_edit_snapshots.clear();
         self.pending_snapshot_ops.clear();
         self.is_streaming = false;
@@ -1644,6 +1678,8 @@ impl ChatSessionModel {
 
     fn rebuild_tool_and_group_indices(&mut self) {
         self.tool_index_by_id.clear();
+        self.session_message_index_by_id.clear();
+        self.subagent_card_index_by_id.clear();
         self.loading_placeholder_idx = None;
         let active_gid = self.active_group_id;
         if active_gid.is_some() {
@@ -1657,6 +1693,14 @@ impl ChatSessionModel {
                 }
                 BlockPayload::ToolGroup { .. } if Some(item.group_id) == active_gid => {
                     self.active_group_header_idx = Some(idx);
+                }
+                BlockPayload::SessionMessage(msg) if !msg.message_id.is_empty() => {
+                    self.session_message_index_by_id
+                        .insert(msg.message_id.clone(), idx);
+                }
+                BlockPayload::SubagentCard(card) if !card.session_id.is_empty() => {
+                    self.subagent_card_index_by_id
+                        .insert(card.session_id.clone(), idx);
                 }
                 _ => {}
             }
@@ -1821,16 +1865,7 @@ fn paths_match_loose(title_or_path: &str, full_path: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// Searches serialized session `items_json` for `query_lower` (already lowercased)
-/// across user/agent message text and tool titles, returning a single-line snippet.
-pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<String> {
-    if query_lower.is_empty() || items_json.is_empty() {
-        return None;
-    }
-    if !items_json.to_lowercase().contains(query_lower) {
-        return None;
-    }
-    let session = PersistedChatSession::from_json(items_json)?;
+fn session_search_snippet(session: &PersistedChatSession, query_lower: &str) -> Option<String> {
     for item in session
         .items
         .iter()
@@ -1843,7 +1878,25 @@ pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<Str
             return Some(snippet);
         }
     }
+    for sub in &session.subagents {
+        if let Some(snippet) = session_search_snippet(&sub.session, query_lower) {
+            return Some(snippet);
+        }
+    }
     None
+}
+
+/// Searches serialized session `items_json` for `query_lower` (already lowercased)
+/// across user/agent message text and tool titles, returning a single-line snippet.
+pub fn extract_search_snippet(items_json: &str, query_lower: &str) -> Option<String> {
+    if query_lower.is_empty() || items_json.is_empty() {
+        return None;
+    }
+    if !items_json.to_lowercase().contains(query_lower) {
+        return None;
+    }
+    let session = PersistedChatSession::from_json(items_json)?;
+    session_search_snippet(&session, query_lower)
 }
 
 fn item_search_snippet(item: &ChatBlockItem, query_lower: &str) -> Option<String> {

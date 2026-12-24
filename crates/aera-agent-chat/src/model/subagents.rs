@@ -167,6 +167,8 @@ pub struct SubagentSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default)]
     pub state: SubagentWorkState,
@@ -192,6 +194,8 @@ pub struct SubagentRecord {
     /// Child's own title from `session_info_update` (fallback only; does not overwrite `title`).
     pub session_info_title: Option<String>,
     pub description: Option<String>,
+    /// Last observed model display label from the child's `config_option_update` (read-only metadata).
+    pub model_label: Option<String>,
     /// True only while `capabilities.cancel` is advertised on a live connection.
     pub can_cancel: bool,
     pub state: SubagentWorkState,
@@ -262,6 +266,7 @@ pub enum SubagentUpdateRejected {
 pub struct SubagentTree {
     records: HashMap<String, SubagentRecord>,
     order: Vec<String>,
+    children_by_parent: HashMap<String, Vec<String>>,
 }
 
 impl SubagentTree {
@@ -297,6 +302,7 @@ impl SubagentTree {
     pub fn clear(&mut self) {
         self.records.clear();
         self.order.clear();
+        self.children_by_parent.clear();
     }
 
     /// Inserts a restored record from local persistence (with `can_cancel = false`
@@ -314,8 +320,13 @@ impl SubagentTree {
             record.state = SubagentWorkState::Unconfirmed;
         }
         let sid = record.session_id.clone();
+        let parent_id = record.parent_session_id.clone();
         record.order = self.order.len();
         self.order.push(sid.clone());
+        self.children_by_parent
+            .entry(parent_id)
+            .or_default()
+            .push(sid.clone());
         self.records.insert(sid, record);
     }
 
@@ -344,25 +355,34 @@ impl SubagentTree {
             }
             false
         } else {
-            // Check for cycles: walk from parent_session_id upwards.
+            // Check for cycles: walk from parent_session_id upwards (step-bounded, zero alloc).
             let mut cursor = parent_session_id;
-            let mut visited = HashSet::new();
+            let max_steps = self.records.len();
+            let mut steps = 0usize;
             while let Some(rec) = self.records.get(cursor) {
-                if rec.parent_session_id == child_id || !visited.insert(cursor) {
+                if rec.parent_session_id == child_id || steps >= max_steps {
                     return Err(SubagentUpdateRejected::CycleDetected);
                 }
+                steps += 1;
                 cursor = rec.parent_session_id.as_str();
             }
             let order = self.order.len();
-            self.order.push(child_id.to_string());
+            let child_owned = child_id.to_string();
+            let parent_owned = parent_session_id.to_string();
+            self.order.push(child_owned.clone());
+            self.children_by_parent
+                .entry(parent_owned.clone())
+                .or_default()
+                .push(child_owned.clone());
             self.records.insert(
-                child_id.to_string(),
+                child_owned.clone(),
                 SubagentRecord {
-                    session_id: child_id.to_string(),
-                    parent_session_id: parent_session_id.to_string(),
+                    session_id: child_owned,
+                    parent_session_id: parent_owned,
                     title: None,
                     session_info_title: None,
                     description: None,
+                    model_label: None,
                     can_cancel: false,
                     state: SubagentWorkState::Unconfirmed,
                     cwd: None,
@@ -461,14 +481,16 @@ impl SubagentTree {
     #[must_use]
     pub fn effective_cwd(&self, session_id: &str, root_cwd: Option<&Path>) -> Option<PathBuf> {
         let mut cursor = session_id;
-        let mut visited = HashSet::new();
+        let max_steps = self.records.len();
+        let mut steps = 0usize;
         while let Some(rec) = self.records.get(cursor) {
             if let Some(ref cwd) = rec.cwd {
                 return Some(cwd.clone());
             }
-            if !visited.insert(cursor) {
+            if steps >= max_steps {
                 break;
             }
+            steps += 1;
             cursor = rec.parent_session_id.as_str();
         }
         root_cwd.map(Path::to_path_buf)
@@ -483,14 +505,16 @@ impl SubagentTree {
         root_dirs: &[PathBuf],
     ) -> Vec<PathBuf> {
         let mut cursor = session_id;
-        let mut visited = HashSet::new();
+        let max_steps = self.records.len();
+        let mut steps = 0usize;
         while let Some(rec) = self.records.get(cursor) {
             if let Some(ref dirs) = rec.additional_directories {
                 return dirs.clone();
             }
-            if !visited.insert(cursor) {
+            if steps >= max_steps {
                 break;
             }
+            steps += 1;
             cursor = rec.parent_session_id.as_str();
         }
         root_dirs.to_vec()
@@ -499,24 +523,33 @@ impl SubagentTree {
     /// Returns direct children of `parent_session_id` in announcement order.
     #[must_use]
     pub fn direct_children(&self, parent_session_id: &str) -> Vec<&SubagentRecord> {
-        self.order
-            .iter()
-            .filter_map(|id| self.records.get(id))
-            .filter(|rec| rec.parent_session_id == parent_session_id)
-            .collect()
+        self.children_by_parent
+            .get(parent_session_id)
+            .map_or_default(|ids| ids.iter().filter_map(|id| self.records.get(id)).collect())
     }
 
     /// Returns all transitive descendants of `ancestor_session_id`.
     #[must_use]
     pub fn descendant_ids(&self, ancestor_session_id: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut stack = vec![ancestor_session_id.to_string()];
-        let mut visited = HashSet::new();
+        let Some(initial) = self.children_by_parent.get(ancestor_session_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(initial.len());
+        let mut stack: Vec<&str> = Vec::with_capacity(initial.len());
+        let mut visited: HashSet<&str> = HashSet::with_capacity(initial.len());
+        for cid in initial {
+            if visited.insert(cid.as_str()) {
+                out.push(cid.clone());
+                stack.push(cid.as_str());
+            }
+        }
         while let Some(parent) = stack.pop() {
-            for child in self.direct_children(&parent) {
-                if visited.insert(child.session_id.clone()) {
-                    out.push(child.session_id.clone());
-                    stack.push(child.session_id.clone());
+            if let Some(children) = self.children_by_parent.get(parent) {
+                for cid in children {
+                    if visited.insert(cid.as_str()) {
+                        out.push(cid.clone());
+                        stack.push(cid.as_str());
+                    }
                 }
             }
         }
@@ -534,11 +567,13 @@ impl SubagentTree {
     ) -> Vec<(Option<String>, String)> {
         let mut chain: Vec<(Option<String>, String)> = Vec::new();
         let mut cursor = session_id;
-        let mut visited = HashSet::new();
+        let max_steps = self.records.len();
+        let mut steps = 0usize;
         while let Some(rec) = self.records.get(cursor) {
-            if !visited.insert(cursor) {
+            if steps >= max_steps {
                 break;
             }
+            steps += 1;
             chain.push((Some(rec.session_id.clone()), rec.display_title()));
             if rec.parent_session_id == root_session_id {
                 break;
@@ -558,72 +593,104 @@ impl SubagentTree {
         root_session_id: &str,
         root_cwd: Option<&Path>,
     ) -> Vec<SubagentSummary> {
-        fn visit(
-            tree: &SubagentTree,
-            parent_id: &str,
+        fn build_summary(
+            rec: &SubagentRecord,
             depth: usize,
+            effective_cwd: Option<&Path>,
             root_cwd: Option<&Path>,
-            visited: &mut HashSet<String>,
-            out: &mut Vec<SubagentSummary>,
-        ) {
-            for rec in tree.direct_children(parent_id) {
-                if !visited.insert(rec.session_id.clone()) {
-                    continue;
-                }
-                let effective_cwd = tree
-                    .effective_cwd(&rec.session_id, root_cwd)
-                    .map(|p| p.to_string_lossy().to_string());
-                let explicit_diff_cwd = match (effective_cwd.as_deref(), root_cwd) {
-                    (Some(c), Some(r)) if Path::new(c) == r => None,
-                    (Some(c), _) => Some(c.to_string()),
-                    (None, _) => None,
-                };
-                out.push(SubagentSummary {
-                    session_id: rec.session_id.clone(),
-                    parent_session_id: rec.parent_session_id.clone(),
-                    depth,
-                    title: rec.display_title(),
-                    description: rec.description.clone(),
-                    cwd: explicit_diff_cwd,
-                    state: rec.state.clone(),
-                    can_cancel: rec.can_cancel,
-                    has_pending_approval: rec.has_pending_approval,
-                    tool_count: rec.tool_count,
-                    latest_activity: rec.latest_activity.clone(),
-                    order: rec.order,
-                });
-                visit(tree, &rec.session_id, depth + 1, root_cwd, visited, out);
+        ) -> SubagentSummary {
+            let explicit_diff_cwd = match (effective_cwd, root_cwd) {
+                (Some(c), Some(r)) if c == r => None,
+                (Some(c), _) => Some(c.to_string_lossy().to_string()),
+                (None, _) => None,
+            };
+            SubagentSummary {
+                session_id: rec.session_id.clone(),
+                parent_session_id: rec.parent_session_id.clone(),
+                depth,
+                title: rec.display_title(),
+                description: rec.description.clone(),
+                model_label: rec.model_label.clone(),
+                cwd: explicit_diff_cwd,
+                state: rec.state.clone(),
+                can_cancel: rec.can_cancel,
+                has_pending_approval: rec.has_pending_approval,
+                tool_count: rec.tool_count,
+                latest_activity: rec.latest_activity.clone(),
+                order: rec.order,
             }
         }
 
+        fn visit<'a>(
+            tree: &'a SubagentTree,
+            parent_id: &str,
+            depth: usize,
+            parent_effective_cwd: Option<&Path>,
+            root_cwd: Option<&Path>,
+            visited: &mut HashSet<&'a str>,
+            out: &mut Vec<SubagentSummary>,
+        ) {
+            let Some(children) = tree.children_by_parent.get(parent_id) else {
+                return;
+            };
+            for cid in children {
+                let Some(rec) = tree.records.get(cid) else {
+                    continue;
+                };
+                if !visited.insert(rec.session_id.as_str()) {
+                    continue;
+                }
+                let eff_cwd = rec.cwd.as_deref().or(parent_effective_cwd);
+                out.push(build_summary(rec, depth, eff_cwd, root_cwd));
+                visit(
+                    tree,
+                    &rec.session_id,
+                    depth + 1,
+                    eff_cwd,
+                    root_cwd,
+                    visited,
+                    out,
+                );
+            }
+        }
+
+        if self.order.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(self.order.len());
-        let mut visited = HashSet::new();
-        visit(self, root_session_id, 0, root_cwd, &mut visited, &mut out);
+        let mut visited: HashSet<&str> = HashSet::with_capacity(self.order.len());
+        visit(
+            self,
+            root_session_id,
+            0,
+            root_cwd,
+            root_cwd,
+            &mut visited,
+            &mut out,
+        );
 
         // Include any records whose parent wasn't matched (e.g., before root session ID stabilized).
-        for id in &self.order {
-            if visited.contains(id) {
-                continue;
-            }
-            if let Some(rec) = self.records.get(id)
-                && !self.records.contains_key(&rec.parent_session_id)
-            {
-                visited.insert(id.clone());
-                out.push(SubagentSummary {
-                    session_id: rec.session_id.clone(),
-                    parent_session_id: rec.parent_session_id.clone(),
-                    depth: 0,
-                    title: rec.display_title(),
-                    description: rec.description.clone(),
-                    cwd: rec.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    state: rec.state.clone(),
-                    can_cancel: rec.can_cancel,
-                    has_pending_approval: rec.has_pending_approval,
-                    tool_count: rec.tool_count,
-                    latest_activity: rec.latest_activity.clone(),
-                    order: rec.order,
-                });
-                visit(self, &rec.session_id, 1, root_cwd, &mut visited, &mut out);
+        if visited.len() < self.records.len() {
+            for id in &self.order {
+                if visited.contains(id.as_str()) {
+                    continue;
+                }
+                if let Some(rec) = self.records.get(id)
+                    && !self.records.contains_key(&rec.parent_session_id)
+                {
+                    visited.insert(rec.session_id.as_str());
+                    let eff_cwd = rec.cwd.as_deref().or(root_cwd);
+                    out.push(build_summary(rec, 0, eff_cwd, root_cwd));
+                    visit(
+                        self,
+                        &rec.session_id,
+                        1,
+                        eff_cwd,
+                        root_cwd,
+                        &mut visited,
+                        &mut out,
+                    );
+                }
             }
         }
 

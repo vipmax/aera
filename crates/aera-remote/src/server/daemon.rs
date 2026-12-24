@@ -874,7 +874,7 @@ impl ProxyConnection {
                             format!("session {session_id} not found"),
                         )
                     })?;
-                let cmd = match target_session_id {
+                let cmd = match target_session_id.filter(|s| !s.is_empty()) {
                     Some(target_session_id) => LocalAcpCommand::CancelSession { target_session_id },
                     None => LocalAcpCommand::Cancel,
                 };
@@ -1657,6 +1657,7 @@ impl ProxyConnection {
             let replay_complete = ReplayCompletePayload {
                 after_seq,
                 head_seq: outcome.last_seq,
+                acp_session_id: None,
                 agent_name: None,
                 config_options: Vec::new(),
                 is_streaming: outcome.running,

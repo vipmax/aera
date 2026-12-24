@@ -71,6 +71,7 @@ pub struct ManagedAcpSession {
     agent_name: Mutex<Option<String>>,
     config_options: Mutex<Vec<RemoteConfigOption>>,
     status: AtomicU8,
+    prompt_in_flight: AtomicBool,
     pub cmd_tx: async_channel::Sender<LocalAcpCommand>,
     event_log: Mutex<SessionEventLog>,
     pending_permissions: Mutex<HashMap<u64, PendingPermissionEntry>>,
@@ -174,10 +175,12 @@ impl ManagedAcpSession {
             self.status(),
             RemoteSessionStatus::Streaming | RemoteSessionStatus::NeedsAttention
         );
+        let acp_session_id = self.acp_session_id.lock().ok().and_then(|g| g.clone());
         let _ = tx.try_send(SupervisorStreamItem::ReplayComplete(
             ReplayCompletePayload {
                 after_seq,
                 head_seq,
+                acp_session_id,
                 agent_name,
                 config_options,
                 is_streaming,
@@ -197,7 +200,12 @@ impl ManagedAcpSession {
         let perms_empty = self.pending_permissions.lock().is_ok_and(|g| g.is_empty());
         let elicits_empty = self.pending_elicitations.lock().is_ok_and(|g| g.is_empty());
         if perms_empty && elicits_empty && self.status() == RemoteSessionStatus::NeedsAttention {
-            self.set_status(RemoteSessionStatus::Streaming);
+            let next = if self.prompt_in_flight.load(Ordering::Acquire) {
+                RemoteSessionStatus::Streaming
+            } else {
+                RemoteSessionStatus::Idle
+            };
+            self.set_status(next);
         }
     }
 
@@ -357,6 +365,7 @@ impl SessionSupervisor {
             agent_name: Mutex::new(None),
             config_options: Mutex::new(Vec::new()),
             status: AtomicU8::new(RemoteSessionStatus::Connecting as u8),
+            prompt_in_flight: AtomicBool::new(false),
             cmd_tx,
             event_log: Mutex::new(event_log),
             pending_permissions: Mutex::new(HashMap::new()),
@@ -536,7 +545,7 @@ async fn run_supervised_acp(
                         .lock()
                         .ok()
                         .and_then(|g| g.clone())
-                        .is_none_or(|root| root == notification.session_id.0.as_ref());
+                        .is_some_and(|root| root == notification.session_id.0.as_ref());
                     if is_root {
                         let converted = convert_acp_config_options(&update.config_options);
                         if let Ok(mut guard) = session_notif.config_options.lock() {
@@ -964,6 +973,7 @@ async fn drive_supervised_connection(
                 if let Some(prompt) = pending_fallback_prompt.take() {
                     blocks = prepend_fallback_system_prompt(&prompt, blocks);
                 }
+                session.prompt_in_flight.store(true, Ordering::Release);
                 session.set_status(RemoteSessionStatus::Streaming);
                 let req = PromptRequest::new(acp_session_id.clone(), blocks);
                 let prompt_raw = std::pin::pin!(connection.send_request(req).block_task());
@@ -975,6 +985,7 @@ async fn drive_supervised_connection(
                     let mut cmd_fut = cmd_raw.fuse();
                     futures::select! {
                         res = prompt_fut => {
+                            session.prompt_in_flight.store(false, Ordering::Release);
                             session.set_status(RemoteSessionStatus::Idle);
                             match res {
                                 Ok(resp) => {
@@ -1009,6 +1020,7 @@ async fn drive_supervised_connection(
                                     ));
                                 }
                                 Ok(LocalAcpCommand::Shutdown) | Err(_) => {
+                                    session.prompt_in_flight.store(false, Ordering::Release);
                                     let _ = connection.send_notification(
                                         CancelNotification::new(acp_session_id.clone())
                                     );
