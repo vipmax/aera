@@ -32,6 +32,7 @@ const PREVIEW_CENTER_LEFT_OF_STATS: f32 = 16.0;
 
 const DECAY_RATE: f32 = 32.0;
 const GESTURE_ACTIVE_TIMEOUT: Duration = Duration::from_millis(150);
+const VERTICAL_EDGE_RELEASE_DELAY: Duration = Duration::from_millis(350);
 const SCROLLBAR_WIDTH: f32 = 6.0;
 const SCROLLBAR_PADDING_RIGHT: f32 = 2.0;
 const MIN_THUMB_HEIGHT: f32 = 28.0;

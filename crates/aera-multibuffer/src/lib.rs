@@ -42,8 +42,9 @@ pub use text_diff::{
 };
 pub use theme::MultiBufferTheme;
 pub use view::{
-    ClearSelection, DisplayPoint, InlineQuoteSlot, MultiBufferEvent, MultiBufferView,
-    PaintFileIconFn, QuoteHighlightRange, RemappedInlineQuoteSlot, RenderInlineQuoteFn, Selection,
+    ClearSelection, DeferVerticalScrollFn, DisplayPoint, InlineQuoteSlot, MultiBufferEvent,
+    MultiBufferView, PaintFileIconFn, QuoteHighlightRange, RemappedInlineQuoteSlot,
+    RenderInlineQuoteFn, Selection,
 };
 pub use word_diff::{diff_words, process_word_diffs, process_word_diffs_flat};
 

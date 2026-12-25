@@ -13,6 +13,9 @@ use gpui::{
 
 const INTERACTIVE_SCROLL_COOLDOWN: Duration = Duration::from_millis(90);
 const SCROLL_KEEP_ALIVE_WINDOW: Duration = Duration::from_millis(65);
+const SCROLL_OWNERSHIP_TIMEOUT: Duration = Duration::from_millis(250);
+const SCROLL_OWNERSHIP_MOVE_SLOP_SQ: f32 = 16.0;
+const CURSOR_RESTORE_MOVE_SLOP_SQ: f32 = 1.0;
 const FRAME_DT_120HZ_SECS: f32 = 1.0 / 120.0;
 const SPARSE_GESTURE_GAP_MAX: Duration = Duration::from_millis(120);
 // Trackpad `Started` flicks frequently begin at 7-15px; buffer up to 24px so
@@ -129,6 +132,9 @@ struct StateInner {
     smooth_ema_gap_secs: f32,
     smooth_last_frame: Option<Instant>,
     last_wheel_event_at: Option<Instant>,
+    last_handled_scroll_at: Option<Instant>,
+    last_handled_scroll_pos: Option<Point<Pixels>>,
+    suppress_cursor_on_scroll: bool,
     scroll_keep_alive_until: Option<Instant>,
     scroll_anchor: Option<ListOffset>,
     pending_anchor_clamp: bool,
@@ -155,6 +161,9 @@ pub(crate) struct SavedScrollGesture {
     smooth_ema_gap_secs: f32,
     smooth_last_frame: Option<Instant>,
     last_wheel_event_at: Option<Instant>,
+    last_handled_scroll_at: Option<Instant>,
+    last_handled_scroll_pos: Option<Point<Pixels>>,
+    suppress_cursor_on_scroll: bool,
     scroll_keep_alive_until: Option<Instant>,
     ongoing_scroll: OngoingScroll,
 }
@@ -205,6 +214,9 @@ impl ChatListState {
                 smooth_ema_gap_secs: FRAME_DT_120HZ_SECS,
                 smooth_last_frame: None,
                 last_wheel_event_at: None,
+                last_handled_scroll_at: None,
+                last_handled_scroll_pos: None,
+                suppress_cursor_on_scroll: false,
                 scroll_keep_alive_until: None,
                 scroll_anchor: None,
                 pending_anchor_clamp: false,
@@ -351,6 +363,9 @@ impl ChatListState {
             smooth_ema_gap_secs: s.smooth_ema_gap_secs,
             smooth_last_frame: s.smooth_last_frame,
             last_wheel_event_at: s.last_wheel_event_at,
+            last_handled_scroll_at: s.last_handled_scroll_at,
+            last_handled_scroll_pos: s.last_handled_scroll_pos,
+            suppress_cursor_on_scroll: s.suppress_cursor_on_scroll,
             scroll_keep_alive_until: s.scroll_keep_alive_until,
             ongoing_scroll: s.ongoing_scroll,
         };
@@ -384,6 +399,9 @@ impl ChatListState {
         if let Some(g) = gesture {
             s.interactive_scroll_until = g.interactive_scroll_until;
             s.ongoing_scroll = g.ongoing_scroll;
+            s.last_handled_scroll_at = g.last_handled_scroll_at;
+            s.last_handled_scroll_pos = g.last_handled_scroll_pos;
+            s.suppress_cursor_on_scroll = g.suppress_cursor_on_scroll;
             if s.smooth_scroll_enabled {
                 s.pending_smooth_delta_y = g.pending_smooth_delta_y;
                 s.smooth_remaining_secs = g.smooth_remaining_secs;
@@ -416,6 +434,9 @@ impl ChatListState {
             s.interactive_scroll_until = None;
             s.clear_smooth_scroll();
             s.last_wheel_event_at = None;
+            s.last_handled_scroll_at = None;
+            s.last_handled_scroll_pos = None;
+            s.suppress_cursor_on_scroll = false;
             s.scroll_keep_alive_until = None;
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
@@ -734,6 +755,36 @@ impl ChatListState {
 
     pub fn viewport_bounds(&self) -> Bounds<Pixels> {
         self.1.get()
+    }
+
+    /// Returns `true` while this list owns an active vertical scroll gesture (drag,
+    /// trackpad momentum, or continuous wheel stream) at the same cursor position, so
+    /// embedded scrollables (such as tool-call `MultiBuffer`s) defer vertical scrolling
+    /// instead of hijacking momentum mid-scroll.
+    pub fn owns_vertical_scroll(&self, event: &ScrollEvent) -> bool {
+        if matches!(event.touch_phase, TouchPhase::Started) {
+            return false;
+        }
+        let s = self.0.borrow();
+        let Some(last_at) = s.last_handled_scroll_at else {
+            return false;
+        };
+        if Instant::now().saturating_duration_since(last_at) > SCROLL_OWNERSHIP_TIMEOUT {
+            return false;
+        }
+        if let Some(last_pos) = s.last_handled_scroll_pos {
+            let dx = f32::from(event.position.x - last_pos.x);
+            let dy = f32::from(event.position.y - last_pos.y);
+            if dx * dx + dy * dy > SCROLL_OWNERSHIP_MOVE_SLOP_SQ {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cursor_suppressed_on_scroll_for_test(&self) -> bool {
+        self.0.borrow().suppress_cursor_on_scroll
     }
 
     pub fn is_viewport_hovered(&self, window: &Window) -> bool {
@@ -1740,6 +1791,13 @@ impl Element for ChatList {
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_y = px(0.);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && matches!(event.touch_phase, TouchPhase::Started)
+                && hitbox_id.should_handle_scroll(window)
+            {
+                list_state.0.borrow_mut().last_handled_scroll_at = None;
+                return;
+            }
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 let mut event_delta = event.delta.pixel_delta(px(20.), viewport_size);
                 let mut s = list_state.0.borrow_mut();
@@ -1759,6 +1817,12 @@ impl Element for ChatList {
 
                 let dy = f32::from(event_delta.y);
                 let handling = s.process_scroll_input(dy, precise, event.touch_phase, now);
+
+                if !matches!(handling, ScrollHandling::NoDelta) {
+                    s.last_handled_scroll_at = Some(now);
+                    s.last_handled_scroll_pos = Some(event.position);
+                    s.suppress_cursor_on_scroll = true;
+                }
 
                 match handling {
                     ScrollHandling::NoDelta => {}
@@ -1780,11 +1844,47 @@ impl Element for ChatList {
             }
         });
 
+        let suppress_cursor = self.state.0.borrow().suppress_cursor_on_scroll;
+        if suppress_cursor {
+            let list_state_move = self.state.clone();
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let mut s = list_state_move.0.borrow_mut();
+                    if s.suppress_cursor_on_scroll {
+                        let moved = s.last_handled_scroll_pos.is_none_or(|p| {
+                            let dx = f32::from(event.position.x - p.x);
+                            let dy = f32::from(event.position.y - p.y);
+                            dx * dx + dy * dy > CURSOR_RESTORE_MOVE_SLOP_SQ
+                        });
+                        if moved {
+                            s.suppress_cursor_on_scroll = false;
+                            cx.notify(current_view);
+                        }
+                    }
+                }
+            });
+
+            let list_state_down = self.state.clone();
+            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let mut s = list_state_down.0.borrow_mut();
+                    if s.suppress_cursor_on_scroll {
+                        s.suppress_cursor_on_scroll = false;
+                        cx.notify(current_view);
+                    }
+                }
+            });
+        }
+
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (_, el, _) in &mut prepaint.layout.items {
                 el.paint(window, cx);
             }
         });
+
+        if suppress_cursor && prepaint.hitbox.bounds.contains(&window.mouse_position()) {
+            window.set_window_cursor_style(gpui::CursorStyle::Arrow);
+        }
     }
 }
 

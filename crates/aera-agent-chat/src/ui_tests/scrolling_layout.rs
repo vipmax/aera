@@ -4463,3 +4463,313 @@ fn test_list_items_render_with_hanging_indent_and_preserve_selection_and_search(
         assert!(y_top >= blk.bounds.top() - px(1.) && y_bot <= blk.bounds.bottom() + px(1.));
     });
 }
+
+#[gpui::test]
+fn test_chat_scroll_momentum_is_not_hijacked_by_expanded_tool_multibuffer(cx: &mut TestAppContext) {
+    use std::fmt::Write as _;
+
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, Diff, SessionNotification, SessionUpdate, TextContent,
+        ToolCall, ToolCallContent, ToolCallStatus, ToolKind,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    cx.update(aera_multibuffer::init);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let op = v.model.clear_for_replay();
+        v.apply_ops(vec![op]);
+        v.set_smooth_scroll(false, cx);
+        v
+    });
+    let cx = &mut cx;
+
+    let tool_ix = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state
+                .update(cx, |inp, cx| inp.set_value("inspect diff", cx));
+            v.submit_input(cx);
+
+            let mut top_text = String::new();
+            for i in 0..18 {
+                if !top_text.is_empty() {
+                    top_text.push_str("\n\n");
+                }
+                let _ = write!(
+                    top_text,
+                    "Top spacer paragraph {i}: enough lines to scroll down from."
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(top_text),
+                    ))),
+                )),
+                cx,
+            );
+
+            let mut old_text = String::new();
+            let mut new_text = String::new();
+            for line in 1..=60 {
+                let _ = writeln!(old_text, "let before_{line} = {line};");
+                let _ = writeln!(new_text, "let after_{line} = {};", line * 2);
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::ToolCall(
+                        ToolCall::new("tc-scroll-trap", "Edit demo.rs")
+                            .kind(ToolKind::Edit)
+                            .status(ToolCallStatus::Completed)
+                            .content(vec![ToolCallContent::Diff(
+                                Diff::new("src/demo.rs", new_text).old_text(old_text),
+                            )]),
+                    ),
+                )),
+                cx,
+            );
+
+            let mut bottom_text = String::new();
+            for i in 0..18 {
+                if !bottom_text.is_empty() {
+                    bottom_text.push_str("\n\n");
+                }
+                let _ = write!(
+                    bottom_text,
+                    "Bottom spacer paragraph {i}: enough lines to keep scrolling below."
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(bottom_text),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+
+        // Expand the ToolGroup (if collapsed) and the ToolCall so its tall diff MultiBuffer
+        // (capped at 320px) is mounted and scrollable.
+        if let Some(group_ix) = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::ToolGroup)
+        {
+            view.update(cx, |v, cx| v.toggle_expanded(group_ix, cx));
+            window.draw(cx).clear(cx);
+        }
+        let ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::ToolCall)
+            .expect("tool call");
+        view.update(cx, |v, cx| {
+            v.toggle_expanded(ix, cx);
+            v.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        ix
+    });
+
+    // Pick a fixed pointer position in the middle of the chat viewport (initially over text).
+    let scroll_pt = cx.update(|_, cx| view.read(cx).list_state.viewport_bounds().center());
+
+    // Start a scroll gesture over chat text, then continue sending momentum Moved events
+    // at the same pointer position until the expanded tool-call MultiBuffer slides under it.
+    cx.simulate_event(gpui::ScrollEvent {
+        position: scroll_pt,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Started,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let mut saw_tool_under_cursor = false;
+    let mut chat_scrolled_while_over_tool = false;
+    for _ in 0..40 {
+        let (chat_y_before, tool_under_pt) = cx.update(|_, cx| {
+            let v = view.read(cx);
+            let y = -v.list_state.scroll_px_offset_for_scrollbar().y;
+            let over_tool = v
+                .row_bounds(tool_ix)
+                .is_some_and(|b| b.contains(&scroll_pt));
+            (y, over_tool)
+        });
+        if tool_under_pt {
+            saw_tool_under_cursor = true;
+        }
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroll_pt,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-45.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let (chat_y_after, mb_scroll_y) = cx.update(|_, cx| {
+            let v = view.read(cx);
+            let y = -v.list_state.scroll_px_offset_for_scrollbar().y;
+            let tool_id = v.model.items[tool_ix].id;
+            let mb_y = v
+                .render_cache
+                .tool_multibuffers
+                .borrow()
+                .get(&tool_id)
+                .map_or(0.0, |(_, ent)| ent.read(cx).target_scroll_y);
+            (y, mb_y)
+        });
+
+        assert_eq!(
+            mb_scroll_y, 0.0,
+            "chat momentum scroll must NEVER be hijacked by passing tool-call MultiBuffer"
+        );
+        if tool_under_pt && chat_y_after > chat_y_before + px(1.) {
+            chat_scrolled_while_over_tool = true;
+            break;
+        }
+    }
+
+    assert!(
+        saw_tool_under_cursor,
+        "expected expanded tool-call MultiBuffer to slide under scroll_pt during chat scroll"
+    );
+    assert!(
+        chat_scrolled_while_over_tool,
+        "expected chat to keep scrolling smoothly while tool-call MultiBuffer is under cursor"
+    );
+    assert!(
+        cx.update(|_, cx| view
+            .read(cx)
+            .list_state
+            .is_cursor_suppressed_on_scroll_for_test()),
+        "cursor must stay locked to Arrow (suppressing IBeam) while scrolling chat past tool MultiBuffer"
+    );
+
+    // Moving the pointer deliberately clears scroll-cursor suppression.
+    cx.simulate_mouse_move(
+        gpui::point(scroll_pt.x + px(12.), scroll_pt.y + px(4.)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        !cx.update(|_, cx| view
+            .read(cx)
+            .list_state
+            .is_cursor_suppressed_on_scroll_for_test()),
+        "deliberate pointer movement must restore normal hover cursor"
+    );
+
+    // Now start a FRESH scroll gesture (TouchPhase::Started) directly over the tool-call
+    // MultiBuffer -> it MUST scroll inside the MultiBuffer.
+    let tool_center = cx.update(|_, cx| {
+        view.read(cx)
+            .row_bounds(tool_ix)
+            .expect("tool call visible")
+            .center()
+    });
+    cx.simulate_event(gpui::ScrollEvent {
+        position: tool_center,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(0.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Started,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.simulate_event(gpui::ScrollEvent {
+        position: tool_center,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-80.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let tool_id = v.model.items[tool_ix].id;
+        let mb_y = v
+            .render_cache
+            .tool_multibuffers
+            .borrow()
+            .get(&tool_id)
+            .expect("tool multibuffer cached")
+            .1
+            .read(cx)
+            .target_scroll_y;
+        assert!(
+            mb_y > 10.0,
+            "fresh gesture over tool-call MultiBuffer must scroll inside it, got {mb_y}"
+        );
+    });
+
+    // Continue scrolling UP inside the SAME gesture past the MultiBuffer's top edge ->
+    // momentum must stay absorbed by the MultiBuffer and NOT spill out into the outer chat!
+    let chat_y_at_mb_scroll =
+        cx.update(|_, cx| -view.read(cx).list_state.scroll_px_offset_for_scrollbar().y);
+    for _ in 0..6 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: tool_center,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(90.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    cx.update(|_, cx| {
+        let chat_y_after = -view.read(cx).list_state.scroll_px_offset_for_scrollbar().y;
+        assert!(
+            (chat_y_after - chat_y_at_mb_scroll).abs() < px(0.5),
+            "hitting the MultiBuffer edge mid-gesture must NOT spill momentum into the chat \
+             (before={chat_y_at_mb_scroll:?}, after={chat_y_after:?})"
+        );
+    });
+
+    // After the gesture has settled (>350ms), starting a fresh UPWARD gesture while already
+    // resting at the MultiBuffer's top edge must bubble cleanly to the chat.
+    std::thread::sleep(std::time::Duration::from_millis(370));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: tool_center,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(60.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Started,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let chat_y_after = -view.read(cx).list_state.scroll_px_offset_for_scrollbar().y;
+        assert!(
+            chat_y_after < chat_y_at_mb_scroll - px(10.),
+            "upward scroll when embedded MultiBuffer is resting at top edge must bubble to chat \
+             (before={chat_y_at_mb_scroll:?}, after={chat_y_after:?})"
+        );
+    });
+}

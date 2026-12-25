@@ -13,8 +13,9 @@ use super::{
     CODE_LEFT_PADDING, DECAY_RATE, DisplayPoint, FileDiffStatus, GESTURE_ACTIVE_TIMEOUT,
     GUTTER_WIDTH, HeaderAction, MIN_THUMB_HEIGHT, MultiBufferElement, MultiBufferPrepaintState,
     ResolvedDisplayLine, SCROLLBAR_FADE_DURATION, SCROLLBAR_IDLE_TIMEOUT, SCROLLBAR_PADDING_RIGHT,
-    SCROLLBAR_WIDTH, ScrollAxis, Selection, SelectionMode, can_preview_excerpt, clamp_finite_f32,
-    clamp_finite_f64, hit_test_header_action_x, word_range_at,
+    SCROLLBAR_WIDTH, ScrollAxis, Selection, SelectionMode, VERTICAL_EDGE_RELEASE_DELAY,
+    can_preview_excerpt, clamp_finite_f32, clamp_finite_f64, hit_test_header_action_x,
+    word_range_at,
 };
 
 impl MultiBufferElement {
@@ -548,7 +549,39 @@ impl MultiBufferElement {
                             this.locked_scroll_axis = None;
                         }
 
-                        let can_scroll_y = delta_y != 0.0 && max_scroll > 0.0;
+                        let is_new_vertical_gesture = is_started
+                            || this.last_vertical_scroll_event.is_none_or(|t| {
+                                now.saturating_duration_since(t) > VERTICAL_EDGE_RELEASE_DELAY
+                            });
+                        if is_new_vertical_gesture {
+                            this.vertical_gesture_locked = false;
+                        }
+
+                        if delta_y != 0.0
+                            && this
+                                .defer_vertical_scroll
+                                .as_ref()
+                                .is_some_and(|defer| defer(event))
+                        {
+                            delta_y = 0.0;
+                        }
+
+                        let next_target_y =
+                            clamp_finite_f64(this.target_scroll_y - delta_y, 0.0, max_scroll);
+                        let moved_y = (next_target_y - this.target_scroll_y).abs() > 1e-4;
+                        let next_target_x =
+                            clamp_finite_f64(this.target_scroll_x - delta_x, 0.0, max_scroll_x);
+                        let moved_x = (next_target_x - this.target_scroll_x).abs() > 1e-4;
+
+                        let is_embedded = this.defer_vertical_scroll.is_some();
+                        let recently_moved_y = this.last_vertical_scroll_move.is_some_and(|t| {
+                            now.saturating_duration_since(t) <= VERTICAL_EDGE_RELEASE_DELAY
+                        });
+                        let absorb_edge_momentum = this.vertical_gesture_locked || recently_moved_y;
+
+                        let can_scroll_y = delta_y != 0.0
+                            && max_scroll > 0.0
+                            && (!is_embedded || moved_y || absorb_edge_momentum);
                         let can_scroll_x = delta_x != 0.0 && max_scroll_x > 0.0;
                         if !can_scroll_y && !can_scroll_x {
                             return;
@@ -556,26 +589,30 @@ impl MultiBufferElement {
 
                         this.last_event_time = Some(now);
                         if can_scroll_y {
-                            this.last_scroll_activity = Some(now);
+                            this.last_vertical_scroll_event = Some(now);
+                            if moved_y {
+                                this.vertical_gesture_locked = true;
+                                this.last_vertical_scroll_move = Some(now);
+                                this.last_scroll_activity = Some(now);
+                            } else if !is_embedded {
+                                this.last_scroll_activity = Some(now);
+                            }
                         }
                         if can_scroll_x {
                             this.last_scroll_x_activity = Some(now);
                         }
 
-                        let next_target_y =
-                            clamp_finite_f64(this.target_scroll_y - delta_y, 0.0, max_scroll);
-                        this.target_scroll_y = next_target_y;
+                        if moved_y || moved_x || !is_embedded {
+                            this.target_scroll_y = next_target_y;
+                            this.target_scroll_x = next_target_x;
 
-                        let next_target_x =
-                            clamp_finite_f64(this.target_scroll_x - delta_x, 0.0, max_scroll_x);
-                        this.target_scroll_x = next_target_x;
+                            if is_pixel_delta {
+                                this.current_scroll_y = next_target_y;
+                                this.current_scroll_x = next_target_x;
+                            }
 
-                        if is_pixel_delta {
-                            this.current_scroll_y = next_target_y;
-                            this.current_scroll_x = next_target_x;
+                            cx.notify();
                         }
-
-                        cx.notify();
                         cx.stop_propagation();
                     });
                 }

@@ -1113,10 +1113,14 @@ impl ChatView {
                         .collect()
                 };
                 let file_icon_painter = self.turn_diff.file_icon_painter.clone();
+                let outer_list_state = self.list_state.clone();
                 let entity = cx.new(|cx| {
                     let mut view = aera_multibuffer::MultiBufferView::new(dm, theme, cx)
                         .with_inline_quote_enabled(true)
-                        .with_file_icon_painter(file_icon_painter);
+                        .with_file_icon_painter(file_icon_painter)
+                        .with_defer_vertical_scroll(Rc::new(move |ev| {
+                            outer_list_state.owns_vertical_scroll(ev)
+                        }));
                     for (
                         draft_id,
                         slot_input,

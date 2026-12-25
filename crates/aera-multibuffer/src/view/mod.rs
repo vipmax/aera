@@ -250,6 +250,11 @@ pub type PaintFileIconFn = Arc<
         + Sync,
 >;
 
+/// Predicate returning `true` when an enclosing vertical scroll container (e.g. a chat
+/// list) owns the active vertical scroll gesture and this embedded multi-buffer should
+/// let vertical scroll events bubble through instead of hijacking momentum mid-scroll.
+pub type DeferVerticalScrollFn = Rc<dyn Fn(&gpui::ScrollEvent) -> bool>;
+
 #[derive(Clone)]
 pub struct InlineQuoteSlot {
     pub block: InlineQuoteBlock,
@@ -332,6 +337,9 @@ pub struct MultiBufferView {
     pub scrollbar_drag_offset_y: f64,
     pub last_scroll_activity: Option<Instant>,
     pub last_scroll_x_activity: Option<Instant>,
+    pub(crate) last_vertical_scroll_move: Option<Instant>,
+    pub(crate) last_vertical_scroll_event: Option<Instant>,
+    pub(crate) vertical_gesture_locked: bool,
     pub hovered_close_file: Option<SharedString>,
     pub hovered_preview_file: Option<SharedString>,
     pub hovered_expand_line: Option<usize>,
@@ -357,6 +365,7 @@ pub struct MultiBufferView {
     pub inline_quote_slots: Vec<InlineQuoteSlot>,
     pub pending_inline_focus: Option<FocusHandle>,
     pub file_icon_painter: Option<PaintFileIconFn>,
+    pub(crate) defer_vertical_scroll: Option<DeferVerticalScrollFn>,
 }
 
 impl std::fmt::Debug for MultiBufferView {
@@ -414,6 +423,9 @@ impl MultiBufferView {
             scrollbar_drag_offset_y: 0.0,
             last_scroll_activity: None,
             last_scroll_x_activity: None,
+            last_vertical_scroll_move: None,
+            last_vertical_scroll_event: None,
+            vertical_gesture_locked: false,
             hovered_close_file: None,
             hovered_preview_file: None,
             hovered_expand_line: None,
@@ -436,6 +448,7 @@ impl MultiBufferView {
             inline_quote_slots: Vec::new(),
             pending_inline_focus: None,
             file_icon_painter: None,
+            defer_vertical_scroll: None,
         }
     }
 
@@ -657,6 +670,13 @@ impl MultiBufferView {
 
     pub fn with_file_icon_painter(mut self, painter: Option<PaintFileIconFn>) -> Self {
         self.file_icon_painter = painter;
+        self
+    }
+
+    /// Defers vertical scroll to an outer scrollable container while `defer(event)` returns
+    /// `true`, and allows vertical scroll at the top/bottom boundary to bubble out when resting.
+    pub fn with_defer_vertical_scroll(mut self, defer: DeferVerticalScrollFn) -> Self {
+        self.defer_vertical_scroll = Some(defer);
         self
     }
 
