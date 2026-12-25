@@ -161,7 +161,7 @@ impl Element for CompactToolRow {
                 chevron_color,
                 ..
             } => {
-                let title_x = inner_bounds.origin.x + px(2.);
+                let title_x = inner_bounds.origin.x;
                 let chevron_gap = px(5.);
                 let max_title_w =
                     (inner_bounds.right() - title_x - chevron_gap - chevron_size).max(px(0.));
@@ -202,7 +202,7 @@ impl Element for CompactToolRow {
             } => {
                 self.paint_pill(inner_bounds, badge, badge_bg, badge_fg, window, cx);
 
-                let title_x = inner_bounds.origin.x + px(2.) + pill_width + px(8.);
+                let title_x = inner_bounds.origin.x + pill_width + px(8.);
                 let title_right = if let Some(rb) = prepaint.review_bounds {
                     rb.origin.x - px(8.)
                 } else {
@@ -266,7 +266,7 @@ impl Element for CompactToolRow {
                     cx,
                 );
 
-                let title_x = inner_bounds.origin.x + px(2.) + pill_width + px(8.);
+                let title_x = inner_bounds.origin.x + pill_width + px(8.);
                 let title_right = if has_body {
                     inner_bounds.right() - px(2.) - chevron_size - px(8.)
                 } else {
@@ -571,7 +571,7 @@ pub(crate) fn compute_review_chip_bounds(
     let review_left = review_right - review_w;
     let pill_width = PILL_WIDTH * zoom;
     let review_chip_height = REVIEW_CHIP_HEIGHT * zoom;
-    if review_left < inner_bounds.origin.x + px(2.) + pill_width + px(8.) {
+    if review_left < inner_bounds.origin.x + pill_width + px(8.) {
         return None;
     }
     let review_y = inner_bounds.origin.y + (row_height - review_chip_height) * 0.5;
@@ -597,7 +597,7 @@ impl CompactToolRow {
         let pill_icon_size = PILL_ICON_SIZE * scale;
         let pill_bounds = Bounds::new(
             point(
-                inner_bounds.origin.x + px(2.),
+                inner_bounds.origin.x,
                 inner_bounds.origin.y + (self.row_height - pill_height) * 0.5,
             ),
             size(pill_width, pill_height),
