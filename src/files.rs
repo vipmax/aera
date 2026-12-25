@@ -324,6 +324,11 @@ impl FileTreeState {
         !self.expanded_paths.is_empty()
     }
 
+    #[inline]
+    pub fn visible_count(&self) -> usize {
+        self.visible_rows.len()
+    }
+
     #[cfg(test)]
     pub fn visible_rows(&self) -> &[VisibleFileRow] {
         &self.visible_rows

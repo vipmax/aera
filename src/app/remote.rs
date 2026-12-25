@@ -55,8 +55,72 @@ fn remote_session_live_status(
 }
 
 enum RemoteWatchMsg {
-    State(ConnectionState),
+    State {
+        state: ConnectionState,
+        connection_epoch: u32,
+    },
     Sessions(Vec<RemoteSessionSummary>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectTransition {
+    Steady,
+    Initial,
+    Reconnected,
+}
+
+/// Compact 16-byte state machine distinguishing initial connect, steady
+/// heartbeats, and reconnects (including `watch`-coalesced fast reconnects).
+#[derive(Clone, Copy, Debug, Default)]
+struct ReconnectTracker {
+    last_boot_id: u64,
+    last_epoch: u32,
+    flags: u8,
+}
+
+impl ReconnectTracker {
+    const IS_CONNECTED: u8 = 1 << 0;
+    const HAS_CONNECTED_OR_INTERRUPTED: u8 = 1 << 1;
+
+    const fn new(initial_connected: Option<(u32, u64)>) -> Self {
+        match initial_connected {
+            Some((epoch, boot_id)) => Self {
+                last_boot_id: boot_id,
+                last_epoch: epoch,
+                flags: Self::IS_CONNECTED | Self::HAS_CONNECTED_OR_INTERRUPTED,
+            },
+            None => Self {
+                last_boot_id: 0,
+                last_epoch: 0,
+                flags: 0,
+            },
+        }
+    }
+
+    const fn on_connected(
+        &mut self,
+        connection_epoch: u32,
+        daemon_boot_id: u64,
+    ) -> ConnectTransition {
+        let is_same = (self.flags & Self::IS_CONNECTED) != 0
+            && self.last_epoch == connection_epoch
+            && self.last_boot_id == daemon_boot_id;
+        let was_connected_or_interrupted = (self.flags & Self::HAS_CONNECTED_OR_INTERRUPTED) != 0;
+        self.last_boot_id = daemon_boot_id;
+        self.last_epoch = connection_epoch;
+        self.flags = Self::IS_CONNECTED | Self::HAS_CONNECTED_OR_INTERRUPTED;
+        if is_same {
+            ConnectTransition::Steady
+        } else if was_connected_or_interrupted {
+            ConnectTransition::Reconnected
+        } else {
+            ConnectTransition::Initial
+        }
+    }
+
+    const fn on_interrupted(&mut self) {
+        self.flags = (self.flags & !Self::IS_CONNECTED) | Self::HAS_CONNECTED_OR_INTERRUPTED;
+    }
 }
 
 impl AeraApp {
@@ -73,6 +137,10 @@ impl AeraApp {
     }
 
     pub(crate) fn sync_remote_project_files_root(&mut self, cx: &mut Context<Self>) {
+        self.sync_remote_files(false, cx);
+    }
+
+    fn sync_remote_files(&mut self, force_reload: bool, cx: &mut Context<Self>) {
         let Some(ref remote) = self.active_remote_project else {
             return;
         };
@@ -94,10 +162,78 @@ impl AeraApp {
         let target_path = PathBuf::from(resolved_root);
         if self.files.tree.root_dir() != Some(target_path.as_path()) {
             self.set_remote_files_root(target_path, cx);
+        } else if force_reload {
+            self.reload_files_tree(false, cx);
+        }
+    }
+
+    fn clear_remote_watcher(&mut self, host_id: &str) {
+        if self
+            .active_remote_project
+            .as_ref()
+            .is_some_and(|p| p.host_id == host_id)
+        {
+            self.remote_git_probed_target = None;
+            self.repo_watcher = None;
+            self.watcher_task = None;
+        }
+    }
+
+    fn attach_watcher(
+        &mut self,
+        watch_res: Option<(
+            crate::project_backend::ProjectWatcherHandle,
+            async_channel::Receiver<RepoWatchEvent>,
+        )>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.repo_watcher.is_none()
+            && let Some((watcher, rx)) = watch_res
+        {
+            self.repo_watcher = Some(watcher);
+            self.watcher_task = Some(cx.spawn(async move |this, cx| {
+                while let Ok(event) = rx.recv().await {
+                    let _ = this.update(cx, |app, cx| {
+                        app.handle_repo_watch_event(event, cx);
+                    });
+                }
+            }));
+        }
+    }
+
+    fn resync_remote_views(&mut self, refresh_previews: bool, cx: &mut Context<Self>) {
+        self.reload_files_tree(false, cx);
+        if refresh_previews {
+            self.refresh_all_active_markdown_previews(cx);
+        }
+        let mut clean_paths: Vec<String> = Vec::new();
+        for path in &self.files.manually_opened {
+            if !self.multi_buffer.is_file_dirty(path) {
+                if clean_paths.is_empty() {
+                    clean_paths.reserve(self.files.manually_opened.len());
+                }
+                clean_paths.push(path.clone());
+            }
+        }
+        if !clean_paths.is_empty() {
+            self.reload_clean_files_async(clean_paths, cx);
+        }
+        for id in PanelId::ALL {
+            if self.slots[id.index()]
+                .global_search
+                .as_ref()
+                .is_some_and(|gs| gs.active && !gs.query.is_empty())
+            {
+                self.refresh_global_search_full(id, cx);
+            }
         }
     }
 
     pub(crate) fn sync_remote_project_git_and_watcher(&mut self, cx: &mut Context<Self>) {
+        self.sync_remote_git(false, cx);
+    }
+
+    fn sync_remote_git(&mut self, resync: bool, cx: &mut Context<Self>) {
         self.sync_agent_store_project_backends(cx);
         let Some(backend) = self.active_project_backend() else {
             return;
@@ -116,16 +252,8 @@ impl AeraApp {
             let backend_clone = backend.clone();
             cx.spawn(async move |this, cx| {
                 let probe_res = backend_clone.find_repo_root(&target_root).await;
-                let (snapshot, meta) = if let Ok(Some(ref repo_root)) = probe_res {
-                    let (snap, meta) = futures::future::join(
-                        backend_clone.load_repo_snapshot_for_target(repo_root, &comparison_target),
-                        backend_clone.load_branch_metadata(repo_root),
-                    )
-                    .await;
-                    (Some(snap), Some(meta))
-                } else {
-                    (None, None)
-                };
+                // Subscribe to watcher BEFORE snapshotting so edits made while the
+                // snapshot is in flight cannot slip through the reconnect gap.
                 let watch_res = if need_watcher && probe_res.is_ok() {
                     let watch_root = probe_res
                         .as_ref()
@@ -136,6 +264,16 @@ impl AeraApp {
                 } else {
                     None
                 };
+                let (snapshot, meta) = if let Ok(Some(ref repo_root)) = probe_res {
+                    let (snap, meta) = futures::future::join(
+                        backend_clone.load_repo_snapshot_for_target(repo_root, &comparison_target),
+                        backend_clone.load_branch_metadata(repo_root),
+                    )
+                    .await;
+                    (Some(snap), Some(meta))
+                } else {
+                    (None, None)
+                };
 
                 let _ = this.update(cx, |app, cx| {
                     if app.repo_generation != generation {
@@ -143,7 +281,7 @@ impl AeraApp {
                     }
                     match probe_res {
                         Ok(Some(repo_root)) => {
-                            app.remote_git_probed_target = Some(target_root.clone());
+                            app.remote_git_probed_target = Some(target_root);
                             app.set_repo_root(Some(repo_root.clone()));
                             Arc::make_mut(&mut app.multi_buffer).base_directory = Some(repo_root);
                             app.sync_agent_store_project_backends(cx);
@@ -170,17 +308,9 @@ impl AeraApp {
                             return;
                         }
                     }
-                    if app.repo_watcher.is_none()
-                        && let Some((watcher, rx)) = watch_res
-                    {
-                        app.repo_watcher = Some(watcher);
-                        app.watcher_task = Some(cx.spawn(async move |this, cx| {
-                            while let Ok(event) = rx.recv().await {
-                                let _ = this.update(cx, |app, cx| {
-                                    app.handle_repo_watch_event(event, cx);
-                                });
-                            }
-                        }));
+                    app.attach_watcher(watch_res, cx);
+                    if resync {
+                        app.resync_remote_views(true, cx);
                     }
                     cx.notify();
                 });
@@ -192,22 +322,22 @@ impl AeraApp {
             cx.spawn(async move |this, cx| {
                 let watch_res = backend_clone.start_repo_watcher(watch_root).await;
                 let _ = this.update(cx, |app, cx| {
-                    if app.repo_generation != generation || app.repo_watcher.is_some() {
+                    if app.repo_generation != generation {
                         return;
                     }
-                    if let Some((watcher, rx)) = watch_res {
-                        app.repo_watcher = Some(watcher);
-                        app.watcher_task = Some(cx.spawn(async move |this, cx| {
-                            while let Ok(event) = rx.recv().await {
-                                let _ = this.update(cx, |app, cx| {
-                                    app.handle_repo_watch_event(event, cx);
-                                });
-                            }
-                        }));
+                    app.attach_watcher(watch_res, cx);
+                    if resync {
+                        app.reload_repo(cx);
+                        app.load_history_commits(false, cx);
+                        app.resync_remote_views(false, cx);
                     }
                 });
             })
             .detach();
+        } else if resync {
+            self.reload_repo(cx);
+            self.load_history_commits(false, cx);
+            self.resync_remote_views(false, cx);
         }
     }
 
@@ -330,6 +460,55 @@ impl AeraApp {
         }
     }
 
+    fn finish_remote_connect(
+        &mut self,
+        host_id: &str,
+        entry: &crate::remote_acp::HostRuntimeEntry,
+        cx: &mut Context<Self>,
+    ) {
+        let meta = if let Some(meta) = self.remote_host_meta.get_mut(host_id) {
+            meta
+        } else {
+            self.remote_host_meta
+                .entry(host_id.to_string())
+                .or_default()
+        };
+        meta.status_step = None;
+        meta.last_error = None;
+        meta.state = entry.client.state();
+        meta.platform = Some(entry.daemon_info.platform);
+        if meta.remote_home.as_deref() != Some(entry.daemon_info.remote_home.as_str()) {
+            meta.remote_home = Some(entry.daemon_info.remote_home.clone());
+        }
+
+        let now = unix_now_secs();
+        if let Some(host_rec) = self.remote_hosts.iter_mut().find(|h| h.id == host_id) {
+            host_rec.last_connected_at = Some(now);
+            if let Some(db) = &self.db {
+                db.upsert_remote_host(host_rec.clone());
+            }
+        }
+
+        if self
+            .active_remote_project
+            .as_ref()
+            .is_some_and(|p| p.host_id == host_id)
+        {
+            let resync =
+                self.files.tree.root_dir().is_some() || !self.files.manually_opened.is_empty();
+            self.sync_open_terminals_target(cx);
+            self.sync_remote_files(false, cx);
+            self.sync_remote_git(resync, cx);
+        }
+
+        let initial_sessions = entry.client.cached_hello_sessions();
+        self.apply_remote_host_sessions(host_id, initial_sessions, cx);
+        self.spawn_remote_state_watcher(host_id.to_string(), &entry.client, cx);
+        self.refresh_remote_host_sessions(host_id.to_string(), cx);
+        self.on_remote_host_connected_for_browser(host_id, cx);
+        self.probe_remote_host_agents(host_id.to_string(), cx);
+    }
+
     pub(crate) fn connect_remote_host(&mut self, host_id: String, cx: &mut Context<Self>) {
         {
             let meta = self.remote_host_meta.entry(host_id.clone()).or_default();
@@ -379,39 +558,7 @@ impl AeraApp {
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(Ok(entry)) => {
-                        let meta = app.remote_host_meta.entry(host_id.clone()).or_default();
-                        meta.status_step = None;
-                        meta.last_error = None;
-                        meta.state = entry.client.state();
-                        meta.platform = Some(entry.daemon_info.platform);
-                        meta.remote_home = Some(entry.daemon_info.remote_home.clone());
-
-                        let now = unix_now_secs();
-                        if let Some(host_rec) =
-                            app.remote_hosts.iter_mut().find(|h| h.id == host_id)
-                        {
-                            host_rec.last_connected_at = Some(now);
-                            if let Some(db) = &app.db {
-                                db.upsert_remote_host(host_rec.clone());
-                            }
-                        }
-
-                        if app
-                            .active_remote_project
-                            .as_ref()
-                            .is_some_and(|p| p.host_id == host_id)
-                        {
-                            app.sync_open_terminals_target(cx);
-                            app.sync_remote_project_files_root(cx);
-                            app.sync_remote_project_git_and_watcher(cx);
-                        }
-
-                        let initial_sessions = entry.client.cached_hello_sessions();
-                        app.apply_remote_host_sessions(&host_id, initial_sessions, cx);
-                        app.spawn_remote_state_watcher(host_id.clone(), &entry.client, cx);
-                        app.refresh_remote_host_sessions(host_id.clone(), cx);
-                        app.on_remote_host_connected_for_browser(&host_id, cx);
-                        app.probe_remote_host_agents(host_id, cx);
+                        app.finish_remote_connect(&host_id, &entry, cx);
                     }
                     Ok(Err(err_msg)) => {
                         app.on_remote_host_failed_for_browser(&host_id, err_msg.clone());
@@ -597,9 +744,22 @@ impl AeraApp {
                         if changed.is_err() {
                             break;
                         }
+                        // Read `state` BEFORE `connection_epoch`: `supervisor_loop` increments
+                        // `connection_epoch` (AcqRel) before publishing `Connected`, so reading
+                        // in reverse order guarantees we never pair a new `Connected` with an
+                        // older epoch.
                         let state = rx.borrow().clone();
+                        let connection_epoch = client_for_watch.connection_epoch();
                         let stop = matches!(state, ConnectionState::Disconnected);
-                        if tx_ui.send(RemoteWatchMsg::State(state)).await.is_err() || stop {
+                        if tx_ui
+                            .send(RemoteWatchMsg::State {
+                                state,
+                                connection_epoch,
+                            })
+                            .await
+                            .is_err()
+                            || stop
+                        {
                             break;
                         }
                     }
@@ -628,19 +788,35 @@ impl AeraApp {
         });
 
         let hid = host_id.clone();
-        let initial_boot_id = match client.state() {
-            ConnectionState::Connected { daemon_boot_id, .. } => Some(daemon_boot_id),
+        let initial_connected_key = match client.state() {
+            ConnectionState::Connected { daemon_boot_id, .. } => {
+                Some((client.connection_epoch(), daemon_boot_id))
+            }
             _ => None,
         };
         let task = cx.spawn(async move |this, cx| {
-            let mut last_connected_boot_id = initial_boot_id;
+            let mut tracker = ReconnectTracker::new(initial_connected_key);
             while let Ok(msg) = rx_ui.recv().await {
                 match msg {
-                    RemoteWatchMsg::State(state) => {
+                    RemoteWatchMsg::State {
+                        state,
+                        connection_epoch,
+                    } => {
                         let stop = matches!(state, ConnectionState::Disconnected);
                         let ok = this.update(cx, |app, cx| {
-                            let meta = app.remote_host_meta.entry(hid.clone()).or_default();
-                            meta.state = state.clone();
+                            enum StateAction {
+                                None,
+                                Connected { is_reconnect: bool },
+                                Reconnecting,
+                                Disconnected,
+                                Failed,
+                            }
+                            let meta = if let Some(meta) = app.remote_host_meta.get_mut(&hid) {
+                                meta
+                            } else {
+                                app.remote_host_meta.entry(hid.clone()).or_default()
+                            };
+                            let mut action = StateAction::None;
                             match &state {
                                 ConnectionState::Connected {
                                     daemon_boot_id,
@@ -648,52 +824,68 @@ impl AeraApp {
                                     remote_home,
                                     ..
                                 } => {
-                                    let is_new_connection =
-                                        last_connected_boot_id != Some(*daemon_boot_id);
-                                    last_connected_boot_id = Some(*daemon_boot_id);
+                                    let transition =
+                                        tracker.on_connected(connection_epoch, *daemon_boot_id);
                                     meta.platform = Some(*platform);
-                                    meta.remote_home = Some(remote_home.clone());
+                                    if meta.remote_home.as_deref() != Some(remote_home.as_str()) {
+                                        meta.remote_home = Some(remote_home.clone());
+                                    }
                                     meta.last_error = None;
                                     meta.status_step = None;
-                                    if is_new_connection {
-                                        if app
-                                            .active_remote_project
-                                            .as_ref()
-                                            .is_some_and(|p| p.host_id == hid)
-                                        {
-                                            app.sync_open_terminals_target(cx);
-                                            app.sync_remote_project_files_root(cx);
-                                            app.sync_remote_project_git_and_watcher(cx);
-                                        }
-                                        app.refresh_remote_host_sessions(hid.clone(), cx);
-                                        app.on_remote_host_connected_for_browser(&hid, cx);
+                                    if transition != ConnectTransition::Steady {
+                                        action = StateAction::Connected {
+                                            is_reconnect: transition
+                                                == ConnectTransition::Reconnected,
+                                        };
                                     }
                                 }
                                 ConnectionState::Reconnecting { .. } => {
-                                    last_connected_boot_id = None;
-                                    if app
-                                        .active_remote_project
-                                        .as_ref()
-                                        .is_some_and(|p| p.host_id == hid)
-                                    {
-                                        app.remote_git_probed_target = None;
-                                        app.repo_watcher = None;
-                                        app.watcher_task = None;
-                                    }
+                                    tracker.on_interrupted();
+                                    action = StateAction::Reconnecting;
                                 }
                                 ConnectionState::ServerRestarted
                                 | ConnectionState::Disconnected => {
-                                    last_connected_boot_id = None;
+                                    tracker.on_interrupted();
                                     meta.active_sessions.clear();
+                                    action = StateAction::Disconnected;
+                                }
+                                ConnectionState::Failed { error } => {
+                                    tracker.on_interrupted();
+                                    if meta.last_error.as_deref() != Some(error.as_str()) {
+                                        meta.last_error = Some(error.clone());
+                                    }
+                                    meta.status_step = None;
+                                    action = StateAction::Failed;
+                                }
+                                _ => {}
+                            }
+                            meta.state = state;
+                            match action {
+                                StateAction::None => {}
+                                StateAction::Connected { is_reconnect } => {
                                     if app
                                         .active_remote_project
                                         .as_ref()
                                         .is_some_and(|p| p.host_id == hid)
                                     {
-                                        app.remote_git_probed_target = None;
-                                        app.repo_watcher = None;
-                                        app.watcher_task = None;
+                                        app.sync_open_terminals_target(cx);
+                                        // On initial connect, ensure the root is set (and reloaded
+                                        // if `open_remote_project` ran before connect finished).
+                                        // On reconnect, `sync_remote_git` subscribes to the watcher
+                                        // first and then resyncs Files/Git/Editor.
+                                        let initial_empty =
+                                            !is_reconnect && app.files.tree.visible_count() <= 1;
+                                        app.sync_remote_files(initial_empty, cx);
+                                        app.sync_remote_git(is_reconnect, cx);
                                     }
+                                    app.refresh_remote_host_sessions(hid.clone(), cx);
+                                    app.on_remote_host_connected_for_browser(&hid, cx);
+                                }
+                                StateAction::Reconnecting => {
+                                    app.clear_remote_watcher(&hid);
+                                }
+                                StateAction::Disconnected => {
+                                    app.clear_remote_watcher(&hid);
                                     app.agent_store.update(cx, |store, cx| {
                                         store.set_remote_active_sessions(&hid, Vec::new(), cx);
                                     });
@@ -702,13 +894,18 @@ impl AeraApp {
                                         "Remote host disconnected.".to_string(),
                                     );
                                 }
-                                ConnectionState::Failed { error } => {
-                                    last_connected_boot_id = None;
-                                    meta.last_error = Some(error.clone());
-                                    meta.status_step = None;
-                                    app.on_remote_host_failed_for_browser(&hid, error.clone());
+                                StateAction::Failed => {
+                                    if app.project_popover.remote_browser.host_id.as_deref()
+                                        == Some(hid.as_str())
+                                    {
+                                        let err = app
+                                            .remote_host_meta
+                                            .get(&hid)
+                                            .and_then(|m| m.last_error.clone())
+                                            .unwrap_or_default();
+                                        app.on_remote_host_failed_for_browser(&hid, err);
+                                    }
                                 }
-                                _ => {}
                             }
                             cx.notify();
                         });
@@ -2703,5 +2900,593 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconnect_tracker_transitions() {
+        assert!(
+            std::mem::size_of::<ReconnectTracker>() <= 16,
+            "ReconnectTracker should fit in two 64-bit registers"
+        );
+        assert!(
+            std::mem::size_of::<RemoteWatchMsg>() <= 64,
+            "RemoteWatchMsg should stay within a single 64-byte cache line"
+        );
+
+        let mut tracker = ReconnectTracker::new(None);
+
+        // First connection -> Initial (not a reconnect).
+        assert_eq!(tracker.on_connected(1, 100), ConnectTransition::Initial);
+
+        // Steady heartbeats / brief Degraded without disconnect -> Steady (no resync spam).
+        assert_eq!(tracker.on_connected(1, 100), ConnectTransition::Steady);
+        assert_eq!(tracker.on_connected(1, 100), ConnectTransition::Steady);
+
+        // Laptop sleep / network drop -> Reconnecting -> Connected with same daemon_boot_id -> Reconnected!
+        tracker.on_interrupted();
+        assert_eq!(tracker.on_connected(2, 100), ConnectTransition::Reconnected);
+
+        // Subsequent heartbeats settle back to Steady.
+        assert_eq!(tracker.on_connected(2, 100), ConnectTransition::Steady);
+
+        // Fast reconnect where `tokio::sync::watch` coalesced `Reconnecting` -> `Connected`
+        // (same daemon_boot_id, no `on_interrupted()`, bumped `connection_epoch`) -> STILL Reconnected!
+        assert_eq!(tracker.on_connected(3, 100), ConnectTransition::Reconnected);
+        assert_eq!(tracker.on_connected(3, 100), ConnectTransition::Steady);
+
+        // Daemon restart -> ServerRestarted -> Connected with new boot_id -> Reconnected!
+        tracker.on_interrupted();
+        assert_eq!(tracker.on_connected(4, 200), ConnectTransition::Reconnected);
+    }
+
+    #[gpui::test]
+    fn remote_reconnect_resyncs_views(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use aera_multibuffer::BufferPoint;
+        use aera_remote::client::{
+            ClientOptions, ProxySpawnMode, ProxyTransportFactory, ProxyTransportProcess,
+            RemoteDaemonInfo, RemoteHostConfig,
+        };
+        use aera_remote::protocol::rpc::{
+            RemoteDirEntry, RemoteDirListing, RemoteError, RemoteErrorCode, RemotePlatform,
+            RpcRequest, RpcResponse,
+        };
+        use aera_remote::protocol::{DAEMON_VERSION, FrameCodec, FrameKind};
+        use futures::future::BoxFuture;
+        use gpui::TestBackgroundExecutorExt as _;
+        use sha2::{Digest as _, Sha256};
+
+        use crate::remote_acp::HostRuntimeEntry;
+
+        #[derive(Debug)]
+        struct TestInMemoryRemoteServer {
+            root_dir: PathBuf,
+            daemon_boot_id: u64,
+            allow_connect: Arc<AtomicBool>,
+            connect_gate: Arc<tokio::sync::Notify>,
+            drop_current_conn: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            watch_start_count: Arc<AtomicUsize>,
+            next_stream_id: Arc<AtomicU64>,
+        }
+
+        impl TestInMemoryRemoteServer {
+            fn handle_rpc(
+                &self,
+                req: RpcRequest,
+            ) -> Result<(RpcResponse, Option<(u64, Vec<u8>)>), RemoteError> {
+                match req {
+                    RpcRequest::Hello { .. } => Ok((
+                        RpcResponse::HelloAck {
+                            daemon_version: DAEMON_VERSION.to_string(),
+                            daemon_boot_id: self.daemon_boot_id,
+                            remote_home: self.root_dir.to_string_lossy().into_owned(),
+                            platform: RemotePlatform::current(),
+                            active_sessions: Vec::new(),
+                        },
+                        None,
+                    )),
+                    RpcRequest::SessionList => Ok((
+                        RpcResponse::SessionList {
+                            sessions: Vec::new(),
+                        },
+                        None,
+                    )),
+                    RpcRequest::GitFindRoot { .. } => {
+                        Ok((RpcResponse::GitRoot { repo_root: None }, None))
+                    }
+                    RpcRequest::WatchStart { .. } => {
+                        self.watch_start_count.fetch_add(1, Ordering::AcqRel);
+                        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                        Ok((RpcResponse::WatchStarted { stream_id }, None))
+                    }
+                    RpcRequest::WatchStop { .. } => Ok((RpcResponse::Ack, None)),
+                    RpcRequest::FsReadDirsBatch { paths } => {
+                        let mut dirs = Vec::with_capacity(paths.len());
+                        for dir in paths {
+                            let mut entries = Vec::new();
+                            if let Ok(rd) = std::fs::read_dir(&dir) {
+                                for ent in rd.flatten() {
+                                    let path = ent.path();
+                                    let is_dir = path.is_dir();
+                                    let size = ent.metadata().map_or(0, |m| m.len());
+                                    entries.push(RemoteDirEntry {
+                                        name: ent.file_name().to_string_lossy().into_owned(),
+                                        path: path.to_string_lossy().into_owned(),
+                                        is_dir,
+                                        size,
+                                    });
+                                }
+                            }
+                            entries.sort_by(|a, b| a.name.cmp(&b.name));
+                            dirs.push(RemoteDirListing { dir, entries });
+                        }
+                        Ok((RpcResponse::FsDirsBatch { dirs }, None))
+                    }
+                    RpcRequest::FsReadFile { path, .. } => {
+                        let bytes = std::fs::read(&path).map_err(|err| {
+                            RemoteError::new(RemoteErrorCode::NotFound, err.to_string())
+                        })?;
+                        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+                        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                        Ok((
+                            RpcResponse::FsFileReady {
+                                download_stream_id: stream_id,
+                                total_bytes: bytes.len() as u64,
+                                sha256,
+                                is_binary: false,
+                            },
+                            Some((stream_id, bytes)),
+                        ))
+                    }
+                    RpcRequest::PtyList { .. } => Ok((
+                        RpcResponse::PtyList {
+                            sessions: Vec::new(),
+                        },
+                        None,
+                    )),
+                    other => Err(RemoteError::new(
+                        RemoteErrorCode::Internal,
+                        format!("unexpected test RPC: {other:?}"),
+                    )),
+                }
+            }
+
+            fn drop_active_connection(&self) {
+                if let Ok(mut guard) = self.drop_current_conn.lock()
+                    && let Some(tx) = guard.take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        impl ProxyTransportFactory for TestInMemoryRemoteServer {
+            fn spawn_proxy(
+                &self,
+                _mode: ProxySpawnMode,
+            ) -> BoxFuture<'static, anyhow::Result<ProxyTransportProcess>> {
+                let allow_connect = Arc::clone(&self.allow_connect);
+                let connect_gate = Arc::clone(&self.connect_gate);
+                let drop_slot = Arc::clone(&self.drop_current_conn);
+                let server_clone = Arc::new(Self {
+                    root_dir: self.root_dir.clone(),
+                    daemon_boot_id: self.daemon_boot_id,
+                    allow_connect: Arc::clone(&self.allow_connect),
+                    connect_gate: Arc::clone(&self.connect_gate),
+                    drop_current_conn: Arc::clone(&self.drop_current_conn),
+                    watch_start_count: Arc::clone(&self.watch_start_count),
+                    next_stream_id: Arc::clone(&self.next_stream_id),
+                });
+
+                Box::pin(async move {
+                    while !allow_connect.load(Ordering::Acquire) {
+                        connect_gate.notified().await;
+                    }
+                    let (proc, mut stream) = ProxyTransportProcess::in_memory(64 * 1024);
+                    let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel::<()>();
+                    if let Ok(mut guard) = drop_slot.lock() {
+                        *guard = Some(drop_tx);
+                    }
+
+                    tokio::spawn(async move {
+                        let mut codec = FrameCodec::new();
+                        loop {
+                            let next = tokio::select! {
+                                biased;
+                                _ = &mut drop_rx => break,
+                                res = codec.read_frame(&mut stream) => res,
+                            };
+                            let Ok(Some((header, payload))) = next else {
+                                break;
+                            };
+                            match header.kind {
+                                FrameKind::Ping => {
+                                    let _ = codec
+                                        .write_frame(
+                                            &mut stream,
+                                            FrameKind::Pong,
+                                            header.id,
+                                            true,
+                                            &[],
+                                        )
+                                        .await;
+                                }
+                                FrameKind::Request => {
+                                    let req: RpcRequest = match serde_json::from_slice(payload) {
+                                        Ok(r) => r,
+                                        Err(_) => break,
+                                    };
+                                    match server_clone.handle_rpc(req) {
+                                        Ok((resp, download)) => {
+                                            let body =
+                                                serde_json::to_vec(&resp).expect("serialize resp");
+                                            if codec
+                                                .write_frame(
+                                                    &mut stream,
+                                                    FrameKind::Response,
+                                                    header.id,
+                                                    false,
+                                                    &body,
+                                                )
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            if let Some((stream_id, bytes)) = download {
+                                                let _ = codec
+                                                    .write_frame(
+                                                        &mut stream,
+                                                        FrameKind::StreamChunk,
+                                                        stream_id,
+                                                        true,
+                                                        &bytes,
+                                                    )
+                                                    .await;
+                                                let _ = codec
+                                                    .write_frame(
+                                                        &mut stream,
+                                                        FrameKind::StreamEnd,
+                                                        stream_id,
+                                                        true,
+                                                        &[],
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let body =
+                                                serde_json::to_vec(&err).expect("serialize err");
+                                            let _ = codec
+                                                .write_frame(
+                                                    &mut stream,
+                                                    FrameKind::Error,
+                                                    header.id,
+                                                    false,
+                                                    &body,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+
+                    Ok(proc)
+                })
+            }
+        }
+
+        fn wait_until(
+            cx: &mut gpui::VisualTestContext,
+            timeout: Duration,
+            mut pred: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+        ) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                cx.run_until_parked();
+                if pred(cx) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for async remote state convergence"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        cx.background_executor().allow_parking();
+        cx.update(init);
+
+        let local_dir = std::env::temp_dir().join(format!(
+            "aera-remote-reconnect-local-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        let remote_dir = std::env::temp_dir().join(format!(
+            "aera-remote-reconnect-proj-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(2, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&local_dir).expect("mkdir local");
+        std::fs::create_dir_all(&remote_dir).expect("mkdir remote");
+        std::fs::write(remote_dir.join("clean.txt"), "v1\n").expect("write clean.txt");
+        std::fs::write(remote_dir.join("dirty.txt"), "orig\n").expect("write dirty.txt");
+
+        let host_id = "test-remote-host".to_string();
+        let watch_start_count = Arc::new(AtomicUsize::new(0));
+        let allow_connect = Arc::new(AtomicBool::new(true));
+        let connect_gate = Arc::new(tokio::sync::Notify::new());
+        let server = Arc::new(TestInMemoryRemoteServer {
+            root_dir: remote_dir.clone(),
+            daemon_boot_id: 777,
+            allow_connect: Arc::clone(&allow_connect),
+            connect_gate: Arc::clone(&connect_gate),
+            drop_current_conn: Arc::new(Mutex::new(None)),
+            watch_start_count: Arc::clone(&watch_start_count),
+            next_stream_id: Arc::new(AtomicU64::new(10)),
+        });
+
+        let host_config = RemoteHostConfig::local_test(host_id.clone());
+        let client_opts = ClientOptions {
+            client_id: "test-reconnect-client".to_string(),
+            heartbeat_interval: Duration::from_secs(30),
+            heartbeat_timeout: Duration::from_secs(5),
+            max_missed_heartbeats: 2,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+        };
+        let client = RemoteHostClient::connect(
+            host_config.clone(),
+            Arc::clone(&server) as Arc<dyn ProxyTransportFactory>,
+            client_opts,
+        )
+        .expect("connect in-memory remote client");
+
+        // Wait for initial handshake to complete on Tokio before wiring into AeraApp.
+        let wait_client = Arc::clone(&client);
+        crate::remote_acp::tokio_runtime()
+            .expect("tokio runtime")
+            .block_on(async move {
+                wait_client
+                    .wait_connected(Duration::from_secs(5))
+                    .await
+                    .expect("initial remote connect");
+            });
+
+        let remote_root_str = remote_dir.to_string_lossy().into_owned();
+        let (app, mut cx) = cx.add_window_view(|window, cx| {
+            let mut app = AeraApp::new_for_test(local_dir.clone(), window, cx);
+            app.disable_terminal_pty = true;
+            app.remote_hosts
+                .push(test_remote_host(&host_id, "test-box", "localhost"));
+            app.remote_registry.insert_entry(
+                &host_id,
+                HostRuntimeEntry {
+                    config: host_config,
+                    control_socket: local_dir.join("ctl.sock"),
+                    client: Arc::clone(&client),
+                    daemon_info: RemoteDaemonInfo {
+                        platform: RemotePlatform::current(),
+                        remote_home: remote_root_str.clone(),
+                        bin_path: "/usr/local/bin/aera-remote".to_string(),
+                        installed_version: Some(DAEMON_VERSION.to_string()),
+                        matches_expected: true,
+                    },
+                },
+            );
+            app.spawn_remote_state_watcher(host_id.clone(), &client, cx);
+            app.open_remote_project(host_id.clone(), &remote_root_str, cx);
+            app
+        });
+        let cx = &mut cx;
+
+        // 1. Verify initial Files tree populated and watcher started.
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            app.read_with(cx, |app, _| {
+                let snapshot = app.files.tree.visible_snapshot();
+                let has_clean = snapshot.rows().iter().any(|r| {
+                    snapshot
+                        .entry(r.entry)
+                        .is_some_and(|e| e.name.as_ref() == "clean.txt")
+                });
+                let has_dirty = snapshot.rows().iter().any(|r| {
+                    snapshot
+                        .entry(r.entry)
+                        .is_some_and(|e| e.name.as_ref() == "dirty.txt")
+                });
+                has_clean && has_dirty && app.repo_watcher.is_some()
+            })
+        });
+        assert!(watch_start_count.load(Ordering::Acquire) >= 1);
+
+        // 2. Open both `clean.txt` and `dirty.txt` in Editor, then make `dirty.txt` dirty.
+        app.update(cx, |app, cx| {
+            app.open_file_in_multibuffer(&remote_dir.join("clean.txt"), "clean.txt", cx);
+            app.open_file_in_multibuffer(&remote_dir.join("dirty.txt"), "dirty.txt", cx);
+        });
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            app.read_with(cx, |app, _| {
+                app.multi_buffer.buffer_for_path("clean.txt").is_some()
+                    && app.multi_buffer.buffer_for_path("dirty.txt").is_some()
+            })
+        });
+        app.update(cx, |app, cx| {
+            let dirty_buf_id = app
+                .multi_buffer
+                .buffer_for_path("dirty.txt")
+                .expect("dirty.txt buffer")
+                .id;
+            Arc::make_mut(&mut app.multi_buffer).replace_buffer_range(
+                dirty_buf_id,
+                BufferPoint::new(0, 0),
+                BufferPoint::new(0, 4),
+                "unsaved local edit",
+            );
+            app.refresh_display_map(cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.multi_buffer
+                    .buffer_for_path("clean.txt")
+                    .expect("clean.txt")
+                    .text(),
+                "v1"
+            );
+            assert!(app.multi_buffer.is_file_dirty("dirty.txt"));
+        });
+
+        // 3. Simulate lid close / network drop: hold reconnect gate closed and kill active stream.
+        let watches_before_drop = watch_start_count.load(Ordering::Acquire);
+        allow_connect.store(false, Ordering::Release);
+        server.drop_active_connection();
+
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            app.read_with(cx, |app, _| {
+                app.repo_watcher.is_none()
+                    && app
+                        .remote_host_meta
+                        .get(&host_id)
+                        .is_some_and(|m| matches!(m.state, ConnectionState::Reconnecting { .. }))
+            })
+        });
+
+        // 4. While offline, an agent creates a new file and modifies both existing files on disk!
+        std::fs::write(remote_dir.join("agent_created.py"), "print('hi')\n")
+            .expect("write agent_created.py");
+        std::fs::write(remote_dir.join("clean.txt"), "v2 from agent\n")
+            .expect("overwrite clean.txt");
+        std::fs::write(remote_dir.join("dirty.txt"), "remote edit while offline\n")
+            .expect("overwrite dirty.txt");
+
+        // 5. Network comes back -> release reconnect gate (same daemon_boot_id = 777).
+        allow_connect.store(true, Ordering::Release);
+        connect_gate.notify_waiters();
+
+        // 6. Verify automatic resync WITHOUT clicking Refresh:
+        //    - Files tree discovers `agent_created.py`
+        //    - Clean open buffer `clean.txt` updates to `"v2 from agent"`
+        //    - Dirty open buffer `dirty.txt` preserves `"unsaved local edit"`
+        //    - Remote watcher was re-subscribed (`watch_start_count > watches_before_drop`)
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            app.read_with(cx, |app, _| {
+                let snapshot = app.files.tree.visible_snapshot();
+                let has_new_file = snapshot.rows().iter().any(|r| {
+                    snapshot
+                        .entry(r.entry)
+                        .is_some_and(|e| e.name.as_ref() == "agent_created.py")
+                });
+                let clean_updated = app
+                    .multi_buffer
+                    .buffer_for_path("clean.txt")
+                    .is_some_and(|b| b.text() == "v2 from agent");
+                has_new_file && clean_updated && app.repo_watcher.is_some()
+            })
+        });
+
+        assert!(
+            watch_start_count.load(Ordering::Acquire) > watches_before_drop,
+            "expected remote watcher to be re-subscribed after reconnect"
+        );
+        app.read_with(cx, |app, _| {
+            assert!(app.multi_buffer.is_file_dirty("dirty.txt"));
+            assert_eq!(
+                app.multi_buffer
+                    .buffer_for_path("dirty.txt")
+                    .expect("dirty.txt")
+                    .text(),
+                "unsaved local edit"
+            );
+        });
+
+        // 7. Manual Disconnect -> offline console edit -> manual Connect must ALSO resync!
+        app.update(cx, |app, cx| {
+            app.disconnect_remote_host(&host_id, cx);
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert!(app.repo_watcher.is_none());
+        });
+
+        std::fs::write(remote_dir.join("clean.txt"), "12345\n").expect("overwrite clean.txt");
+        std::fs::write(remote_dir.join("manual_reconnect.py"), "x = 1\n")
+            .expect("write manual_reconnect.py");
+
+        let client2 = RemoteHostClient::connect(
+            RemoteHostConfig::local_test(host_id.clone()),
+            Arc::clone(&server) as Arc<dyn ProxyTransportFactory>,
+            ClientOptions {
+                client_id: "test-reconnect-client-2".to_string(),
+                heartbeat_interval: Duration::from_secs(30),
+                heartbeat_timeout: Duration::from_secs(5),
+                max_missed_heartbeats: 2,
+                initial_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(50),
+            },
+        )
+        .expect("connect second in-memory remote client");
+        let wait_client2 = Arc::clone(&client2);
+        crate::remote_acp::tokio_runtime()
+            .expect("tokio runtime")
+            .block_on(async move {
+                wait_client2
+                    .wait_connected(Duration::from_secs(5))
+                    .await
+                    .expect("second remote connect");
+            });
+
+        let entry2 = HostRuntimeEntry {
+            config: RemoteHostConfig::local_test(host_id.clone()),
+            control_socket: local_dir.join("ctl2.sock"),
+            client: Arc::clone(&client2),
+            daemon_info: RemoteDaemonInfo {
+                platform: RemotePlatform::current(),
+                remote_home: remote_root_str,
+                bin_path: "/usr/local/bin/aera-remote".to_string(),
+                installed_version: Some(DAEMON_VERSION.to_string()),
+                matches_expected: true,
+            },
+        };
+        app.update(cx, |app, cx| {
+            app.remote_registry.insert_entry(&host_id, entry2.clone());
+            app.finish_remote_connect(&host_id, &entry2, cx);
+        });
+
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            app.read_with(cx, |app, _| {
+                let snapshot = app.files.tree.visible_snapshot();
+                let has_manual_file = snapshot.rows().iter().any(|r| {
+                    snapshot
+                        .entry(r.entry)
+                        .is_some_and(|e| e.name.as_ref() == "manual_reconnect.py")
+                });
+                let clean_updated = app
+                    .multi_buffer
+                    .buffer_for_path("clean.txt")
+                    .is_some_and(|b| b.text() == "12345");
+                has_manual_file && clean_updated && app.repo_watcher.is_some()
+            })
+        });
+
+        // Clean shutdown of background Tokio supervisors before removing temp dirs.
+        let shutdown_client = Arc::clone(&client);
+        let shutdown_client2 = Arc::clone(&client2);
+        crate::remote_acp::tokio_runtime()
+            .expect("tokio runtime")
+            .block_on(async move {
+                shutdown_client.shutdown().await;
+                shutdown_client2.shutdown().await;
+            });
+        drop(app);
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&remote_dir);
     }
 }

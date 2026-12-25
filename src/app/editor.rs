@@ -737,6 +737,15 @@ impl AeraApp {
             missing_manual
         };
 
+        if self.active_remote_project.is_some() && !self.remote_file_hashes.is_empty() {
+            for git_file in &self.changes.git_files {
+                let path = git_file.path.as_ref();
+                if !self.multi_buffer.is_file_dirty(path) {
+                    self.remote_file_hashes.remove(path);
+                }
+            }
+        }
+
         self.refresh_display_map(cx);
         if !missing_manual.is_empty() {
             self.reload_clean_files_async(missing_manual, cx);

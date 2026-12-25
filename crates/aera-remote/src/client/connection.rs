@@ -418,6 +418,7 @@ pub struct RemoteHostClient {
     last_hello_sessions: Mutex<Vec<RemoteSessionSummary>>,
     last_remote_home: Mutex<Option<String>>,
     current_proxy_pid: AtomicU32,
+    connection_epoch: AtomicU32,
     server_restarted_count: AtomicU64,
     shutdown_flag: AtomicBool,
     shutdown_notify: Notify,
@@ -488,6 +489,7 @@ impl RemoteHostClient {
             last_hello_sessions: Mutex::new(Vec::new()),
             last_remote_home: Mutex::new(None),
             current_proxy_pid: AtomicU32::new(0),
+            connection_epoch: AtomicU32::new(0),
             server_restarted_count: AtomicU64::new(0),
             shutdown_flag: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -552,6 +554,15 @@ impl RemoteHostClient {
     pub fn current_proxy_pid(&self) -> Option<u32> {
         let pid = self.current_proxy_pid.load(Ordering::Acquire);
         (pid != 0).then_some(pid)
+    }
+
+    /// Monotonically increasing counter incremented each time a new transport
+    /// handshake (`HelloAck`) transitions the client into [`ConnectionState::Connected`].
+    /// Heartbeats and `Degraded -> Connected` recoveries on the same transport do not
+    /// advance this counter.
+    #[must_use]
+    pub fn connection_epoch(&self) -> u32 {
+        self.connection_epoch.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -2359,6 +2370,7 @@ impl RemoteHostClient {
                     // calls `force_reconnect()` is never swallowed.
                     let _ = std::pin::pin!(self.force_reconnect_notify.notified()).now_or_never();
 
+                    self.connection_epoch.fetch_add(1, Ordering::AcqRel);
                     let _ = self.state_tx.send(ConnectionState::Connected {
                         daemon_boot_id,
                         rtt_ms,
