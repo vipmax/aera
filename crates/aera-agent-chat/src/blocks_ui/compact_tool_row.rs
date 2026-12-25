@@ -611,32 +611,42 @@ impl CompactToolRow {
             BorderStyle::default(),
         ));
 
-        let (icon_key, icon_bytes) = pill_svg_spec(badge);
-        let icon_bounds = Bounds::new(
-            point(
-                pill_bounds.origin.x + px(6. * scale),
-                pill_bounds.origin.y + (pill_height - pill_icon_size) * 0.5,
-            ),
-            size(pill_icon_size, pill_icon_size),
-        );
-        let _ = window.paint_svg(
-            icon_bounds,
-            SharedString::from(icon_key),
-            Some(icon_bytes),
-            TransformationMatrix::default(),
-            badge_fg,
-            cx,
-        );
+        let show_icon = badge != ToolBadge::Compact;
+        if show_icon {
+            let (icon_key, icon_bytes) = pill_svg_spec(badge);
+            let icon_bounds = Bounds::new(
+                point(
+                    pill_bounds.origin.x + px(6. * scale),
+                    pill_bounds.origin.y + (pill_height - pill_icon_size) * 0.5,
+                ),
+                size(pill_icon_size, pill_icon_size),
+            );
+            let _ = window.paint_svg(
+                icon_bounds,
+                SharedString::from(icon_key),
+                Some(icon_bytes),
+                TransformationMatrix::default(),
+                badge_fg,
+                cx,
+            );
+        }
 
         let badge_cache = self.badge_cache.borrow();
         if let Some((_, _, shaped)) = badge_cache
             .iter()
             .find(|(b, c, _)| *b == badge && *c == badge_fg)
         {
-            let text_area_x =
-                pill_bounds.origin.x + px(6. * scale) + pill_icon_size + px(4. * scale);
-            let text_area_w =
-                pill_width - px(6. * scale) - pill_icon_size - px(4. * scale) - px(6. * scale);
+            let (text_area_x, text_area_w) = if show_icon {
+                (
+                    pill_bounds.origin.x + px(6. * scale) + pill_icon_size + px(4. * scale),
+                    pill_width - px(6. * scale) - pill_icon_size - px(4. * scale) - px(6. * scale),
+                )
+            } else {
+                (
+                    pill_bounds.origin.x + px(6. * scale),
+                    pill_width - px(12. * scale),
+                )
+            };
             let label_x = text_area_x + ((text_area_w - shaped.width) * 0.5).max(px(0.));
             paint_single_color_line(
                 shaped,

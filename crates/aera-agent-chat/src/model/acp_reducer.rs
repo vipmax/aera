@@ -80,7 +80,9 @@ impl ChatSessionModel {
     }
 
     pub fn turn_has_tool_calls(&self, turn_id: i32) -> bool {
-        self.turn_any_tool_call(turn_id, |tool| tool.badge != ToolBadge::Think)
+        self.turn_any_tool_call(turn_id, |tool| {
+            !matches!(tool.badge, ToolBadge::Think | ToolBadge::Compact)
+        })
     }
 
     pub fn turn_has_mutating_tool_calls(&self, turn_id: i32) -> bool {
@@ -1627,9 +1629,207 @@ impl ChatSessionModel {
             SessionUpdate::SessionMessageChunk(chunk) => {
                 self.apply_session_message_chunk_update(&chunk, &mut ops);
             }
+            SessionUpdate::CompactionUpdate(update) => {
+                self.apply_compaction_update(update, &mut ops);
+            }
+            SessionUpdate::CompactionSummaryChunk(chunk) => {
+                self.apply_compaction_summary_chunk(&chunk, &mut ops);
+            }
             _ => {}
         }
         ops
+    }
+
+    fn compaction_tool_id(compaction_id: &str) -> String {
+        format!("__aera_compaction_{compaction_id}")
+    }
+
+    fn compaction_status_and_title(
+        status: &agent_client_protocol::v1::schema::CompactionStatus,
+    ) -> (ToolStatus, &'static str) {
+        use agent_client_protocol::v1::schema::CompactionStatus;
+        match status {
+            CompactionStatus::InProgress => (ToolStatus::InProgress, "Compacting context…"),
+            CompactionStatus::Completed => (ToolStatus::Completed, "Context compacted"),
+            CompactionStatus::Failed => (ToolStatus::Failed, "Compaction failed"),
+            CompactionStatus::Cancelled => (ToolStatus::Cancelled, "Compaction canceled"),
+            _ => (ToolStatus::Completed, "Context compaction"),
+        }
+    }
+
+    fn push_compaction_summary_block(block: &ContentBlock, dst: &mut String) {
+        use agent_client_protocol::v1::schema::EmbeddedResourceResource;
+
+        match block {
+            ContentBlock::Resource(res) => {
+                if let EmbeddedResourceResource::TextResourceContents(tc) = &res.resource {
+                    if !dst.is_empty() && !dst.ends_with('\n') && !tc.text.starts_with('\n') {
+                        dst.push('\n');
+                    }
+                    dst.push_str(&tc.text);
+                }
+            }
+            _ => push_text_from_block(block, dst),
+        }
+    }
+
+    fn update_existing_compaction_tool(
+        &mut self,
+        tool_id: &str,
+        status: Option<ToolStatus>,
+        title: Option<&'static str>,
+        detail: &str,
+        ops: &mut Vec<ListOp>,
+    ) -> bool {
+        let apply = |item: &mut ChatBlockItem| {
+            let Some(tool) = item.as_tool_call_mut() else {
+                return false;
+            };
+            if let Some(st) = status {
+                tool.status = st;
+            }
+            if let Some(t) = title {
+                tool.title = t.into();
+            }
+            tool.detail.clear();
+            tool.detail.push_str(detail);
+            tool.body_blob = None;
+            tool.bump_revision();
+            if !tool.has_body() {
+                item.expanded = false;
+            }
+            true
+        };
+
+        if let Some(&idx) = self.tool_index_by_id.get(tool_id)
+            && let Some(item) = self.items.get_mut(idx)
+            && apply(item)
+        {
+            ops.push(ListOp::Remeasure(idx..idx + 1));
+            return true;
+        }
+        for children in self.collapsed_groups.values_mut() {
+            if let Some(item) = children.iter_mut().find(|c| c.tool_id() == tool_id)
+                && apply(item)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apply_compaction_update(
+        &mut self,
+        update: agent_client_protocol::v1::schema::CompactionUpdate,
+        ops: &mut Vec<ListOp>,
+    ) {
+        let cid = update.compaction_id.0.as_ref();
+        let tool_id = Self::compaction_tool_id(cid);
+        let (next_status, next_title) = Self::compaction_status_and_title(&update.status);
+
+        let detail = {
+            let state = self.compaction_details.entry(cid.to_string()).or_default();
+            match update.summary {
+                MaybeUndefined::Undefined => {}
+                MaybeUndefined::Null => state.summary.clear(),
+                MaybeUndefined::Value(blocks) => {
+                    state.summary.clear();
+                    for b in &blocks {
+                        Self::push_compaction_summary_block(b, &mut state.summary);
+                    }
+                }
+            }
+            match update.error {
+                MaybeUndefined::Undefined => {}
+                MaybeUndefined::Null => state.error = None,
+                MaybeUndefined::Value(err) => {
+                    state.error = (!err.trim().is_empty()).then_some(err);
+                }
+            }
+            state.format_detail()
+        };
+
+        if self.update_existing_compaction_tool(
+            &tool_id,
+            Some(next_status),
+            Some(next_title),
+            &detail,
+            ops,
+        ) {
+            return;
+        }
+
+        self.remove_loading_placeholders(ops);
+        self.finish_active_thought(ops);
+        self.begin_turn(AuthorRole::Agent, ops);
+        self.reset_active_message_state();
+
+        let id = self.alloc_id();
+        let new_item = ChatBlockItem::tool_call(
+            id,
+            self.current_turn_id,
+            ToolCallBlock {
+                tool_id: tool_id.into_boxed_str(),
+                badge: ToolBadge::Compact,
+                status: next_status,
+                title: next_title.into(),
+                detail,
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        );
+        self.push_item_into_active_tool_group("compact", new_item, ops);
+    }
+
+    fn apply_compaction_summary_chunk(
+        &mut self,
+        chunk: &agent_client_protocol::v1::schema::CompactionSummaryChunk,
+        ops: &mut Vec<ListOp>,
+    ) {
+        let cid = chunk.compaction_id.0.as_ref();
+        let tool_id = Self::compaction_tool_id(cid);
+        let (changed, detail) = {
+            let state = self.compaction_details.entry(cid.to_string()).or_default();
+            let prev_len = state.summary.len();
+            Self::push_compaction_summary_block(&chunk.content, &mut state.summary);
+            (state.summary.len() != prev_len, state.format_detail())
+        };
+
+        if self.tool_index_by_id.contains_key(&tool_id)
+            || self
+                .collapsed_groups
+                .values()
+                .flatten()
+                .any(|c| c.tool_id() == tool_id)
+        {
+            if changed {
+                let _ = self.update_existing_compaction_tool(&tool_id, None, None, &detail, ops);
+            }
+            return;
+        }
+
+        self.remove_loading_placeholders(ops);
+        self.finish_active_thought(ops);
+        self.begin_turn(AuthorRole::Agent, ops);
+        self.reset_active_message_state();
+
+        let id = self.alloc_id();
+        let new_item = ChatBlockItem::tool_call(
+            id,
+            self.current_turn_id,
+            ToolCallBlock {
+                tool_id: tool_id.into_boxed_str(),
+                badge: ToolBadge::Compact,
+                status: ToolStatus::InProgress,
+                title: "Compacting context…".into(),
+                detail,
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        );
+        self.push_item_into_active_tool_group("compact", new_item, ops);
     }
 
     fn find_session_message_idx(&self, message_id: &str) -> Option<usize> {

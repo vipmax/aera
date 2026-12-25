@@ -394,6 +394,7 @@ impl ChatView {
             None
         };
         let running_subagents_strip = self.render_running_subagents_strip(cx);
+        let session_notices_strip = self.render_session_notices_strip(cx);
 
         let composer_div = div()
             .id("composer-row")
@@ -403,6 +404,22 @@ impl ChatView {
             .when(row_idx == 0, |d| d.pt(px(14.)))
             .flex()
             .flex_col()
+            .when_some(session_notices_strip, |d, notices| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pl(px(text_pl))
+                        .pr(px(12.))
+                        .pb(px(10.))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
+                                .child(notices),
+                        ),
+                )
+            })
             .when_some(self.queue.pending_permission.as_ref(), |d, perm| {
                 d.child(
                     div()
@@ -541,6 +558,128 @@ impl ChatView {
             composer_div,
         )
         .into_any_element()
+    }
+
+    fn render_session_notices_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const INFO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 7.5V11"/><circle cx="8" cy="5.1" r="0.6" fill="currentColor"/></svg>"#;
+        const WARN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M7.15 2.7a1 1 0 0 1 1.7 0l5.1 8.8a1 1 0 0 1-.86 1.5H2.91a1 1 0 0 1-.86-1.5l5.1-8.8Z"/><path d="M8 6.2V9.1"/><circle cx="8" cy="11.2" r="0.55" fill="currentColor"/></svg>"#;
+
+        if self.queue.session_notices.is_empty() {
+            return None;
+        }
+
+        let t = &self.theme;
+        let hover_bg = t.hover;
+        let cards = self.queue.session_notices.iter().map(|notice| {
+            let notice_id = notice.id;
+            let (accent, bg, icon_svg) = match notice.severity {
+                crate::model::SessionNoticeSeverity::Info => (t.info, t.info_bg, Some(INFO_SVG)),
+                crate::model::SessionNoticeSeverity::Warning => {
+                    (t.accent, t.accent_tint_bg, Some(WARN_SVG))
+                }
+                crate::model::SessionNoticeSeverity::Error => {
+                    (t.danger, t.danger_bg, Some(crate::theme::ALERT_SVG))
+                }
+                crate::model::SessionNoticeSeverity::Other(_) => (t.muted, t.surface, None),
+            };
+            let title: SharedString = notice.title.clone().into();
+            let description: Option<SharedString> =
+                notice.description.as_ref().map(|d| d.clone().into());
+
+            div()
+                .id(("session-notice", notice_id))
+                .debug_selector(move || format!("session-notice-{notice_id}"))
+                .w_full()
+                .min_w_0()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .bg(bg)
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when_some(icon_svg, |d, icon| {
+                    d.child(
+                        div().pt(px(2.)).flex_shrink_0().child(
+                            svg()
+                                .data(icon)
+                                .size(aera_ui::icon_px(13.))
+                                .text_color(accent),
+                        ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(t.scaled_px(12.5))
+                                .line_height(t.scaled_px(17.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.fg)
+                                .child(title),
+                        )
+                        .when_some(description, |d, desc| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .text_size(t.scaled_px(12.))
+                                    .line_height(t.scaled_px(17.))
+                                    .font_weight(t.font_weight)
+                                    .text_color(t.muted)
+                                    .child(desc),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id(("session-notice-dismiss", notice_id))
+                        .debug_selector(move || format!("session-notice-dismiss-{notice_id}"))
+                        .flex_shrink_0()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.bg(hover_bg))
+                        .tooltip(|_, cx| {
+                            crate::agent_panel::HeaderTooltip::new("Dismiss notice", cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismiss_session_notice(notice_id, cx);
+                        }))
+                        .child(
+                            svg()
+                                .data(crate::theme::CLOSE_SVG)
+                                .size(aera_ui::icon_px(11.))
+                                .text_color(t.muted)
+                                .flex_shrink_0(),
+                        ),
+                )
+        });
+
+        Some(
+            div()
+                .id("session-notices")
+                .debug_selector(|| "session-notices".to_string())
+                .w_full()
+                .max_h(px(192.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(cards)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_composer_quote_badge(

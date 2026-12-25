@@ -9,11 +9,12 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification, ClientCapabilities,
-    CompleteElicitationNotification, ContentBlock, CreateElicitationRequest,
-    CreateElicitationResponse, ElicitationAction, ElicitationCapabilities,
-    ElicitationFormCapabilities, ElicitationUrlCapabilities, FileSystemCapabilities,
-    InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    ClientSessionCapabilities, CompactionCapabilities, CompleteElicitationNotification,
+    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
+    ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities,
+    FileSystemCapabilities, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+    NoticeCapabilities, PermissionOptionKind, PromptRequest, ReadTextFileRequest,
+    ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
@@ -771,7 +772,12 @@ async fn drive_supervised_connection(
                 .form(ElicitationFormCapabilities::new())
                 .url(ElicitationUrlCapabilities::new()),
         )
-        .subagents(SubagentCapabilities::new());
+        .subagents(SubagentCapabilities::new())
+        .session(
+            ClientSessionCapabilities::new()
+                .compaction(CompactionCapabilities::new())
+                .notices(NoticeCapabilities::new()),
+        );
     let init_resp = connection
         .send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities))
         .block_task()

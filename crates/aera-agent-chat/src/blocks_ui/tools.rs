@@ -109,7 +109,8 @@ impl ChatView {
             ToolBadge::Read => (t.success_bg, t.success),
             ToolBadge::Search => (t.info_bg, t.info),
             ToolBadge::Edit => (t.accent_tint_bg, t.accent),
-            ToolBadge::Think => (t.control, t.muted),
+            ToolBadge::Compact if tool.status == ToolStatus::Failed => (t.danger_bg, t.danger),
+            ToolBadge::Think | ToolBadge::Compact => (t.control, t.muted),
             _ => (t.purple_bg, t.purple),
         };
         let has_diffs = !tool.diffs.is_empty();
@@ -133,7 +134,15 @@ impl ChatView {
                 badge: tool.badge,
                 badge_bg,
                 badge_fg,
-                title_color: if has_diffs { t.fg } else { t.muted },
+                title_color: if tool.badge == ToolBadge::Compact
+                    && tool.status == ToolStatus::Failed
+                {
+                    t.danger
+                } else if has_diffs {
+                    t.fg
+                } else {
+                    t.muted
+                },
                 added_color: self.render_cache.tool_mb_theme.fg_added.into(),
                 deleted_color: self.render_cache.tool_mb_theme.fg_deleted.into(),
                 hover_bg: t.hover,
@@ -1444,6 +1453,9 @@ pub fn build_review_display_map(
 pub(super) fn extract_file_label(tool_title: &str, badge: ToolBadge) -> String {
     if badge == ToolBadge::Think {
         return "thought.txt".to_string();
+    }
+    if badge == ToolBadge::Compact {
+        return "compaction.txt".to_string();
     }
     let trimmed = tool_title.trim();
     for token in trimmed.split_whitespace().rev() {

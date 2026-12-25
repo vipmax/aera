@@ -243,6 +243,7 @@ impl ChatView {
         self.acp.active_prompt_task = None;
         self.acp.disconnect_error = None;
         let _ = self.cancel_pending_prompts();
+        self.clear_session_notices();
         self.selection_state.clear();
         self.turn_diff.reset();
         self.shutdown_subagents(cx);
@@ -496,6 +497,8 @@ impl ChatView {
                                 | SessionUpdate::ToolCall(_)
                                 | SessionUpdate::ToolCallUpdate(_)
                                 | SessionUpdate::Plan(_)
+                                | SessionUpdate::CompactionUpdate(_)
+                                | SessionUpdate::CompactionSummaryChunk(_)
                                 | SessionUpdate::SubagentUpdate(_)
                                 | SessionUpdate::SessionMessage(_)
                                 | SessionUpdate::SessionMessageChunk(_)
@@ -1024,7 +1027,12 @@ pub(super) fn is_streaming_session_update(update: &SessionUpdate) -> bool {
         SessionUpdate::AgentMessageChunk(_)
         | SessionUpdate::AgentThoughtChunk(_)
         | SessionUpdate::ToolCall(_)
-        | SessionUpdate::ToolCallUpdate(_) => true,
+        | SessionUpdate::ToolCallUpdate(_)
+        | SessionUpdate::CompactionSummaryChunk(_) => true,
+        SessionUpdate::CompactionUpdate(upd) => matches!(
+            upd.status,
+            agent_client_protocol::v1::schema::CompactionStatus::InProgress
+        ),
         SessionUpdate::Plan(plan) => {
             plan.entries.is_empty()
                 || !plan.entries.iter().all(|e| {

@@ -593,6 +593,15 @@ impl ChatView {
         };
 
         if is_child_target {
+            if let SessionUpdate::Notice(ref notice) = notif.update {
+                if !is_historical
+                    && let Some(child_view) =
+                        self.ensure_subagent_view(notif.session_id.0.as_ref(), cx)
+                {
+                    child_view.update(cx, |cv, cx| cv.push_session_notice(notice, cx));
+                }
+                return;
+            }
             let notif_sid = notif.session_id.0.to_string();
             let referenced = extract_referenced_sessions(&notif.update);
             let is_config_opt = matches!(notif.update, SessionUpdate::ConfigOptionUpdate(_));
@@ -743,6 +752,12 @@ impl ChatView {
         }
 
         // Root session notification.
+        if let SessionUpdate::Notice(ref notice) = notif.update {
+            if !is_historical {
+                self.push_session_notice(notice, cx);
+            }
+            return;
+        }
         let referenced = if is_historical {
             Vec::new()
         } else {
@@ -1131,6 +1146,8 @@ impl ChatView {
                     | SessionUpdate::ToolCall(_)
                     | SessionUpdate::ToolCallUpdate(_)
                     | SessionUpdate::Plan(_)
+                    | SessionUpdate::CompactionUpdate(_)
+                    | SessionUpdate::CompactionSummaryChunk(_)
                     | SessionUpdate::SessionMessage(_)
                     | SessionUpdate::SessionMessageChunk(_)
             ) && self.subagents.views.contains_key(sid)

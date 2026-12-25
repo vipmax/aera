@@ -72,6 +72,7 @@ pub enum ToolBadge {
     Search,
     Run,
     Think,
+    Compact,
     Fetch,
     Mode,
     #[default]
@@ -88,6 +89,7 @@ impl ToolBadge {
             Self::Search => "Search",
             Self::Run => "Run",
             Self::Think => "Think",
+            Self::Compact => "Compact",
             Self::Fetch => "Fetch",
             Self::Mode => "Mode",
             Self::Tool => "Tool",
@@ -124,6 +126,7 @@ impl ToolBadge {
             Self::Edit => "edit",
             Self::Search => "search",
             Self::Think => "think",
+            Self::Compact => "compact",
             Self::Fetch => "fetch",
             Self::Delete | Self::Move | Self::Mode | Self::Tool => "tool",
         }
@@ -603,6 +606,58 @@ pub struct FileAttachment {
 pub struct FileAttachmentsBlock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileAttachment>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CompactionDetailState {
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+impl CompactionDetailState {
+    pub fn format_detail(&self) -> String {
+        let summary = self.summary.trim();
+        let error = self.error.as_deref().map_or("", str::trim);
+        match (!summary.is_empty(), !error.is_empty()) {
+            (true, true) => format!("{summary}\n\nError: {error}"),
+            (true, false) => summary.to_string(),
+            (false, true) => error.to_string(),
+            (false, false) => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionNoticeSeverity {
+    Info,
+    Warning,
+    Error,
+    Other(String),
+}
+
+impl SessionNoticeSeverity {
+    #[must_use]
+    pub fn from_acp(severity: &agent_client_protocol::v1::schema::NoticeSeverity) -> Self {
+        use agent_client_protocol::v1::schema::NoticeSeverity;
+        match severity {
+            NoticeSeverity::Warning => Self::Warning,
+            NoticeSeverity::Error => Self::Error,
+            NoticeSeverity::Other(other) => Self::Other(other.clone()),
+            _ => Self::Info,
+        }
+    }
+}
+
+/// Live ACP session notice rendered above the composer.
+///
+/// Per the ACP Session Notices specification, notices are ephemeral live events
+/// and are never persisted into conversation history or exports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionNoticeEntry {
+    pub id: u64,
+    pub severity: SessionNoticeSeverity,
+    pub title: String,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1521,6 +1576,7 @@ pub struct ChatSessionModel {
     subagent_card_index_by_id: HashMap<String, usize>,
     pending_session_messages: HashMap<String, SessionMessageBlock>,
     pending_edit_snapshots: HashMap<String, EditSnapshotSlot>,
+    compaction_details: HashMap<String, CompactionDetailState>,
     pending_snapshot_ops: Vec<PendingSnapshotOp>,
     pending_fs_writes: Vec<(String, Option<String>, String)>,
     pub stress_batch: usize,
@@ -1570,6 +1626,7 @@ impl Default for ChatSessionModel {
             subagent_card_index_by_id: HashMap::new(),
             pending_session_messages: HashMap::new(),
             pending_edit_snapshots: HashMap::new(),
+            compaction_details: HashMap::new(),
             pending_snapshot_ops: Vec::new(),
             pending_fs_writes: Vec::new(),
             stress_batch: 0,
@@ -1700,6 +1757,7 @@ impl ChatSessionModel {
         self.subagent_card_index_by_id.clear();
         self.pending_session_messages.clear();
         self.pending_edit_snapshots.clear();
+        self.compaction_details.clear();
         self.pending_snapshot_ops.clear();
         self.is_streaming = false;
         self.loading_placeholder_idx = None;

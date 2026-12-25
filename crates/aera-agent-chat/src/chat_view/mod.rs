@@ -745,9 +745,13 @@ impl AcpRuntimeState {
     }
 }
 
+pub(crate) const MAX_SESSION_NOTICES: usize = 16;
+
 pub(crate) struct ComposerQueueState {
     pub(crate) pending_permission: Option<PendingPermission>,
     pub(crate) pending_elicitation: Option<PendingElicitation>,
+    pub(crate) session_notices: Vec<crate::model::SessionNoticeEntry>,
+    pub(crate) next_notice_id: u64,
     pub(crate) queued_prompts: Vec<QueuedPrompt>,
     pub(crate) next_queued_id: u64,
     pub(crate) inline_quote_drafts: Vec<InlineQuoteDraft>,
@@ -866,6 +870,55 @@ impl ChatView {
             input.set_placeholder(placeholder, cx);
         });
     }
+    pub fn session_notices(&self) -> &[crate::model::SessionNoticeEntry] {
+        &self.queue.session_notices
+    }
+
+    pub fn push_session_notice(
+        &mut self,
+        notice: &agent_client_protocol::v1::schema::Notice,
+        cx: &mut Context<Self>,
+    ) {
+        let title = notice.title.trim();
+        if title.is_empty() {
+            return;
+        }
+        let description = notice
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let id = self.queue.next_notice_id;
+        self.queue.next_notice_id = self.queue.next_notice_id.wrapping_add(1).max(1);
+        if self.queue.session_notices.len() >= MAX_SESSION_NOTICES {
+            self.queue.session_notices.remove(0);
+        }
+        self.queue
+            .session_notices
+            .push(crate::model::SessionNoticeEntry {
+                id,
+                severity: crate::model::SessionNoticeSeverity::from_acp(&notice.severity),
+                title: title.to_string(),
+                description,
+            });
+        self.remeasure_composer_row();
+        cx.notify();
+    }
+
+    pub fn dismiss_session_notice(&mut self, notice_id: u64, cx: &mut Context<Self>) {
+        let prev_len = self.queue.session_notices.len();
+        self.queue.session_notices.retain(|n| n.id != notice_id);
+        if self.queue.session_notices.len() != prev_len {
+            self.remeasure_composer_row();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_session_notices(&mut self) {
+        self.queue.session_notices.clear();
+    }
+
     pub fn input_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
         self.input_state.focus_handle(cx)
     }
@@ -1755,6 +1808,8 @@ impl ChatView {
             queue: ComposerQueueState {
                 pending_permission: None,
                 pending_elicitation: None,
+                session_notices: Vec::new(),
+                next_notice_id: 1,
                 queued_prompts: Vec::new(),
                 next_queued_id: 1,
                 inline_quote_drafts: Vec::new(),

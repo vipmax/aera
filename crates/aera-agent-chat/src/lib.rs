@@ -82,11 +82,12 @@ pub use model::{
     FileAttachment, FileAttachmentsBlock, ImageBlock, OffloadedToolBody, PersistedChatSession,
     PersistedComposerDraft, PersistedDraftFile, PersistedDraftImage, PersistedImage,
     PersistedSubagentSession, PlanBlock, PreparedToolBlob, SavedEditedFilesTurn,
-    SavedUserCheckpoint, SessionConfigOption, SessionMessageBlock, SubagentCardBlock,
-    SubagentRecord, SubagentSummary, SubagentTree, SubagentWorkState, TextKind, ThoughtBlock,
-    ToolBadge, ToolCallBlock, ToolDiff, ToolDiffHunk, ToolStatus, clean_saved_session_title,
-    clean_saved_session_title_str, compact_and_extract_tool_blob, decode_base64, encode_base64,
-    extract_search_snippet, sha256_hex, snippet_from_text,
+    SavedUserCheckpoint, SessionConfigOption, SessionMessageBlock, SessionNoticeEntry,
+    SessionNoticeSeverity, SubagentCardBlock, SubagentRecord, SubagentSummary, SubagentTree,
+    SubagentWorkState, TextKind, ThoughtBlock, ToolBadge, ToolCallBlock, ToolDiff, ToolDiffHunk,
+    ToolStatus, clean_saved_session_title, clean_saved_session_title_str,
+    compact_and_extract_tool_blob, decode_base64, encode_base64, extract_search_snippet,
+    sha256_hex, snippet_from_text,
 };
 pub use quote::{
     MarkdownInlineQuoteRequest, MarkdownQuoteCallbacks, OpenedMarkdownInlineQuote,

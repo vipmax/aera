@@ -1696,6 +1696,7 @@ fn parse_group_counts_from_title(title: &str) -> Vec<(String, usize)> {
             "edit" | "edits" => "edit",
             "search" | "searches" => "search",
             "think" | "thinks" => "think",
+            "compact" | "compacts" => "compact",
             "fetch" | "fetches" => "fetch",
             "tool" | "tools" => "tool",
             other => other,

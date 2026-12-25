@@ -1213,3 +1213,164 @@ fn test_acp_initial_connect_error_shows_in_disconnected_banner(cx: &mut TestAppC
     });
     assert!(cx.debug_bounds("acp-disconnected-top-banner").is_some());
 }
+
+#[gpui::test]
+fn test_compaction_expand_collapse_and_live_session_notices_ui(cx: &mut TestAppContext) {
+    use agent_client_protocol::v1::schema::{
+        CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, Notice,
+        NoticeSeverity, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(crate::init);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
+    let sid = SessionId::new("sess-compact-notice");
+
+    // 1. Stream compaction + live session notices.
+    let mut group_idx = 0usize;
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.model.session_id = sid.clone();
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                        "cmp-ui-1",
+                        CompactionStatus::InProgress,
+                    )),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk::new(
+                        "cmp-ui-1",
+                        ContentBlock::Text(TextContent::new("Kept architecture and open tasks.")),
+                    )),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                        "cmp-ui-1",
+                        CompactionStatus::Completed,
+                    )),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::Notice(
+                        Notice::new(NoticeSeverity::Warning, "MCP server unavailable")
+                            .description("Continuing without it."),
+                    ),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::Notice(Notice::new(
+                        NoticeSeverity::Info,
+                        "Using fallback model",
+                    )),
+                )),
+                cx,
+            );
+            v.scroll_to_end();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert_eq!(v.session_notices().len(), 2);
+        assert_eq!(v.session_notices()[0].title, "MCP server unavailable");
+        assert_eq!(
+            v.session_notices()[0].description.as_deref(),
+            Some("Continuing without it.")
+        );
+        group_idx = v
+            .model
+            .items
+            .iter()
+            .rposition(|it| {
+                it.kind() == crate::model::BlockKind::ToolGroup
+                    && it.raw_text() == "Worked (1 compact)"
+            })
+            .expect("compaction tool group");
+    });
+
+    // Notices stack is rendered; expanding the tool group reveals the Compact tool call.
+    assert!(cx.debug_bounds("session-notices").is_some());
+
+    let compact_idx = group_idx + 1;
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_expanded(group_idx, cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let tool = v.model.items[compact_idx]
+            .as_tool_call()
+            .expect("expanded compact tool");
+        assert_eq!(tool.badge, crate::model::ToolBadge::Compact);
+        assert_eq!(tool.title.as_ref(), "Context compacted");
+        assert_eq!(tool.detail, "Kept architecture and open tasks.");
+    });
+
+    // Expanding the Compact tool call itself opens its MultiBuffer body without panicking.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_expanded(compact_idx, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).model.items[compact_idx].expanded);
+    });
+
+    // Clicking dismiss button on first notice (id=1) removes only that notice.
+    let dismiss_bounds = cx
+        .debug_bounds("session-notice-dismiss-1")
+        .expect("notice dismiss button bounds");
+    cx.simulate_click(dismiss_bounds.center(), gpui::Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(v.session_notices().len(), 1);
+        assert_eq!(v.session_notices()[0].title, "Using fallback model");
+    });
+
+    // Notices are NOT persisted in session history, whereas the Compact tool call IS persisted.
+    cx.update(|_, cx| {
+        let persisted = view.read(cx).model.to_persisted_session();
+        assert!(persisted.items.iter().any(|it| {
+            it.as_tool_call()
+                .is_some_and(|t| t.badge == crate::model::ToolBadge::Compact)
+        }));
+    });
+
+    // Switching to a different session clears live notices, and historical replay notices are ignored.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let next_sid = SessionId::new("sess-new");
+            v.acp.replay_buffer.push(SessionNotification::new(
+                next_sid.clone(),
+                SessionUpdate::Notice(Notice::new(NoticeSeverity::Error, "Historical notice")),
+            ));
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: next_sid,
+                    agent_name: Some("Test".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).session_notices(), []);
+    });
+}

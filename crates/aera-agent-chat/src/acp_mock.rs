@@ -1,9 +1,10 @@
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, Diff, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
-    SessionId, SessionNotification, SessionUpdate, TextContent, ToolCall, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk, Diff,
+    Notice, NoticeSeverity, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionId,
+    SessionNotification, SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 
 use crate::model::{
@@ -503,11 +504,29 @@ pub fn stress_tools_notifications(
 }
 
 /// Scripted mock ACP `SessionNotification` stream steps with per-step delays.
+///
+/// Supports demo keywords in `prompt` (case-insensitive):
+/// - `compaction` — streams an in-progress → completed ACP compaction divider with summary
+///   (`compaction fail` / `compaction error` and `compaction cancel` exercise failure/cancel states)
+/// - `notice` — emits live ACP session notices above the composer
 pub fn mock_stream_steps(
     session_id: SessionId,
     prompt: &str,
     turn_seq: u32,
 ) -> Vec<(Duration, SessionNotification)> {
+    let lower = prompt.to_ascii_lowercase();
+    let wants_compaction = lower.contains("compaction");
+    let wants_notice = lower.contains("notice");
+    if wants_compaction || wants_notice {
+        return mock_keyword_stream_steps(
+            session_id,
+            &lower,
+            turn_seq,
+            wants_compaction,
+            wants_notice,
+        );
+    }
+
     let thought_id = format!("thought-{turn_seq}");
     let t1 = format!("tool-{turn_seq}-1");
     let t2 = format!("tool-{turn_seq}-2");
@@ -647,5 +666,218 @@ pub fn mock_stream_steps(
         SessionNotification::new(session_id, plan_with(PlanEntryStatus::Completed)),
     ));
 
+    steps
+}
+
+fn mock_keyword_stream_steps(
+    session_id: SessionId,
+    lower_prompt: &str,
+    turn_seq: u32,
+    wants_compaction: bool,
+    wants_notice: bool,
+) -> Vec<(Duration, SessionNotification)> {
+    let mut steps = Vec::new();
+    let msg_id = format!("agent-kw-{turn_seq}");
+
+    if wants_notice {
+        steps.push((
+            Duration::from_millis(120),
+            SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::Notice(
+                    Notice::new(NoticeSeverity::Warning, "MCP server 'docs' disconnected")
+                        .description(
+                            "Continuing without external documentation search tools (mock notice).",
+                        ),
+                ),
+            ),
+        ));
+        steps.push((
+            Duration::from_millis(180),
+            SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::Notice(
+                    Notice::new(NoticeSeverity::Info, "Switched to fallback context window")
+                        .description("Responses may compact earlier turns automatically."),
+                ),
+            ),
+        ));
+        if lower_prompt.contains("error") || lower_prompt.contains("fail") {
+            steps.push((
+                Duration::from_millis(180),
+                SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::Notice(
+                        Notice::new(NoticeSeverity::Error, "Rate limit threshold reached")
+                            .description("Retrying with exponential backoff (mock error notice)."),
+                    ),
+                ),
+            ));
+        }
+    }
+
+    if wants_compaction {
+        let compaction_id = format!("mock-compaction-{turn_seq}");
+        let thought_id = format!("thought-compaction-{turn_seq}");
+
+        if lower_prompt.contains("fail") || lower_prompt.contains("error") {
+            steps.push((
+                Duration::from_millis(220),
+                SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                        compaction_id.clone(),
+                        CompactionStatus::InProgress,
+                    )),
+                ),
+            ));
+            steps.push((
+                Duration::from_millis(950),
+                SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::CompactionUpdate(
+                        CompactionUpdate::new(compaction_id, CompactionStatus::Failed).error(
+                            "Upstream provider returned 503 while compacting conversation history (mock)."
+                                .to_string(),
+                        ),
+                    ),
+                ),
+            ));
+            steps.push((
+                Duration::from_millis(200),
+                SessionNotification::new(
+                    session_id,
+                    SessionUpdate::AgentMessageChunk(text_chunk(
+                        &msg_id,
+                        "Mock compaction failed. Expand the `Worked` group above and click **Compact** to inspect the error details.",
+                    )),
+                ),
+            ));
+            return steps;
+        }
+
+        if lower_prompt.contains("cancel") {
+            steps.push((
+                Duration::from_millis(220),
+                SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                        compaction_id.clone(),
+                        CompactionStatus::InProgress,
+                    )),
+                ),
+            ));
+            steps.push((
+                Duration::from_millis(950),
+                SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                        compaction_id,
+                        CompactionStatus::Cancelled,
+                    )),
+                ),
+            ));
+            steps.push((
+                Duration::from_millis(200),
+                SessionNotification::new(
+                    session_id,
+                    SessionUpdate::AgentMessageChunk(text_chunk(
+                        &msg_id,
+                        "Mock compaction was canceled before completing.",
+                    )),
+                ),
+            ));
+            return steps;
+        }
+
+        steps.push((
+            Duration::from_millis(80),
+            SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::UsageUpdate(UsageUpdate::new(180_224, 204_800)),
+            ),
+        ));
+        steps.push((
+            Duration::from_millis(140),
+            SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::AgentThoughtChunk(text_chunk(
+                    &thought_id,
+                    "Context usage reached 88%; starting ACP context compaction...",
+                )),
+            ),
+        ));
+        steps.push((
+            Duration::from_millis(220),
+            SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                    compaction_id.clone(),
+                    CompactionStatus::InProgress,
+                )),
+            ),
+        ));
+        for (delay_ms, chunk) in [
+            (
+                650,
+                "Retained conversation context:\n- Workspace: aera (GPUI + ACP v1 chat)\n",
+            ),
+            (
+                550,
+                "- Inline file and directory attachments with disambiguated labels\n- ACP Context Compaction divider with expandable summary card\n",
+            ),
+            (450, "- Live ACP Session Notices strip above the composer"),
+        ] {
+            steps.push((
+                Duration::from_millis(delay_ms),
+                SessionNotification::new(
+                    session_id.clone(),
+                    SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk::new(
+                        compaction_id.clone(),
+                        ContentBlock::Text(TextContent::new(chunk)),
+                    )),
+                ),
+            ));
+        }
+        steps.push((
+            Duration::from_millis(380),
+            SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                    compaction_id,
+                    CompactionStatus::Completed,
+                )),
+            ),
+        ));
+        steps.push((
+            Duration::from_millis(80),
+            SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::UsageUpdate(UsageUpdate::new(45_056, 204_800)),
+            ),
+        ));
+        steps.push((
+            Duration::from_millis(180),
+            SessionNotification::new(
+                session_id,
+                SessionUpdate::AgentMessageChunk(text_chunk(
+                    &msg_id,
+                    "Context compacted in mock mode. Expand `Worked (1 think, 1 compact)` above and click **Compact** to inspect the retained summary. You can also try `compaction fail`, `compaction cancel`, or `notice`.",
+                )),
+            ),
+        ));
+        return steps;
+    }
+
+    steps.push((
+        Duration::from_millis(160),
+        SessionNotification::new(
+            session_id,
+            SessionUpdate::AgentMessageChunk(text_chunk(
+                &msg_id,
+                "Emitted live mock session notices above the composer. Dismiss them individually with `×`, or try `notice error` / `compaction`.",
+            )),
+        ),
+    ));
     steps
 }

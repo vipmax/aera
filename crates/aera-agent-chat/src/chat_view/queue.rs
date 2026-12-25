@@ -769,6 +769,10 @@ impl ChatView {
             for (delay, notif) in steps {
                 cx.background_executor().timer(delay).await;
                 let _ = this.update(cx, |view, cx| {
+                    if let SessionUpdate::Notice(ref notice) = notif.update {
+                        view.push_session_notice(notice, cx);
+                        return;
+                    }
                     let prev_turn = view.model.active_streaming_turn_id();
                     let was_streaming = view.model.is_streaming;
                     let ops = view.model.apply_acp_notification(notif);
@@ -782,10 +786,16 @@ impl ChatView {
                 });
             }
             let _ = this.update(cx, |view, cx| {
-                if !view.model.is_streaming {
-                    let _ = view.dispatch_next_queued_if_ready(cx);
-                    view.sync_input_placeholder(cx);
+                if view.model.is_streaming {
+                    let prev_turn = view.model.active_streaming_turn_id();
+                    view.model.is_streaming = false;
+                    view.model.status_text = "Ready".to_string();
+                    view.start_aura_fade_if_needed(prev_turn, cx);
+                    view.finalize_turn_diff(prev_turn, true, cx);
+                    cx.notify();
                 }
+                let _ = view.dispatch_next_queued_if_ready(cx);
+                view.sync_input_placeholder(cx);
             });
         }));
     }

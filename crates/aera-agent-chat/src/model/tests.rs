@@ -2992,3 +2992,153 @@ fn user_message_chunk_files_merge_and_survive_replay_snapshot() {
     );
     assert_eq!(model.items[1].markdown(), "please explain");
 }
+
+#[test]
+fn compaction_update_and_summary_chunks_patch_in_place_and_toggle() {
+    use agent_client_protocol::schema::MaybeUndefined;
+    use agent_client_protocol::v1::schema::{
+        CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, SessionId,
+        SessionNotification, SessionUpdate, TextContent,
+    };
+
+    let sid = SessionId::new("s-compact");
+    let mut model = ChatSessionModel::default();
+
+    // 1. InProgress compaction groups into a collapsed ToolGroup just like Think.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+            "cmp-1",
+            CompactionStatus::InProgress,
+        )),
+    ));
+    assert_eq!(model.items.len(), 1);
+    assert_eq!(model.items[0].kind(), BlockKind::ToolGroup);
+    assert_eq!(model.items[0].raw_text(), "Worked (1 compact)");
+
+    // 2. Summary chunks stream into the collapsed tool call in place.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk::new(
+            "cmp-1",
+            ContentBlock::Text(TextContent::new("Retained: ")),
+        )),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk::new(
+            "cmp-1",
+            ContentBlock::Text(TextContent::new("key decisions")),
+        )),
+    ));
+    assert_eq!(model.items.len(), 1);
+
+    // 3. Completed update with omitted summary preserves streamed summary.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+            "cmp-1",
+            CompactionStatus::Completed,
+        )),
+    ));
+
+    // Expand group to inspect the Compact tool call.
+    let ops = model.toggle_expanded(0);
+    assert!(!ops.is_empty());
+    assert_eq!(model.items.len(), 2);
+    let blk = model.items[1].as_tool_call().expect("compact tool call");
+    assert_eq!(blk.badge, ToolBadge::Compact);
+    assert_eq!(blk.status, ToolStatus::Completed);
+    assert_eq!(blk.title.as_ref(), "Context compacted");
+    assert_eq!(blk.detail, "Retained: key decisions");
+
+    // 4. toggle_expanded on the Compact row flips expanded flag and emits Remeasure.
+    assert!(!model.items[1].expanded);
+    let ops = model.toggle_expanded(1);
+    assert!(model.items[1].expanded);
+    assert!(ops.iter().any(|op| matches!(op, ListOp::Remeasure(_))));
+
+    // 5. Failed update with summary: Null clears summary and stores error.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::CompactionUpdate(
+            CompactionUpdate::new("cmp-1", CompactionStatus::Failed)
+                .summary(MaybeUndefined::Null)
+                .error("Context window exceeded".to_string()),
+        ),
+    ));
+    let blk = model.items[1].as_tool_call().expect("compact tool call");
+    assert_eq!(blk.status, ToolStatus::Failed);
+    assert_eq!(blk.title.as_ref(), "Compaction failed");
+    assert_eq!(blk.detail, "Context window exceeded");
+
+    // 6. First-seen CompactionSummaryChunk adds a second InProgress compaction tool to the group.
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk::new(
+            "cmp-2",
+            ContentBlock::Text(TextContent::new("Second compaction")),
+        )),
+    ));
+    assert_eq!(model.items.len(), 3);
+    assert_eq!(model.items[0].raw_text(), "Worked (2 compacts)");
+    let second = model.items[2].as_tool_call().expect("second compaction");
+    assert_eq!(second.badge, ToolBadge::Compact);
+    assert_eq!(second.status, ToolStatus::InProgress);
+    assert_eq!(second.detail, "Second compaction");
+}
+
+#[test]
+fn mock_stream_keywords_emit_compaction_and_notices() {
+    let sid = SessionId::new("mock-kw-test");
+
+    let find_compact = |model: &mut ChatSessionModel| {
+        if let Some(group_idx) = model
+            .items
+            .iter()
+            .position(|it| it.kind() == BlockKind::ToolGroup)
+        {
+            model.toggle_expanded(group_idx);
+        }
+        model
+            .items
+            .iter()
+            .filter_map(ChatBlockItem::as_tool_call)
+            .find(|t| t.badge == ToolBadge::Compact)
+            .cloned()
+            .expect("compact tool call")
+    };
+
+    let completed = crate::acp_mock::mock_stream_steps(sid.clone(), "show compaction", 1);
+    let mut model = ChatSessionModel::default();
+    for (_, notif) in completed {
+        model.apply_acp_notification(notif);
+    }
+    let cmp = find_compact(&mut model);
+    assert_eq!(cmp.status, ToolStatus::Completed);
+    assert!(cmp.detail.contains("Retained conversation context:"));
+
+    let failed = crate::acp_mock::mock_stream_steps(sid.clone(), "compaction fail", 2);
+    let mut fail_model = ChatSessionModel::default();
+    for (_, notif) in failed {
+        fail_model.apply_acp_notification(notif);
+    }
+    let fail_cmp = find_compact(&mut fail_model);
+    assert_eq!(fail_cmp.status, ToolStatus::Failed);
+    assert!(fail_cmp.detail.contains("503"));
+
+    let canceled = crate::acp_mock::mock_stream_steps(sid.clone(), "compaction cancel", 3);
+    let mut cancel_model = ChatSessionModel::default();
+    for (_, notif) in canceled {
+        cancel_model.apply_acp_notification(notif);
+    }
+    let cancel_cmp = find_compact(&mut cancel_model);
+    assert_eq!(cancel_cmp.status, ToolStatus::Cancelled);
+
+    let notices = crate::acp_mock::mock_stream_steps(sid, "notice error", 4);
+    let notice_count = notices
+        .iter()
+        .filter(|(_, n)| matches!(n.update, SessionUpdate::Notice(_)))
+        .count();
+    assert_eq!(notice_count, 3);
+}
