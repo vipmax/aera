@@ -940,12 +940,16 @@ impl ChatView {
         if let Some(marker) = list_marker {
             let marker_el: AnyElement = if marker.as_ref() == "•" {
                 let dot_size = self.theme.scaled_px(5.);
+                // Align to lowercase x-height / em-dash optical center instead of the
+                // geometric line-box center (ascent >> descent puts the visual center lower).
+                let dot_top = (line_h - dot_size) * 0.5 + self.theme.scaled_px(1.5);
                 div()
                     .flex_shrink_0()
                     .w(self.theme.scaled_px(10.))
                     .h(line_h)
+                    .pt(dot_top)
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_center()
                     .child(
                         div()
