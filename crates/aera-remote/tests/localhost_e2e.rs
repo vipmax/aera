@@ -2605,3 +2605,85 @@ async fn e2e_pty_persists_across_detach_reattach_and_reconnect_with_replay() {
     let _ = client.call(RpcRequest::ShutdownDaemon).await;
     client.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_fs_create_rename_move_and_trash_rpc() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace_dir = tmp.path().join("project-fs-ops");
+    std::fs::create_dir_all(&workspace_dir).expect("mkdir");
+    let root = workspace_dir.to_string_lossy().to_string();
+
+    let client = build_client(tmp.path(), "e2e-fs-ops", ClientOptions::default());
+    client
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .expect("connect");
+
+    // 1. Create nested file and folder over RPC.
+    let created_file = client
+        .fs_create_file(root.clone(), "docs/draft.md")
+        .await
+        .expect("fs_create_file");
+    assert!(std::path::Path::new(&created_file).is_file());
+    assert!(
+        client
+            .fs_create_file(root.clone(), "docs/draft.md")
+            .await
+            .is_err()
+    );
+
+    let inbox = client
+        .fs_create_dir(root.clone(), "inbox")
+        .await
+        .expect("fs_create_dir");
+    assert!(std::path::Path::new(&inbox).is_dir());
+
+    // 2. Rename file in-place.
+    let renamed = client
+        .fs_rename(&created_file, "plan.md")
+        .await
+        .expect("fs_rename");
+    assert!(!std::path::Path::new(&created_file).exists());
+    assert!(std::path::Path::new(&renamed).is_file());
+
+    // 3. Move file into inbox; moving inbox into itself is rejected.
+    assert!(client.fs_move(&inbox, &inbox).await.is_err());
+    let moved = client.fs_move(&renamed, &inbox).await.expect("fs_move");
+    assert!(!std::path::Path::new(&renamed).exists());
+    assert!(std::path::Path::new(&moved).is_file());
+
+    // 4. Streaming local file upload (>64 KiB) and lightweight metadata stat (skips SHA-256).
+    let local_src = tmp.path().join("stream-src.bin");
+    let payload: Vec<u8> = (0..(150 * 1024usize)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&local_src, &payload).expect("write local src");
+    let streamed_dest = format!("{inbox}/streamed.bin");
+    let uploaded_sha = client
+        .fs_write_local_file(&streamed_dest, None, &local_src, payload.len() as u64)
+        .await
+        .expect("fs_write_local_file");
+    assert!(uploaded_sha.is_some());
+    assert_eq!(std::fs::read(&streamed_dest).expect("read dest"), payload);
+
+    let meta_stat = client
+        .fs_stat_metadata(&streamed_dest)
+        .await
+        .expect("fs_stat_metadata");
+    assert!(meta_stat.exists);
+    assert!(!meta_stat.is_dir);
+    assert_eq!(meta_stat.size, payload.len() as u64);
+    assert!(meta_stat.sha256.is_none());
+
+    // 5. Trashing a missing path returns NotFound cleanly.
+    let missing = workspace_dir.join("does-not-exist.txt");
+    let err = client
+        .fs_trash(missing.to_string_lossy().to_string())
+        .await
+        .expect_err("missing path trash must fail");
+    assert_eq!(
+        err.code,
+        aera_remote::protocol::rpc::RemoteErrorCode::NotFound
+    );
+
+    let _ = client.call(RpcRequest::ShutdownDaemon).await;
+    client.shutdown().await;
+}

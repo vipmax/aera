@@ -5557,7 +5557,7 @@ fn files_panel_move_and_external_import_reconcile_tree_and_buffers(cx: &mut gpui
 
     window
         .update(cx, |app, _, cx| {
-            app.move_file_entry(&memo_for_move, inbox_for_memo, cx);
+            app.move_file_entry(&memo_for_move, false, inbox_for_memo, cx);
         })
         .expect("move memo into inbox");
     cx.run_until_parked();
@@ -5585,7 +5585,7 @@ fn files_panel_move_and_external_import_reconcile_tree_and_buffers(cx: &mut gpui
 
     window
         .update(cx, |app, _, cx| {
-            app.move_file_entry(&plan_for_move, inbox_for_move, cx);
+            app.move_file_entry(&plan_for_move, false, inbox_for_move, cx);
         })
         .expect("move plan into inbox");
     cx.run_until_parked();
@@ -5608,7 +5608,7 @@ fn files_panel_move_and_external_import_reconcile_tree_and_buffers(cx: &mut gpui
     let inbox_self = sub_dir.clone();
     window
         .update(cx, |app, _, cx| {
-            app.move_file_entry(&inbox_self, inbox_self.clone(), cx);
+            app.move_file_entry(&inbox_self, true, inbox_self.clone(), cx);
         })
         .expect("self move");
     cx.run_until_parked();
@@ -5786,6 +5786,90 @@ fn empty_file_opens_with_editable_first_line_and_accepts_typing(cx: &mut gpui::T
         std::fs::read_to_string(&empty_file).expect("read saved"),
         "x = 1"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn remote_file_context_menu_enables_file_management_without_local_os_actions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use crate::remote_acp::RemoteProjectTarget;
+    use gpui::{point, px};
+    use std::path::PathBuf;
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-remote-files-ctx-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.active_remote_project = Some(RemoteProjectTarget {
+            host_id: "gpu-box".to_string(),
+            host_name: "gpu-box".to_string(),
+            remote_path: "/srv/app".to_string(),
+        });
+        app.set_remote_files_root(PathBuf::from("/srv/app"), cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Files, cx);
+        app
+    });
+    cx.run_until_parked();
+
+    // Subfolder on remote host: New File, New Folder, Rename, Move to Trash — no local Reveal/Open.
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                PathBuf::from("/srv/app/src"),
+                "src".to_string(),
+                true,
+                false,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("open remote folder ctx menu");
+    cx.run_until_parked();
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("files-header-new-file").is_some());
+    assert!(vcx.debug_bounds("files-header-new-folder").is_some());
+    assert!(vcx.debug_bounds("file-ctx-new-file").is_some());
+    assert!(vcx.debug_bounds("file-ctx-new-folder").is_some());
+    assert!(vcx.debug_bounds("file-ctx-rename").is_some());
+    assert!(vcx.debug_bounds("file-ctx-trash").is_some());
+    assert!(vcx.debug_bounds("file-ctx-open-system").is_none());
+    assert!(vcx.debug_bounds("file-ctx-reveal-path").is_none());
+
+    // Root folder on remote host: hides Rename and Move to Trash.
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_context_menu(
+                PathBuf::from("/srv/app"),
+                String::new(),
+                true,
+                false,
+                point(px(40.0), px(40.0)),
+                cx,
+            );
+        })
+        .expect("open remote root ctx menu");
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("file-ctx-new-file").is_some());
+    assert!(vcx.debug_bounds("file-ctx-new-folder").is_some());
+    assert!(vcx.debug_bounds("file-ctx-rename").is_none());
+    assert!(vcx.debug_bounds("file-ctx-trash").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -879,6 +879,46 @@ impl RemoteHostClient {
             .map(|_| ())
     }
 
+    async fn await_upload_ack(
+        &self,
+        stream_id: u64,
+        rx: async_channel::Receiver<IncomingStreamMsg>,
+    ) -> Result<Bytes, RemoteError> {
+        while let Ok(msg) = rx.recv().await {
+            match msg {
+                IncomingStreamMsg::End => {
+                    self.unregister_subscription(stream_id);
+                    return Ok(Bytes::new());
+                }
+                IncomingStreamMsg::EndWithPayload(payload) => {
+                    self.unregister_subscription(stream_id);
+                    return Ok(payload);
+                }
+                IncomingStreamMsg::Failed(err) => {
+                    self.unregister_subscription(stream_id);
+                    return Err(err);
+                }
+                IncomingStreamMsg::Closed(reason) => {
+                    self.unregister_subscription(stream_id);
+                    return Err(RemoteError::new(RemoteErrorCode::Internal, reason));
+                }
+                IncomingStreamMsg::ServerRestarted => {
+                    self.unregister_subscription(stream_id);
+                    return Err(RemoteError::new(
+                        RemoteErrorCode::Disconnected,
+                        "remote server restarted during upload",
+                    ));
+                }
+                IncomingStreamMsg::Chunk(_) | IncomingStreamMsg::Event { .. } => {}
+            }
+        }
+        self.unregister_subscription(stream_id);
+        Err(RemoteError::new(
+            RemoteErrorCode::Disconnected,
+            "upload stream closed before commit confirmation",
+        ))
+    }
+
     /// Streams binary data in `64 KiB` bulk chunks and returns any trailing payload sent with `StreamEnd`.
     pub async fn write_binary_stream_ack(
         &self,
@@ -923,43 +963,20 @@ impl RemoteHostClient {
             ));
         }
 
-        while let Ok(msg) = rx.recv().await {
-            match msg {
-                IncomingStreamMsg::End => {
-                    self.unregister_subscription(stream_id);
-                    return Ok(Bytes::new());
-                }
-                IncomingStreamMsg::EndWithPayload(payload) => {
-                    self.unregister_subscription(stream_id);
-                    return Ok(payload);
-                }
-                IncomingStreamMsg::Failed(err) => {
-                    self.unregister_subscription(stream_id);
-                    return Err(err);
-                }
-                IncomingStreamMsg::Closed(reason) => {
-                    self.unregister_subscription(stream_id);
-                    return Err(RemoteError::new(RemoteErrorCode::Internal, reason));
-                }
-                IncomingStreamMsg::ServerRestarted => {
-                    self.unregister_subscription(stream_id);
-                    return Err(RemoteError::new(
-                        RemoteErrorCode::Disconnected,
-                        "remote server restarted during upload",
-                    ));
-                }
-                IncomingStreamMsg::Chunk(_) | IncomingStreamMsg::Event { .. } => {}
-            }
-        }
-        self.unregister_subscription(stream_id);
-        Err(RemoteError::new(
-            RemoteErrorCode::Disconnected,
-            "upload stream closed before commit confirmation",
-        ))
+        self.await_upload_ack(stream_id, rx).await
     }
 
-    pub async fn fs_stat(&self, path: impl Into<String>) -> Result<RemoteFsStat, RemoteError> {
-        let resp = self.call(RpcRequest::FsStat { path: path.into() }).await?;
+    async fn fs_stat_inner(
+        &self,
+        path: String,
+        include_sha256: bool,
+    ) -> Result<RemoteFsStat, RemoteError> {
+        let resp = self
+            .call(RpcRequest::FsStat {
+                path,
+                include_sha256,
+            })
+            .await?;
         let RpcResponse::FsStat {
             exists,
             is_dir,
@@ -978,6 +995,18 @@ impl RemoteHostClient {
             size,
             sha256,
         })
+    }
+
+    pub async fn fs_stat(&self, path: impl Into<String>) -> Result<RemoteFsStat, RemoteError> {
+        self.fs_stat_inner(path.into(), true).await
+    }
+
+    /// Lightweight stat that skips server-side SHA-256 file hashing.
+    pub async fn fs_stat_metadata(
+        &self,
+        path: impl Into<String>,
+    ) -> Result<RemoteFsStat, RemoteError> {
+        self.fs_stat_inner(path.into(), false).await
     }
 
     pub async fn fs_read_dirs_batch(
@@ -1059,6 +1088,199 @@ impl RemoteHostClient {
         } else {
             Ok(Sha256::digest(bytes).into())
         }
+    }
+
+    /// Streams a local file directly in `64 KiB` chunks without loading it into memory or blocking
+    /// async worker threads.
+    pub async fn fs_write_local_file(
+        &self,
+        path: impl Into<String>,
+        expected_sha256: Option<[u8; 32]>,
+        local_path: &Path,
+        total_bytes: u64,
+    ) -> Result<Option<[u8; 32]>, RemoteError> {
+        let mut file = tokio::fs::File::open(local_path).await.map_err(|err| {
+            RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("failed opening local file: {err}"),
+            )
+        })?;
+
+        let resp = self
+            .call(RpcRequest::FsWriteFile {
+                path: path.into(),
+                expected_sha256,
+                total_bytes,
+            })
+            .await?;
+        let RpcResponse::UploadReady { upload_stream_id } = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to FsWriteFile: {resp:?}"),
+            ));
+        };
+
+        let (tx, rx) = async_channel::unbounded();
+        self.register_binary_subscription(upload_stream_id, tx);
+
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            let to_read =
+                usize::try_from(remaining.min(FILE_CHUNK_SIZE as u64)).unwrap_or(FILE_CHUNK_SIZE);
+            let mut chunk = vec![0u8; to_read];
+            let n = match file.read(&mut chunk).await {
+                Ok(n) => n,
+                Err(err) => {
+                    self.unregister_subscription(upload_stream_id);
+                    return Err(RemoteError::new(
+                        RemoteErrorCode::Internal,
+                        format!("failed reading local file: {err}"),
+                    ));
+                }
+            };
+            if n == 0 {
+                self.unregister_subscription(upload_stream_id);
+                return Err(RemoteError::new(
+                    RemoteErrorCode::Internal,
+                    "local file changed size during upload",
+                ));
+            }
+            chunk.truncate(n);
+            remaining -= n as u64;
+            let ok = self
+                .enqueue_frame(OutboundFrame {
+                    priority: OutboundPriority::Bulk,
+                    kind: FrameKind::StreamChunk,
+                    id: upload_stream_id,
+                    raw_bytes: true,
+                    payload: Bytes::from(chunk),
+                })
+                .await;
+            if !ok {
+                self.unregister_subscription(upload_stream_id);
+                return Err(RemoteError::new(
+                    RemoteErrorCode::Disconnected,
+                    "failed enqueueing StreamChunk",
+                ));
+            }
+        }
+
+        let ok = self
+            .enqueue_frame(OutboundFrame {
+                priority: OutboundPriority::Bulk,
+                kind: FrameKind::StreamEnd,
+                id: upload_stream_id,
+                raw_bytes: true,
+                payload: Bytes::new(),
+            })
+            .await;
+        if !ok {
+            self.unregister_subscription(upload_stream_id);
+            return Err(RemoteError::new(
+                RemoteErrorCode::Disconnected,
+                "failed enqueueing StreamEnd",
+            ));
+        }
+
+        let ack = self.await_upload_ack(upload_stream_id, rx).await?;
+        if ack.len() == 32 {
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&ack);
+            Ok(Some(sha))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn fs_create_file(
+        &self,
+        parent_dir: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Result<String, RemoteError> {
+        let resp = self
+            .call(RpcRequest::FsCreateFile {
+                parent_dir: parent_dir.into(),
+                name: name.into(),
+            })
+            .await?;
+        let RpcResponse::FsPath { path } = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to FsCreateFile: {resp:?}"),
+            ));
+        };
+        Ok(path)
+    }
+
+    pub async fn fs_create_dir(
+        &self,
+        parent_dir: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Result<String, RemoteError> {
+        let resp = self
+            .call(RpcRequest::FsCreateDir {
+                parent_dir: parent_dir.into(),
+                name: name.into(),
+            })
+            .await?;
+        let RpcResponse::FsPath { path } = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to FsCreateDir: {resp:?}"),
+            ));
+        };
+        Ok(path)
+    }
+
+    pub async fn fs_rename(
+        &self,
+        path: impl Into<String>,
+        new_name: impl Into<String>,
+    ) -> Result<String, RemoteError> {
+        let resp = self
+            .call(RpcRequest::FsRename {
+                path: path.into(),
+                new_name: new_name.into(),
+            })
+            .await?;
+        let RpcResponse::FsPath { path } = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to FsRename: {resp:?}"),
+            ));
+        };
+        Ok(path)
+    }
+
+    pub async fn fs_move(
+        &self,
+        source: impl Into<String>,
+        target_dir: impl Into<String>,
+    ) -> Result<String, RemoteError> {
+        let resp = self
+            .call(RpcRequest::FsMove {
+                source: source.into(),
+                target_dir: target_dir.into(),
+            })
+            .await?;
+        let RpcResponse::FsPath { path } = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to FsMove: {resp:?}"),
+            ));
+        };
+        Ok(path)
+    }
+
+    pub async fn fs_trash(&self, path: impl Into<String>) -> Result<(), RemoteError> {
+        let resp = self.call(RpcRequest::FsTrash { path: path.into() }).await?;
+        let RpcResponse::Ack = resp else {
+            return Err(RemoteError::new(
+                RemoteErrorCode::Internal,
+                format!("unexpected response to FsTrash: {resp:?}"),
+            ));
+        };
+        Ok(())
     }
 
     pub async fn git_find_root(

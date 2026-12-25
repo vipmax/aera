@@ -253,11 +253,6 @@ impl AeraApp {
         self.history.context_menu = None;
         self.projects_panel.context_menu = None;
         let is_local = self.active_remote_project.is_none();
-        if is_dir && !is_local {
-            self.file_context_menu = None;
-            cx.notify();
-            return;
-        }
         let is_root = self
             .files
             .tree
@@ -285,7 +280,7 @@ impl AeraApp {
         let root = self.files.tree.root_dir()?;
         if let Some(selected) = &self.files.selected_target_dir
             && selected.starts_with(root)
-            && selected.is_dir()
+            && (self.active_remote_project.is_some() || selected.is_dir())
         {
             return Some(selected.clone());
         }
@@ -338,7 +333,7 @@ impl AeraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_remote_project.is_some() {
+        if self.files.tree.root_dir().is_none() {
             return;
         }
         self.file_context_menu = None;
@@ -391,9 +386,6 @@ impl AeraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_remote_project.is_some() {
-            return;
-        }
         if self
             .files
             .tree
@@ -449,25 +441,80 @@ impl AeraApp {
             return;
         }
 
+        if self.active_remote_project.is_some() {
+            let Some(backend) = self.active_project_backend() else {
+                cx.notify();
+                return;
+            };
+            let root_gen = self.files.tree.root_generation();
+            cx.spawn(async move |this, cx| match *edit {
+                FilesInlineEdit::CreateFile { parent_dir } => {
+                    let res = backend.create_file(&parent_dir, &raw_name).await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.files.tree.root_generation() != root_gen {
+                            return;
+                        }
+                        match res {
+                            Ok(created_path) => app.finish_create_file(&created_path, cx),
+                            Err(err) => {
+                                app.files.error_message = Some(err.into());
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+                FilesInlineEdit::CreateFolder { parent_dir } => {
+                    let res = backend.create_folder(&parent_dir, &raw_name).await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.files.tree.root_generation() != root_gen {
+                            return;
+                        }
+                        match res {
+                            Ok(created_dir) => app.finish_create_folder(created_dir, cx),
+                            Err(err) => {
+                                app.files.error_message = Some(err.into());
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+                FilesInlineEdit::Rename {
+                    target_path,
+                    is_dir,
+                } => {
+                    let res = backend.rename_entry(&target_path, &raw_name).await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.files.tree.root_generation() != root_gen {
+                            return;
+                        }
+                        match res {
+                            Ok(new_path) => {
+                                app.files.error_message = None;
+                                if new_path.as_path() != target_path.as_ref() {
+                                    app.handle_path_relocated(&target_path, &new_path, is_dir, cx);
+                                }
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                app.files.error_message = Some(err.into());
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+        if self.repo_root.is_none() && self.project_path.is_none() {
+            cx.notify();
+            return;
+        }
+
         match *edit {
             FilesInlineEdit::CreateFile { parent_dir } => {
                 match file_ops::create_file(&parent_dir, &raw_name) {
-                    Ok(created_path) => {
-                        self.files.error_message = None;
-                        if let Some(created_parent) = created_path.parent() {
-                            self.files.selected_target_dir = Some(created_parent.to_path_buf());
-                            let _ = self.files.tree.expand_ancestors(created_parent);
-                        }
-                        let rel_path = relative_display_path(
-                            &created_path,
-                            self.repo_root.as_deref(),
-                            self.project_path.as_deref(),
-                            self.files.tree.root_dir(),
-                        );
-                        self.files.tree.selected_file_path = Some(rel_path);
-                        self.reload_files_tree(true, cx);
-                        self.reload_repo(cx);
-                    }
+                    Ok(created_path) => self.finish_create_file(&created_path, cx),
                     Err(err) => {
                         self.files.error_message = Some(err.to_string().into());
                         cx.notify();
@@ -476,12 +523,7 @@ impl AeraApp {
             }
             FilesInlineEdit::CreateFolder { parent_dir } => {
                 match file_ops::create_folder(&parent_dir, &raw_name) {
-                    Ok(created_dir) => {
-                        self.files.error_message = None;
-                        self.files.selected_target_dir = Some(created_dir.clone());
-                        let _ = self.files.tree.expand_ancestors(&created_dir);
-                        self.reload_files_tree(true, cx);
-                    }
+                    Ok(created_dir) => self.finish_create_folder(created_dir, cx),
                     Err(err) => {
                         self.files.error_message = Some(err.to_string().into());
                         cx.notify();
@@ -507,15 +549,37 @@ impl AeraApp {
         }
     }
 
+    fn finish_create_file(&mut self, created_path: &Path, cx: &mut Context<Self>) {
+        self.files.error_message = None;
+        if let Some(created_parent) = created_path.parent() {
+            self.files.selected_target_dir = Some(created_parent.to_path_buf());
+            let _ = self.files.tree.expand_ancestors(created_parent);
+        }
+        let rel_path = relative_display_path(
+            created_path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files.tree.root_dir(),
+        );
+        self.files.tree.selected_file_path = Some(rel_path);
+        self.reload_files_tree(true, cx);
+        self.reload_repo(cx);
+    }
+
+    fn finish_create_folder(&mut self, created_dir: PathBuf, cx: &mut Context<Self>) {
+        self.files.error_message = None;
+        let _ = self.files.tree.expand_ancestors(&created_dir);
+        self.files.selected_target_dir = Some(created_dir);
+        self.reload_files_tree(true, cx);
+    }
+
     pub(super) fn move_file_entry(
         &mut self,
         source: &Path,
+        is_dir: bool,
         target_dir: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if self.active_remote_project.is_some() {
-            return;
-        }
         self.file_context_menu = None;
         self.files.error_message = None;
         if self
@@ -526,7 +590,37 @@ impl AeraApp {
         {
             return;
         }
-        let is_dir = std::fs::symlink_metadata(source).is_ok_and(|m| m.is_dir());
+        if self.active_remote_project.is_some() {
+            let Some(backend) = self.active_project_backend() else {
+                return;
+            };
+            let root_gen = self.files.tree.root_generation();
+            let source_buf = source.to_path_buf();
+            cx.spawn(async move |this, cx| {
+                let res = backend.move_entry(&source_buf, &target_dir).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.files.tree.root_generation() != root_gen {
+                        return;
+                    }
+                    match res {
+                        Ok(dest) => {
+                            let _ = app.files.tree.expand_ancestors(&target_dir);
+                            app.files.selected_target_dir = Some(target_dir);
+                            app.handle_path_relocated(&source_buf, &dest, is_dir, cx);
+                        }
+                        Err(err) => {
+                            app.files.error_message = Some(err.into());
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.repo_root.is_none() && self.project_path.is_none() {
+            return;
+        }
         match file_ops::move_entry(source, &target_dir) {
             Ok(dest) => {
                 let _ = self.files.tree.expand_ancestors(&target_dir);
@@ -546,18 +640,35 @@ impl AeraApp {
         target_dir: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if self.active_remote_project.is_some() || sources.is_empty() {
+        if sources.is_empty() {
             return;
         }
+        let remote_backend = if self.active_remote_project.is_some() {
+            let Some(backend) = self.active_project_backend() else {
+                return;
+            };
+            Some(backend)
+        } else {
+            if self.repo_root.is_none() && self.project_path.is_none() {
+                return;
+            }
+            None
+        };
         self.file_context_menu = None;
         self.files.error_message = None;
         let root_gen = self.files.tree.root_generation();
-        let target_for_bg = target_dir.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { file_ops::copy_external_entries(&sources, &target_for_bg) })
-                .await;
+            let result = if let Some(backend) = remote_backend {
+                backend.import_external_entries(sources, &target_dir).await
+            } else {
+                let target_for_bg = target_dir.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        file_ops::copy_external_entries(&sources, &target_for_bg)
+                            .map_err(|err| err.to_string())
+                    })
+                    .await
+            };
             let _ = this.update(cx, |app, cx| {
                 if app.files.tree.root_generation() != root_gen {
                     return;
@@ -571,7 +682,7 @@ impl AeraApp {
                         app.reload_repo(cx);
                     }
                     Err(err) => {
-                        app.files.error_message = Some(err.to_string().into());
+                        app.files.error_message = Some(err.into());
                         cx.notify();
                     }
                 }
@@ -581,9 +692,6 @@ impl AeraApp {
     }
 
     pub(super) fn trash_file_entry(&mut self, target_path: PathBuf, cx: &mut Context<Self>) {
-        if self.active_remote_project.is_some() {
-            return;
-        }
         self.file_context_menu = None;
         self.files.error_message = None;
         if self
@@ -594,23 +702,38 @@ impl AeraApp {
         {
             return;
         }
+        let remote_backend = if self.active_remote_project.is_some() {
+            let Some(backend) = self.active_project_backend() else {
+                return;
+            };
+            Some(backend)
+        } else {
+            if self.repo_root.is_none() && self.project_path.is_none() {
+                return;
+            }
+            None
+        };
         let root_gen = self.files.tree.root_generation();
-        let target_for_bg = target_path.clone();
         #[cfg(test)]
         let test_trash_dir = self.files.test_trash_dir.clone();
 
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    #[cfg(test)]
-                    if let Some(trash_dir) = test_trash_dir {
-                        return file_ops::move_to_trash_directory(&target_for_bg, &trash_dir)
-                            .map(|_| ());
-                    }
-                    file_ops::move_to_trash(&target_for_bg)
-                })
-                .await;
+            let result = if let Some(backend) = remote_backend {
+                backend.trash_entry(&target_path).await
+            } else {
+                let target_for_bg = target_path.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        #[cfg(test)]
+                        if let Some(trash_dir) = test_trash_dir {
+                            return file_ops::move_to_trash_directory(&target_for_bg, &trash_dir)
+                                .map(|_| ())
+                                .map_err(|err| err.to_string());
+                        }
+                        file_ops::move_to_trash(&target_for_bg).map_err(|err| err.to_string())
+                    })
+                    .await
+            };
             let _ = this.update(cx, |app, cx| {
                 if app.files.tree.root_generation() != root_gen {
                     return;
@@ -621,7 +744,7 @@ impl AeraApp {
                         app.handle_path_trashed(&target_path, cx);
                     }
                     Err(err) => {
-                        app.files.error_message = Some(err.to_string().into());
+                        app.files.error_message = Some(err.into());
                         cx.notify();
                     }
                 }
@@ -704,6 +827,8 @@ impl AeraApp {
         let mut removed_any = false;
         for stale in affected_manual {
             self.files.manually_opened.remove(&stale);
+            self.remote_file_hashes.remove(&stale);
+            self.remote_save_conflicts.remove(&stale);
             if Arc::make_mut(&mut self.multi_buffer).remove_file(&stale) {
                 removed_any = true;
             }
@@ -778,6 +903,8 @@ impl AeraApp {
         let mut removed_any = false;
         for stale in affected_manual {
             self.files.manually_opened.remove(&stale);
+            self.remote_file_hashes.remove(&stale);
+            self.remote_save_conflicts.remove(&stale);
             if Arc::make_mut(&mut self.multi_buffer).remove_file(&stale) {
                 removed_any = true;
             }
@@ -810,8 +937,7 @@ impl AeraApp {
             gpui::SharedString::from,
         );
         let can_collapse = self.files.tree.can_collapse_all();
-        let can_mutate_local =
-            self.active_remote_project.is_none() && self.files.tree.root_dir().is_some();
+        let can_mutate = self.files.tree.root_dir().is_some();
         let search_color = if self.files.search_open {
             theme.accent
         } else {
@@ -842,7 +968,7 @@ impl AeraApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(can_mutate_local, |actions| {
+                    .when(can_mutate, |actions| {
                         actions
                             .child(
                                 div()
@@ -1043,7 +1169,6 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let is_local = self.active_remote_project.is_none();
         let root_dir = self.files.tree.root_path_arc();
         let search_bar = self
             .files
@@ -1208,7 +1333,6 @@ impl AeraApp {
                                     visual_flags.set(FileRowVisualFlags::IS_SELECTED, is_selected);
                                     visual_flags
                                         .set(FileRowVisualFlags::IS_SEARCHING, is_searching);
-                                    visual_flags.set(FileRowVisualFlags::IS_LOCAL, is_local);
                                     visual_flags.set(FileRowVisualFlags::IS_ROOT, is_root);
                                     visual_flags.set(FileRowVisualFlags::IS_RENAMING, is_renaming);
                                     Some(render_file_tree_row(
@@ -1241,7 +1365,6 @@ impl AeraApp {
                 .into_any_element()
         };
 
-        let container_root = root_dir.filter(|_| is_local);
         let accent = theme.accent;
 
         div()
@@ -1249,7 +1372,7 @@ impl AeraApp {
             .size_full()
             .flex()
             .flex_col()
-            .when_some(container_root, |container, drop_root| {
+            .when_some(root_dir, |container, drop_root| {
                 let can_drop_root = Arc::clone(&drop_root);
                 let drag_over_root = Arc::clone(&drop_root);
                 let drop_internal_root = Arc::clone(&drop_root);
@@ -1285,6 +1408,7 @@ impl AeraApp {
                         cx.stop_propagation();
                         this.move_file_entry(
                             &dragged.full_path,
+                            dragged.is_dir,
                             drop_internal_root.to_path_buf(),
                             cx,
                         );
@@ -1428,7 +1552,7 @@ impl RowRelPath {
     }
 }
 
-/// Compact bitflags packing 7 row visual booleans into a single byte.
+/// Compact bitflags packing 6 row visual booleans into a single byte.
 #[derive(Clone, Copy, Default)]
 struct FileRowVisualFlags(u8);
 
@@ -1438,9 +1562,8 @@ impl FileRowVisualFlags {
     const IS_PREVIEWED: u8 = 1 << 1;
     const IS_SELECTED: u8 = 1 << 2;
     const IS_SEARCHING: u8 = 1 << 3;
-    const IS_LOCAL: u8 = 1 << 4;
-    const IS_ROOT: u8 = 1 << 5;
-    const IS_RENAMING: u8 = 1 << 6;
+    const IS_ROOT: u8 = 1 << 4;
+    const IS_RENAMING: u8 = 1 << 5;
 
     #[inline]
     const fn set(&mut self, bit: u8, enabled: bool) {
@@ -1478,11 +1601,6 @@ impl FileRowVisuals {
     #[inline]
     const fn is_searching(self) -> bool {
         (self.flags.0 & FileRowVisualFlags::IS_SEARCHING) != 0
-    }
-
-    #[inline]
-    const fn is_local(self) -> bool {
-        (self.flags.0 & FileRowVisualFlags::IS_LOCAL) != 0
     }
 
     #[inline]
@@ -1649,9 +1767,8 @@ fn render_file_tree_row(
         (md, Arc::clone(&shared), RowRelPath::Shared(shared))
     };
     let row_item_id = panel_id.index() * 100_000 + row_idx;
-    let can_drag = visuals.is_local() && !visuals.is_root() && !visuals.is_renaming();
-    let enable_drop =
-        visuals.is_local() && !visuals.is_renaming() && (is_dir || full_path.parent().is_some());
+    let can_drag = !visuals.is_root() && !visuals.is_renaming();
+    let enable_drop = !visuals.is_renaming() && (is_dir || full_path.parent().is_some());
     let accent = theme.accent;
 
     div().w_full().px(px(4.0)).child(
@@ -1758,7 +1875,7 @@ fn render_file_tree_row(
                     };
                     cx.stop_propagation();
                     drop_app_internal.update(cx, |this, cx| {
-                        this.move_file_entry(&dragged.full_path, target_dir, cx);
+                        this.move_file_entry(&dragged.full_path, dragged.is_dir, target_dir, cx);
                     });
                 })
                 .on_drop(move |external: &ExternalPaths, _, cx| {

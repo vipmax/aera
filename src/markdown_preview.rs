@@ -60,8 +60,8 @@ const fn reveal_in_file_manager_label() -> &'static str {
     }
 }
 
-const fn move_to_trash_label() -> &'static str {
-    if cfg!(target_os = "windows") {
+const fn move_to_trash_label(is_local: bool) -> &'static str {
+    if is_local && cfg!(target_os = "windows") {
         "Move to Recycle Bin"
     } else {
         "Move to Trash"
@@ -106,11 +106,11 @@ pub(crate) fn render_file_context_menu(
 
     let show_preview = !menu.is_dir && menu.is_markdown;
     let show_open_editor = !menu.is_dir;
-    let show_create = menu.is_local;
-    let show_rename = menu.is_local && !menu.is_root;
+    let show_create = true;
+    let show_rename = !menu.is_root;
     let show_open_system = !menu.is_dir && menu.is_local;
     let show_reveal = menu.is_local;
-    let show_trash = menu.is_local && !menu.is_root;
+    let show_trash = !menu.is_root;
 
     let has_open_section = show_preview || show_open_editor;
     let has_edit_section = show_create || show_rename;
@@ -384,7 +384,7 @@ pub(crate) fn render_file_context_menu(
                                     .cursor(CursorStyle::PointingHand)
                                     .hover(move |s| s.bg(danger_color.alpha(0.14)))
                                     .child(render_icon(Icon::Trash, 13.0, danger_color))
-                                    .child(move_to_trash_label())
+                                    .child(move_to_trash_label(menu.is_local))
                                     .on_click(move |_, _, cx| {
                                         (cb_trash.on_trash)(&full_for_trash, cx);
                                     }),

@@ -344,7 +344,7 @@ impl AeraApp {
             let fetch_path = query_path.clone();
             let result = spawn_on_tokio(async move {
                 let (stat_res, dirs_res) = tokio::join!(
-                    client.fs_stat(fetch_path.clone()),
+                    client.fs_stat_metadata(fetch_path.clone()),
                     client.fs_read_dirs_batch(vec![fetch_path]),
                 );
                 (stat_res, dirs_res)

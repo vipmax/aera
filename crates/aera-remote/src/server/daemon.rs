@@ -1091,8 +1091,13 @@ impl ProxyConnection {
                     command,
                 })
             }
-            RpcRequest::FsStat { path } => {
-                let (exists, is_dir, size, sha256) = self.daemon.fs_service.stat(&path)?;
+            RpcRequest::FsStat {
+                path,
+                include_sha256,
+            } => {
+                let fs_svc = Arc::clone(&self.daemon.fs_service);
+                let (exists, is_dir, size, sha256) =
+                    run_blocking_git(move || fs_svc.stat(&path, include_sha256)).await?;
                 Ok(RpcResponse::FsStat {
                     exists,
                     is_dir,
@@ -1133,6 +1138,32 @@ impl ProxyConnection {
                     map.insert(upload_stream_id, ActiveUpload::Fs(upload));
                 }
                 Ok(RpcResponse::UploadReady { upload_stream_id })
+            }
+            RpcRequest::FsCreateFile { parent_dir, name } => {
+                let fs_svc = Arc::clone(&self.daemon.fs_service);
+                let path = run_blocking_git(move || fs_svc.create_file(&parent_dir, &name)).await?;
+                Ok(RpcResponse::FsPath { path })
+            }
+            RpcRequest::FsCreateDir { parent_dir, name } => {
+                let fs_svc = Arc::clone(&self.daemon.fs_service);
+                let path = run_blocking_git(move || fs_svc.create_dir(&parent_dir, &name)).await?;
+                Ok(RpcResponse::FsPath { path })
+            }
+            RpcRequest::FsRename { path, new_name } => {
+                let fs_svc = Arc::clone(&self.daemon.fs_service);
+                let path = run_blocking_git(move || fs_svc.rename_entry(&path, &new_name)).await?;
+                Ok(RpcResponse::FsPath { path })
+            }
+            RpcRequest::FsMove { source, target_dir } => {
+                let fs_svc = Arc::clone(&self.daemon.fs_service);
+                let path =
+                    run_blocking_git(move || fs_svc.move_entry(&source, &target_dir)).await?;
+                Ok(RpcResponse::FsPath { path })
+            }
+            RpcRequest::FsTrash { path } => {
+                let fs_svc = Arc::clone(&self.daemon.fs_service);
+                run_blocking_git(move || fs_svc.trash_entry(&path)).await?;
+                Ok(RpcResponse::Ack)
             }
             RpcRequest::GitFindRoot { dir } => {
                 let git = Arc::clone(&self.daemon.git_service);

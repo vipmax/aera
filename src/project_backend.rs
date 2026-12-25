@@ -581,6 +581,112 @@ impl ProjectBackend {
         }
     }
 
+    pub async fn create_file(&self, parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
+        match self {
+            Self::Local(_) => {
+                crate::file_ops::create_file(parent_dir, name).map_err(|err| err.to_string())
+            }
+            Self::Remote(remote) => {
+                let client = Arc::clone(&remote.client);
+                let parent_str = path_to_remote_string(parent_dir);
+                let name_owned = name.to_string();
+                spawn_on_tokio(async move { client.fs_create_file(parent_str, name_owned).await })
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .map(PathBuf::from)
+                    .map_err(|err| err.message)
+            }
+        }
+    }
+
+    pub async fn create_folder(&self, parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
+        match self {
+            Self::Local(_) => {
+                crate::file_ops::create_folder(parent_dir, name).map_err(|err| err.to_string())
+            }
+            Self::Remote(remote) => {
+                let client = Arc::clone(&remote.client);
+                let parent_str = path_to_remote_string(parent_dir);
+                let name_owned = name.to_string();
+                spawn_on_tokio(async move { client.fs_create_dir(parent_str, name_owned).await })
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .map(PathBuf::from)
+                    .map_err(|err| err.message)
+            }
+        }
+    }
+
+    pub async fn rename_entry(&self, path: &Path, new_name: &str) -> Result<PathBuf, String> {
+        match self {
+            Self::Local(_) => {
+                crate::file_ops::rename_entry(path, new_name).map_err(|err| err.to_string())
+            }
+            Self::Remote(remote) => {
+                let client = Arc::clone(&remote.client);
+                let path_str = path_to_remote_string(path);
+                let new_name_owned = new_name.to_string();
+                spawn_on_tokio(async move { client.fs_rename(path_str, new_name_owned).await })
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .map(PathBuf::from)
+                    .map_err(|err| err.message)
+            }
+        }
+    }
+
+    pub async fn move_entry(&self, source: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+        match self {
+            Self::Local(_) => {
+                crate::file_ops::move_entry(source, target_dir).map_err(|err| err.to_string())
+            }
+            Self::Remote(remote) => {
+                let client = Arc::clone(&remote.client);
+                let source_str = path_to_remote_string(source);
+                let target_str = path_to_remote_string(target_dir);
+                spawn_on_tokio(async move { client.fs_move(source_str, target_str).await })
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .map(PathBuf::from)
+                    .map_err(|err| err.message)
+            }
+        }
+    }
+
+    pub async fn trash_entry(&self, path: &Path) -> Result<(), String> {
+        match self {
+            Self::Local(_) => crate::file_ops::move_to_trash(path).map_err(|err| err.to_string()),
+            Self::Remote(remote) => {
+                let client = Arc::clone(&remote.client);
+                let path_str = path_to_remote_string(path);
+                spawn_on_tokio(async move { client.fs_trash(path_str).await })
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .map_err(|err| err.message)
+            }
+        }
+    }
+
+    pub async fn import_external_entries(
+        &self,
+        sources: Vec<PathBuf>,
+        target_dir: &Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        match self {
+            Self::Local(_) => crate::file_ops::copy_external_entries(&sources, target_dir)
+                .map_err(|err| err.to_string()),
+            Self::Remote(remote) => {
+                let client = Arc::clone(&remote.client);
+                let target_str = path_to_remote_string(target_dir);
+                spawn_on_tokio(async move {
+                    upload_external_entries_to_remote(&client, &sources, &target_str).await
+                })
+                .await
+                .map_err(|err| err.to_string())?
+            }
+        }
+    }
+
     pub async fn find_repo_root(&self, dir: &Path) -> Result<Option<PathBuf>, String> {
         match self {
             Self::Local(_) => Ok(crate::git::find_repo_root(dir)),
@@ -1182,6 +1288,216 @@ async fn search_remote_project_files(
         matches,
         newly_loaded_dirs,
     }
+}
+
+const MAX_REMOTE_UPLOAD_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn join_remote_posix(dir: &str, name: &str) -> String {
+    let trimmed = dir.trim_end_matches('/');
+    let mut out = String::with_capacity(trimmed.len() + 1 + name.len());
+    out.push_str(trimmed);
+    out.push('/');
+    out.push_str(name);
+    out
+}
+
+fn split_copy_stem_ext(name: &str, is_dir: bool) -> (&str, &str) {
+    if is_dir {
+        return (name, "");
+    }
+    match name.rfind('.') {
+        Some(dot_idx) if dot_idx > 0 => (&name[..dot_idx], &name[dot_idx..]),
+        _ => (name, ""),
+    }
+}
+
+async fn unique_remote_name(
+    client: &RemoteHostClient,
+    target_dir: &str,
+    name: &str,
+    is_dir: bool,
+) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    let trimmed = target_dir.trim_end_matches('/');
+    let (stem, ext) = split_copy_stem_ext(name, is_dir);
+    let mut path_buf = String::with_capacity(trimmed.len() + 1 + name.len() + 12);
+    path_buf.push_str(trimmed);
+    path_buf.push('/');
+    let dir_prefix_len = path_buf.len();
+
+    path_buf.push_str(name);
+    let stat = client
+        .fs_stat_metadata(&path_buf)
+        .await
+        .map_err(|e| e.message)?;
+    if !stat.exists {
+        return Ok(name.to_string());
+    }
+
+    path_buf.truncate(dir_prefix_len);
+    path_buf.push_str(stem);
+    path_buf.push_str(" copy");
+    let copy_prefix_len = path_buf.len();
+    path_buf.push_str(ext);
+    if !client
+        .fs_stat_metadata(&path_buf)
+        .await
+        .map_err(|e| e.message)?
+        .exists
+    {
+        return Ok(path_buf[dir_prefix_len..].to_string());
+    }
+
+    for n in 2usize..1_000 {
+        path_buf.truncate(copy_prefix_len);
+        let _ = write!(path_buf, " {n}{ext}");
+        if !client
+            .fs_stat_metadata(&path_buf)
+            .await
+            .map_err(|e| e.message)?
+            .exists
+        {
+            return Ok(path_buf[dir_prefix_len..].to_string());
+        }
+    }
+    Err(format!("Could not find unique remote name for “{name}”"))
+}
+
+enum LocalEntryKind {
+    Dir,
+    File(u64),
+    Other,
+}
+
+struct ScannedLocalChild {
+    path: PathBuf,
+    name: String,
+    kind: LocalEntryKind,
+}
+
+fn inspect_local_entry(path: &Path) -> Result<LocalEntryKind, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        Ok(LocalEntryKind::Other)
+    } else if meta.is_dir() {
+        Ok(LocalEntryKind::Dir)
+    } else if meta.is_file() {
+        Ok(LocalEntryKind::File(meta.len()))
+    } else {
+        Ok(LocalEntryKind::Other)
+    }
+}
+
+fn list_local_dir_entries(local_dir: &Path) -> Result<Vec<ScannedLocalChild>, String> {
+    let entries = std::fs::read_dir(local_dir).map_err(|e| e.to_string())?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => std::fs::symlink_metadata(entry.path())
+                .map_err(|e| e.to_string())?
+                .file_type(),
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let kind = if file_type.is_dir() {
+            LocalEntryKind::Dir
+        } else if file_type.is_file() {
+            let len = entry.metadata().map_err(|e| e.to_string())?.len();
+            LocalEntryKind::File(len)
+        } else {
+            continue;
+        };
+        let name = entry
+            .file_name()
+            .into_string()
+            .unwrap_or_else(|os| os.to_string_lossy().into_owned());
+        children.push(ScannedLocalChild {
+            path: entry.path(),
+            name,
+            kind,
+        });
+    }
+    Ok(children)
+}
+
+async fn upload_external_entries_to_remote(
+    client: &RemoteHostClient,
+    sources: &[PathBuf],
+    target_dir: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut created = Vec::with_capacity(sources.len());
+    for source in sources {
+        let Some(raw_name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let source_for_meta = source.clone();
+        let entry_kind = tokio::task::spawn_blocking(move || inspect_local_entry(&source_for_meta))
+            .await
+            .map_err(|e| e.to_string())??;
+        let is_dir = matches!(entry_kind, LocalEntryKind::Dir);
+        let top_dest = match entry_kind {
+            LocalEntryKind::Dir => {
+                let dest_name = unique_remote_name(client, target_dir, &raw_name, is_dir).await?;
+                let created_dir = client
+                    .fs_create_dir(target_dir, &dest_name)
+                    .await
+                    .map_err(|e| e.message)?;
+                let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
+                queue.push_back((source.clone(), created_dir.clone()));
+                while let Some((local_dir, remote_dir)) = queue.pop_front() {
+                    let children =
+                        tokio::task::spawn_blocking(move || list_local_dir_entries(&local_dir))
+                            .await
+                            .map_err(|e| e.to_string())??;
+                    for child in children {
+                        match child.kind {
+                            LocalEntryKind::Dir => {
+                                let next_remote = client
+                                    .fs_create_dir(&remote_dir, &child.name)
+                                    .await
+                                    .map_err(|e| e.message)?;
+                                queue.push_back((child.path, next_remote));
+                            }
+                            LocalEntryKind::File(file_len) => {
+                                if file_len > MAX_REMOTE_UPLOAD_FILE_BYTES {
+                                    return Err(format!(
+                                        "“{}” exceeds 32 MiB remote upload limit",
+                                        child.name
+                                    ));
+                                }
+                                let remote_file = join_remote_posix(&remote_dir, &child.name);
+                                let _ = client
+                                    .fs_write_local_file(&remote_file, None, &child.path, file_len)
+                                    .await
+                                    .map_err(|e| e.message)?;
+                            }
+                            LocalEntryKind::Other => {}
+                        }
+                    }
+                }
+                created_dir
+            }
+            LocalEntryKind::File(file_len) => {
+                if file_len > MAX_REMOTE_UPLOAD_FILE_BYTES {
+                    return Err(format!("“{raw_name}” exceeds 32 MiB remote upload limit"));
+                }
+                let dest_name = unique_remote_name(client, target_dir, &raw_name, false).await?;
+                let remote_file = join_remote_posix(target_dir, &dest_name);
+                let _ = client
+                    .fs_write_local_file(&remote_file, None, source, file_len)
+                    .await
+                    .map_err(|e| e.message)?;
+                remote_file
+            }
+            LocalEntryKind::Other => continue,
+        };
+        created.push(PathBuf::from(top_dest));
+    }
+    Ok(created)
 }
 
 #[cfg(test)]

@@ -14,6 +14,10 @@ const fn default_max_file_size() -> u64 {
     10 * 1024 * 1024
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RemoteHostId(pub String);
 
@@ -340,6 +344,8 @@ pub enum RpcRequest {
     // --- Remote Project FS ---
     FsStat {
         path: String,
+        #[serde(default = "default_true")]
+        include_sha256: bool,
     },
     FsReadDirsBatch {
         paths: Vec<String>,
@@ -353,6 +359,25 @@ pub enum RpcRequest {
         /// Optimistic lock to prevent overwriting concurrent agent edits.
         expected_sha256: Option<[u8; 32]>,
         total_bytes: u64,
+    },
+    FsCreateFile {
+        parent_dir: String,
+        name: String,
+    },
+    FsCreateDir {
+        parent_dir: String,
+        name: String,
+    },
+    FsRename {
+        path: String,
+        new_name: String,
+    },
+    FsMove {
+        source: String,
+        target_dir: String,
+    },
+    FsTrash {
+        path: String,
     },
 
     // --- Remote Git & Search ---
@@ -560,6 +585,9 @@ pub enum RpcResponse {
     },
     FsWritten {
         new_sha256: [u8; 32],
+    },
+    FsPath {
+        path: String,
     },
     GitRoot {
         repo_root: Option<String>,
