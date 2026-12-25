@@ -3940,3 +3940,235 @@ fn test_first_scroll_after_ui_zoom_remeasures_without_jumps_and_preserves_parse_
         );
     });
 }
+
+#[gpui::test]
+fn test_list_items_render_with_hanging_indent_and_preserve_selection_and_search(
+    cx: &mut TestAppContext,
+) {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    use crate::AcpEvent;
+    use crate::selection::{ChatSelection, TextAnchor, hit_test_blocks, plain_text_for_item};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let op = v.model.clear_for_replay();
+        v.apply_ops(vec![op]);
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("show list", cx);
+            });
+            v.submit_input(cx);
+
+            let reply = concat!(
+                "Готово! Всё переименовано в Conversations:\n\n",
+                "- В тулбаре, дереве `Files`, панели `Projects`, поповере `Recent` и выборе проекта в `Agent` ",
+                "— спокойная строка **Conversations** (`~/aera/conversations`), без закрепления и лишних кнопок, ",
+                "чтобы текст гарантированно переносился на несколько строк при стандартной ширине окна.\n",
+                "1. Первый нумерованный пункт с достаточно длинным описанием для гарантированного переноса на следующую строку ",
+                "и проверки висячего отступа, сохранения номера маркера, выделения текста мышью и поиска по чату внутри списка, ",
+                "чтобы текст гарантированно переносился на несколько строк при стандартной ширине тестового окна.\n",
+                "2. Второй нумерованный пункт."
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(reply),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+            v.scroll_to_end();
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        let para_ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::Text && b.raw_text().contains("Готово!"))
+            .expect("intro paragraph");
+        let unordered_ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.kind() == BlockKind::ListItem && b.raw_text().contains("В тулбаре"))
+            .expect("unordered list item");
+        let ordered_ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| {
+                b.kind() == BlockKind::ListItem && b.raw_text().contains("Первый нумерованный")
+            })
+            .expect("ordered list item");
+
+        // Ordered list must keep its numeric marker in plain text (not be rewritten to "- ").
+        let unordered_plain = plain_text_for_item(&v.model.items[unordered_ix]).expect("plain");
+        let ordered_plain = plain_text_for_item(&v.model.items[ordered_ix]).expect("plain");
+        assert!(
+            unordered_plain.starts_with("- В тулбаре"),
+            "unordered list plain text should preserve `- ` prefix, got: {unordered_plain:?}"
+        );
+        assert!(
+            ordered_plain.starts_with("1. Первый нумерованный"),
+            "ordered list plain text must preserve `1. ` prefix, got: {ordered_plain:?}"
+        );
+
+        let rendered = v.selection_state.rendered_texts.borrow();
+        let para_blk = rendered
+            .iter()
+            .find(|b| b.idx == para_ix)
+            .expect("rendered paragraph");
+        let unordered_blk = rendered
+            .iter()
+            .find(|b| b.idx == unordered_ix)
+            .expect("rendered unordered list item");
+        let ordered_blk = rendered
+            .iter()
+            .find(|b| b.idx == ordered_ix)
+            .expect("rendered ordered list item");
+
+        // Both list items must wrap onto >1 line so hanging indent is actually exercised.
+        assert!(
+            unordered_blk.bounds.size.height > px(30.),
+            "expected wrapped unordered list item, got height {:?}",
+            unordered_blk.bounds.size.height
+        );
+        assert!(
+            ordered_blk.bounds.size.height > px(30.),
+            "expected wrapped ordered list item, got height {:?}",
+            ordered_blk.bounds.size.height
+        );
+
+        // Hanging indent: list item body text block must be shifted right past the marker column
+        // and must NOT contain the marker inline (wrapped lines align with first body char).
+        assert_eq!(
+            unordered_blk.base_offset, 2,
+            "unordered list body should start after `- ` (base_offset=2), got {}",
+            unordered_blk.base_offset
+        );
+        assert!(
+            !unordered_blk.plain.starts_with("- "),
+            "unordered list body must not render `- ` inline: {:?}",
+            unordered_blk.plain
+        );
+        assert!(
+            unordered_blk.bounds.left() >= para_blk.bounds.left() + px(10.),
+            "unordered list body must have hanging indent relative to paragraph (para_x={:?}, list_x={:?})",
+            para_blk.bounds.left(),
+            unordered_blk.bounds.left()
+        );
+
+        assert_eq!(
+            ordered_blk.base_offset, 3,
+            "ordered list body should start after `1. ` (base_offset=3), got {}",
+            ordered_blk.base_offset
+        );
+        assert!(
+            !ordered_blk.plain.starts_with("1. "),
+            "ordered list body must not render `1. ` inline: {:?}",
+            ordered_blk.plain
+        );
+        assert!(
+            ordered_blk.bounds.left() >= para_blk.bounds.left() + px(16.),
+            "ordered list body must have hanging indent relative to paragraph (para_x={:?}, list_x={:?})",
+            para_blk.bounds.left(),
+            ordered_blk.bounds.left()
+        );
+
+        // Unordered items render with a dot marker (`•`), ordered items keep their number (`1.`).
+        {
+            let cache = v.render_cache.text.borrow();
+            let unordered_marker = cache
+                .peek(unordered_blk.item_id)
+                .and_then(|e| e.list_body.as_ref())
+                .map(|lb| lb.marker.as_ref());
+            let ordered_marker = cache
+                .peek(ordered_blk.item_id)
+                .and_then(|e| e.list_body.as_ref())
+                .map(|lb| lb.marker.as_ref());
+            assert_eq!(unordered_marker, Some("•"));
+            assert_eq!(ordered_marker, Some("1."));
+        }
+
+        // Hit-testing on the marker gutter (left of body) lands at body start (`base_offset`).
+        let gutter_pt = gpui::point(
+            para_blk.bounds.left() + px(2.),
+            unordered_blk.bounds.top() + px(6.),
+        );
+        let hit = hit_test_blocks(&rendered, gutter_pt).expect("gutter hit");
+        assert_eq!(hit.item_id, unordered_blk.item_id);
+        assert_eq!(hit.offset, unordered_blk.base_offset);
+
+        // Cross-block selection copies full list text including markers.
+        let sel = ChatSelection {
+            anchor: TextAnchor {
+                item_id: unordered_blk.item_id,
+                offset: 0,
+            },
+            focus: TextAnchor {
+                item_id: ordered_blk.item_id,
+                offset: ordered_plain.len(),
+            },
+        };
+        let copied = sel.extract_text(&v.model.items);
+        assert!(copied.contains("- В тулбаре"));
+        assert!(copied.contains("1. Первый нумерованный"));
+    });
+
+    // Verify Cmd+F search still highlights and computes Y range cleanly inside the indented ListItem.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.find(&crate::chat_view::Find, window, cx);
+            v.search
+                .input
+                .update(cx, |inp, cx| inp.set_value("спокойная строка", cx));
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        let res = v
+            .search
+            .results
+            .as_ref()
+            .expect("search match in list item");
+        assert_eq!(res.matches.len(), 1);
+        let m = res.matches[0];
+        let (y_top, y_bot) = v
+            .search_match_y_range(m)
+            .expect("search match y range inside indented list item");
+        let rendered = v.selection_state.rendered_texts.borrow();
+        let blk = rendered
+            .iter()
+            .find(|b| b.idx == m.item_idx)
+            .expect("matched list item block");
+        assert!(y_top >= blk.bounds.top() - px(1.) && y_bot <= blk.bounds.bottom() + px(1.));
+    });
+}

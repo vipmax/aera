@@ -324,10 +324,15 @@ pub(crate) fn split_markdown_blocks_tracked(input: &str) -> Vec<TrackedParsedBlo
                     break;
                 }
             }
+            let md_marker = if bullet == "•" {
+                "-"
+            } else {
+                bullet.as_str()
+            };
             blocks.push(TrackedParsedBlock {
                 block: ParsedBlock {
                     kind: ParsedBlockKind::ListItem,
-                    markdown: format!("- {raw_joined}"),
+                    markdown: format!("{md_marker} {raw_joined}"),
                     raw_text: format!("{bullet} {raw_joined}"),
                     code_lang: bullet,
                     fence_closed: true,
@@ -654,6 +659,24 @@ fn strip_heading(line: &str) -> Option<&str> {
     None
 }
 
+/// Splits a rendered list marker prefix (`"- "`, `"• "`, `"1. "`, etc.) from plain text.
+/// Returns `(marker, body_byte_offset)` where `body_byte_offset` points to the first body byte
+/// after the separator space.
+#[must_use]
+pub fn split_list_marker_prefix(text: &str) -> Option<(&str, usize)> {
+    if text.starts_with("- ") {
+        return Some(("-", 2));
+    }
+    if let Some(rest) = text.strip_prefix("• ") {
+        return Some(("•", text.len() - rest.len()));
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && text[digits..].starts_with(". ") {
+        return Some((&text[..=digits], digits + 2));
+    }
+    None
+}
+
 fn strip_list_prefix(line: &str) -> Option<(String, &str)> {
     if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
         return Some(("•".to_string(), rest.trim()));
@@ -674,6 +697,17 @@ fn strip_list_prefix(line: &str) -> Option<(String, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_list_marker_prefix_handles_unordered_ordered_and_plain_text() {
+        assert_eq!(split_list_marker_prefix("- hello"), Some(("-", 2)));
+        assert_eq!(split_list_marker_prefix("• пункт"), Some(("•", "• ".len())));
+        assert_eq!(split_list_marker_prefix("1. first"), Some(("1.", 3)));
+        assert_eq!(split_list_marker_prefix("42. answer"), Some(("42.", 4)));
+        assert_eq!(split_list_marker_prefix("— em-dash text"), None);
+        assert_eq!(split_list_marker_prefix("1.no space"), None);
+        assert_eq!(split_list_marker_prefix("plain text"), None);
+    }
 
     #[test]
     fn splits_markdown_into_atomic_blocks() {

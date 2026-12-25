@@ -452,6 +452,7 @@ mod tests {
             CachedTextBlock {
                 source: items[0].markdown().to_string(),
                 is_heading: false,
+                is_list_item: false,
                 allow_incomplete_links: false,
                 is_focused_quote: false,
                 quote_highlight: None,
@@ -462,6 +463,7 @@ mod tests {
                     .into(),
                 highlights: Rc::clone(&render_cache.empty_highlights),
                 links: Rc::clone(&render_cache.empty_links),
+                list_body: None,
             },
             32,
         );
@@ -495,6 +497,7 @@ mod tests {
             CachedTextBlock {
                 source: items[5].markdown().to_string(),
                 is_heading: false,
+                is_list_item: false,
                 allow_incomplete_links: false,
                 is_focused_quote: false,
                 quote_highlight: None,
@@ -503,6 +506,7 @@ mod tests {
                 plain: "STALE_WITHOUT_NEEDLE".into(),
                 highlights: Rc::clone(&render_cache.empty_highlights),
                 links: Rc::clone(&render_cache.empty_links),
+                list_body: None,
             },
             32,
         );

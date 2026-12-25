@@ -18,8 +18,9 @@ pub enum AuraState {
     Fading,
 }
 use crate::chat_view::{
-    CachedCodeBlock, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView, ClearSelection,
-    ReviewDiffsRequested, StickyAvatarState, TableScrollEntry, TrackQuoteBounds, TrackRowBounds,
+    CachedCodeBlock, CachedListBody, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView,
+    ClearSelection, ReviewDiffsRequested, StickyAvatarState, TableScrollEntry, TrackQuoteBounds,
+    TrackRowBounds,
 };
 use crate::inline_image::{
     INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP,
@@ -28,6 +29,7 @@ use crate::inline_image::{
 };
 use crate::markdown::{
     TableCellLayout, build_table_layout, parse_markdown_inline_with_links_streaming_themed,
+    split_list_marker_prefix,
 };
 use crate::model::{AuthorRole, BlockKind, ChatBlockItem, ToolBadge, ToolDiff, ToolStatus};
 use crate::quote::{
@@ -125,6 +127,8 @@ struct CachedTextRender {
     plain: SharedString,
     highlights: SharedHighlights,
     links: SharedLinks,
+    list_marker: Option<SharedString>,
+    base_offset: usize,
 }
 
 struct CachedCodeRender {
@@ -483,6 +487,7 @@ impl ChatView {
         &self,
         item: &ChatBlockItem,
         is_heading: bool,
+        is_list_item: bool,
         allow_incomplete_links: bool,
         base_color: Hsla,
         bold_color: Hsla,
@@ -493,15 +498,27 @@ impl ChatView {
             if let Some(entry) = cache.get(item.id)
                 && !entry.is_focused_quote
                 && entry.is_heading == is_heading
+                && entry.is_list_item == is_list_item
                 && entry.allow_incomplete_links == allow_incomplete_links
                 && entry.base_color == base_color
                 && entry.bold_color == bold_color
                 && entry.source == markdown
             {
+                if let Some(ref lb) = entry.list_body {
+                    return CachedTextRender {
+                        plain: lb.plain.clone(),
+                        highlights: Rc::clone(&lb.highlights),
+                        links: Rc::clone(&lb.links),
+                        list_marker: Some(lb.marker.clone()),
+                        base_offset: lb.base_offset,
+                    };
+                }
                 return CachedTextRender {
                     plain: entry.plain.clone(),
                     highlights: Rc::clone(&entry.highlights),
                     links: Rc::clone(&entry.links),
+                    list_marker: None,
+                    base_offset: 0,
                 };
             }
         }
@@ -514,31 +531,73 @@ impl ChatView {
             None,
             allow_incomplete_links,
         );
+        let list_body = if is_list_item
+            && let Some((marker, body_offset)) = split_list_marker_prefix(&plain_str)
+            && body_offset <= plain_str.len()
+        {
+            let body_range = body_offset..plain_str.len();
+            let body_plain: SharedString = plain_str[body_range.clone()].to_string().into();
+            let body_highlights = self
+                .render_cache
+                .intern_highlights(slice_highlights_for_segment(&highlights, &body_range));
+            let body_links = self
+                .render_cache
+                .intern_links(slice_links_for_segment(&links, &body_range));
+            let display_marker = if marker == "-" || marker == "•" {
+                SharedString::new_static("•")
+            } else {
+                SharedString::from(marker.to_string())
+            };
+            Some(Box::new(CachedListBody {
+                marker: display_marker,
+                base_offset: body_offset,
+                plain: body_plain,
+                highlights: body_highlights,
+                links: body_links,
+            }))
+        } else {
+            None
+        };
         let plain: SharedString = plain_str.into();
         let highlights = self.render_cache.intern_highlights(highlights);
         let links = self.render_cache.intern_links(links);
+        let render_out = if let Some(ref lb) = list_body {
+            CachedTextRender {
+                plain: lb.plain.clone(),
+                highlights: Rc::clone(&lb.highlights),
+                links: Rc::clone(&lb.links),
+                list_marker: Some(lb.marker.clone()),
+                base_offset: lb.base_offset,
+            }
+        } else {
+            CachedTextRender {
+                plain: plain.clone(),
+                highlights: Rc::clone(&highlights),
+                links: Rc::clone(&links),
+                list_marker: None,
+                base_offset: 0,
+            }
+        };
         let limit = self.model.items.len().saturating_add(64).max(64);
         self.render_cache.text.borrow_mut().insert_bounded(
             item.id,
             CachedTextBlock {
                 source: markdown.to_string(),
                 is_heading,
+                is_list_item,
                 allow_incomplete_links,
                 is_focused_quote: false,
                 quote_highlight: None,
                 base_color,
                 bold_color,
-                plain: plain.clone(),
-                highlights: Rc::clone(&highlights),
-                links: Rc::clone(&links),
+                plain,
+                highlights,
+                links,
+                list_body,
             },
             limit,
         );
-        CachedTextRender {
-            plain,
-            highlights,
-            links,
-        }
+        render_out
     }
 
     fn cached_code_render(&self, item: &ChatBlockItem) -> CachedCodeRender {
@@ -731,9 +790,17 @@ impl ChatView {
             plain,
             highlights: base_hl,
             links,
+            list_marker: _,
+            base_offset,
         } = content;
         let drafts = self.inline_drafts_for_item(item_id, cx);
-        let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, plain.len()));
+        let full_len = base_offset + plain.len();
+        let full_sel = resolved_sel.and_then(|s| s.range_for_index(idx, full_len));
+        let sel_range = if base_offset == 0 {
+            full_sel
+        } else {
+            slice_range_for_segment(full_sel, &(base_offset..full_len))
+        };
 
         if drafts.is_empty() {
             return SelectableText::new(
@@ -745,7 +812,8 @@ impl ChatView {
                 Rc::clone(text_registry),
             )
             .with_highlights(base_hl)
-            .with_shaped_cache(Rc::clone(&self.render_cache.shaped_texts), 0)
+            .with_shaped_cache(Rc::clone(&self.render_cache.shaped_texts), base_offset)
+            .with_base_offset(base_offset)
             .with_quote_ranges(extra_quote_ranges)
             .with_search_results(self.active_search_results())
             .into_any_element();
@@ -753,7 +821,18 @@ impl ChatView {
 
         let draft_ranges: Vec<(u64, Range<usize>)> = drafts
             .iter()
-            .map(|d| (d.id, d.selected_range.clone()))
+            .map(|d| {
+                let local = if base_offset == 0 {
+                    d.selected_range.clone()
+                } else {
+                    slice_range_for_segment(
+                        Some(d.selected_range.clone()),
+                        &(base_offset..full_len),
+                    )
+                    .unwrap_or(0..0)
+                };
+                (d.id, local)
+            })
             .collect();
         let plan = compute_text_split_plan(plain.as_ref(), &draft_ranges);
         let search_results = self.active_search_results();
@@ -771,9 +850,12 @@ impl ChatView {
                     .iter()
                     .filter_map(|r| slice_range_for_segment(Some(r.clone()), &seg_range))
                     .collect();
-                seg_quotes.extend(drafts.iter().filter_map(|d| {
-                    slice_range_for_segment(Some(d.selected_range.clone()), &seg_range)
-                }));
+                seg_quotes.extend(
+                    draft_ranges
+                        .iter()
+                        .filter_map(|(_, r)| slice_range_for_segment(Some(r.clone()), &seg_range)),
+                );
+                let global_offset = base_offset + seg_range.start;
 
                 let selectable = SelectableText::new(
                     item_id,
@@ -784,8 +866,8 @@ impl ChatView {
                     Rc::clone(text_registry),
                 )
                 .with_highlights(Rc::from(seg_hl))
-                .with_shaped_cache(Rc::clone(&self.render_cache.shaped_texts), seg_range.start)
-                .with_base_offset(seg_range.start)
+                .with_shaped_cache(Rc::clone(&self.render_cache.shaped_texts), global_offset)
+                .with_base_offset(global_offset)
                 .with_quote_ranges(seg_quotes)
                 .with_search_results(search_results.clone());
 
@@ -816,6 +898,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_heading = item.kind() == BlockKind::Heading;
+        let is_list_item = item.kind() == BlockKind::ListItem;
         let prev_is_thematic_break = idx > 0
             && self.model.items.get(idx - 1).is_some_and(|prev| {
                 prev.turn_id == item.turn_id && prev.kind() == BlockKind::ThematicBreak
@@ -836,13 +919,15 @@ impl ChatView {
             )
         };
         let allow_incomplete_links = self.model.is_streaming && idx + 1 == self.model.items.len();
-        let rendered = self.cached_text_render(
+        let mut rendered = self.cached_text_render(
             item,
             is_heading,
+            is_list_item,
             allow_incomplete_links,
             base_color,
             self.theme.fg,
         );
+        let list_marker = rendered.list_marker.take();
         let body = self.render_split_text_body(
             idx,
             item.id,
@@ -852,6 +937,32 @@ impl ChatView {
             text_registry,
             cx,
         );
+        if let Some(marker) = list_marker {
+            let marker_min_w = if marker.ends_with('.') {
+                self.theme.scaled_px(16.)
+            } else {
+                self.theme.scaled_px(8.)
+            };
+            return div()
+                .id(("txt-row", item.id))
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(self.theme.scaled_px(6.))
+                .text_size(text_size)
+                .line_height(line_h)
+                .font_weight(weight)
+                .text_color(base_color)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w(marker_min_w)
+                        .text_color(self.theme.muted)
+                        .child(marker),
+                )
+                .child(div().flex_1().min_w_0().child(body))
+                .into_any_element();
+        }
         div()
             .id(("txt-row", item.id))
             .w_full()
@@ -887,6 +998,8 @@ impl ChatView {
                         plain: entry.plain.clone(),
                         highlights: Rc::clone(&entry.highlights),
                         links: Rc::clone(&entry.links),
+                        list_marker: None,
+                        base_offset: 0,
                     },
                     quotes,
                 ));
@@ -941,6 +1054,7 @@ impl ChatView {
             CachedTextBlock {
                 source: raw.to_string(),
                 is_heading: false,
+                is_list_item: false,
                 allow_incomplete_links: false,
                 is_focused_quote: true,
                 quote_highlight,
@@ -949,6 +1063,7 @@ impl ChatView {
                 plain: text.clone(),
                 highlights: Rc::clone(&highlights),
                 links: Rc::clone(&links),
+                list_body: None,
             },
             limit,
         );
@@ -957,6 +1072,8 @@ impl ChatView {
                 plain: text,
                 highlights,
                 links,
+                list_marker: None,
+                base_offset: 0,
             },
             quotes,
         ))
@@ -976,7 +1093,7 @@ impl ChatView {
                 cached
             } else {
                 (
-                    self.cached_text_render(item, false, false, t.muted, t.text),
+                    self.cached_text_render(item, false, false, false, t.muted, t.text),
                     Vec::new(),
                 )
             };

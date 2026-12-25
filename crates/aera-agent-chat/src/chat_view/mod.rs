@@ -256,9 +256,18 @@ impl ChatLayoutWidths {
     }
 }
 
+pub(crate) struct CachedListBody {
+    pub(crate) marker: SharedString,
+    pub(crate) base_offset: usize,
+    pub(crate) plain: SharedString,
+    pub(crate) highlights: SharedHighlights,
+    pub(crate) links: SharedLinks,
+}
+
 pub(crate) struct CachedTextBlock {
     pub(crate) source: String,
     pub(crate) is_heading: bool,
+    pub(crate) is_list_item: bool,
     pub(crate) allow_incomplete_links: bool,
     pub(crate) is_focused_quote: bool,
     pub(crate) quote_highlight: Option<std::ops::Range<usize>>,
@@ -267,6 +276,7 @@ pub(crate) struct CachedTextBlock {
     pub(crate) plain: SharedString,
     pub(crate) highlights: SharedHighlights,
     pub(crate) links: SharedLinks,
+    pub(crate) list_body: Option<Box<CachedListBody>>,
 }
 
 pub(crate) struct CachedCodeBlock {
