@@ -64,7 +64,7 @@ pub enum ConnectionState {
         daemon_boot_id: u64,
         rtt_ms: u32,
         platform: RemotePlatform,
-        remote_home: String,
+        remote_home: Arc<str>,
     },
     Degraded {
         missed_heartbeats: u8,
@@ -416,7 +416,7 @@ pub struct RemoteHostClient {
     subscriptions: Arc<Mutex<HashMap<u64, ActiveSubscription>>>,
     early_stream_events: Arc<Mutex<HashMap<u64, VecDeque<IncomingStreamMsg>>>>,
     last_hello_sessions: Mutex<Vec<RemoteSessionSummary>>,
-    last_remote_home: Mutex<Option<String>>,
+    last_remote_home: Mutex<Option<Arc<str>>>,
     current_proxy_pid: AtomicU32,
     connection_epoch: AtomicU32,
     server_restarted_count: AtomicU64,
@@ -532,10 +532,12 @@ impl RemoteHostClient {
         if let Ok(guard) = self.last_remote_home.lock()
             && let Some(ref home) = *guard
         {
-            return Some(home.clone());
+            return Some(home.as_ref().to_string());
         }
         match self.state() {
-            ConnectionState::Connected { remote_home, .. } => Some(remote_home),
+            ConnectionState::Connected { remote_home, .. } => {
+                Some(remote_home.as_ref().to_string())
+            }
             _ => None,
         }
     }
@@ -2354,11 +2356,12 @@ impl RemoteHostClient {
                         self.resubscribe_all().await;
                     }
 
+                    let remote_home: Arc<str> = Arc::from(remote_home);
                     if let Ok(mut guard) = self.last_hello_sessions.lock() {
                         *guard = active_sessions;
                     }
                     if let Ok(mut guard) = self.last_remote_home.lock() {
-                        *guard = Some(remote_home.clone());
+                        *guard = Some(Arc::clone(&remote_home));
                     }
                     has_connected_once = true;
                     prev_boot_id = Some(daemon_boot_id);
@@ -2375,7 +2378,7 @@ impl RemoteHostClient {
                         daemon_boot_id,
                         rtt_ms,
                         platform,
-                        remote_home: remote_home.clone(),
+                        remote_home: Arc::clone(&remote_home),
                     });
 
                     let hb_handle =
@@ -2855,7 +2858,7 @@ impl RemoteHostClient {
         self: &Arc<Self>,
         daemon_boot_id: u64,
         platform: RemotePlatform,
-        remote_home: String,
+        remote_home: Arc<str>,
     ) -> tokio::task::JoinHandle<()> {
         let client = Arc::clone(self);
         tokio::spawn(async move {
@@ -2893,6 +2896,9 @@ impl RemoteHostClient {
                             .unwrap_or(u32::MAX);
                     client.state_tx.send_if_modified(|state| match state {
                         ConnectionState::Connected { rtt_ms: prev, .. } => {
+                            if *prev == rtt_ms {
+                                return false;
+                            }
                             *prev = rtt_ms;
                             true
                         }
@@ -2901,7 +2907,7 @@ impl RemoteHostClient {
                                 daemon_boot_id,
                                 rtt_ms,
                                 platform,
-                                remote_home: remote_home.clone(),
+                                remote_home: Arc::clone(&remote_home),
                             };
                             true
                         }

@@ -721,7 +721,7 @@ impl AeraApp {
         self.changes.git_files = snapshot.files;
         let old_multi_buffer =
             std::mem::replace(&mut self.multi_buffer, Arc::new(snapshot.multi_buffer));
-        let missing_manual = {
+        let mut missing_manual = {
             let next_mb = Arc::make_mut(&mut self.multi_buffer);
             if next_mb.base_directory.is_none() {
                 next_mb.base_directory =
@@ -740,13 +740,19 @@ impl AeraApp {
         if self.active_remote_project.is_some() && !self.remote_file_hashes.is_empty() {
             for git_file in &self.changes.git_files {
                 let path = git_file.path.as_ref();
-                if !self.multi_buffer.is_file_dirty(path) {
+                if self.remote_file_hashes.contains_key(path)
+                    && !self.multi_buffer.is_file_dirty(path)
+                {
                     self.remote_file_hashes.remove(path);
+                    if self.remote_file_hashes.is_empty() {
+                        break;
+                    }
                 }
             }
         }
 
         self.refresh_display_map(cx);
+        missing_manual.retain(|path| !self.multi_buffer.is_file_dirty(path));
         if !missing_manual.is_empty() {
             self.reload_clean_files_async(missing_manual, cx);
         }

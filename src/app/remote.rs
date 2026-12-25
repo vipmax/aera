@@ -201,22 +201,29 @@ impl AeraApp {
         }
     }
 
-    fn resync_remote_views(&mut self, refresh_previews: bool, cx: &mut Context<Self>) {
+    fn resync_remote_views(
+        &mut self,
+        refresh_previews: bool,
+        reload_clean_manual: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.reload_files_tree(false, cx);
         if refresh_previews {
             self.refresh_all_active_markdown_previews(cx);
         }
-        let mut clean_paths: Vec<String> = Vec::new();
-        for path in &self.files.manually_opened {
-            if !self.multi_buffer.is_file_dirty(path) {
-                if clean_paths.is_empty() {
-                    clean_paths.reserve(self.files.manually_opened.len());
+        if reload_clean_manual {
+            let mut clean_paths: Vec<String> = Vec::new();
+            for path in &self.files.manually_opened {
+                if !self.multi_buffer.is_file_dirty(path) {
+                    if clean_paths.is_empty() {
+                        clean_paths.reserve(self.files.manually_opened.len());
+                    }
+                    clean_paths.push(path.clone());
                 }
-                clean_paths.push(path.clone());
             }
-        }
-        if !clean_paths.is_empty() {
-            self.reload_clean_files_async(clean_paths, cx);
+            if !clean_paths.is_empty() {
+                self.reload_clean_files_async(clean_paths, cx);
+            }
         }
         for id in PanelId::ALL {
             if self.slots[id.index()]
@@ -279,38 +286,51 @@ impl AeraApp {
                     if app.repo_generation != generation {
                         return;
                     }
-                    match probe_res {
+                    let snapshot_applied = match probe_res {
                         Ok(Some(repo_root)) => {
                             app.remote_git_probed_target = Some(target_root);
                             app.set_repo_root(Some(repo_root.clone()));
-                            Arc::make_mut(&mut app.multi_buffer).base_directory = Some(repo_root);
+                            if snapshot.is_none()
+                                && app.multi_buffer.base_directory.as_ref() != Some(&repo_root)
+                            {
+                                Arc::make_mut(&mut app.multi_buffer).base_directory =
+                                    Some(repo_root);
+                            }
                             app.sync_agent_store_project_backends(cx);
                             if let Some(meta) = meta {
                                 app.branch_popover.metadata = meta;
                             }
                             app.sync_agent_store_worktrees(cx);
-                            if let Some(snapshot) = snapshot {
+                            let applied = if let Some(snapshot) = snapshot {
                                 app.apply_repo_snapshot(snapshot, cx);
-                            }
+                                true
+                            } else {
+                                false
+                            };
                             app.load_history_commits(true, cx);
+                            applied
                         }
                         Ok(None) => {
                             app.remote_git_probed_target = Some(target_root.clone());
                             app.set_repo_root(None);
-                            Arc::make_mut(&mut app.multi_buffer).base_directory = Some(target_root);
+                            if app.multi_buffer.base_directory.as_ref() != Some(&target_root) {
+                                Arc::make_mut(&mut app.multi_buffer).base_directory =
+                                    Some(target_root);
+                            }
                             app.branch_popover.metadata = GitBranchMetadata::default();
                             app.sync_agent_store_worktrees(cx);
                             app.load_history_commits(true, cx);
+                            false
                         }
                         Err(_) => {
                             // Transient RPC/transport error: do not cache `remote_git_probed_target`
                             // so the next reconnect/sync retries probing git.
                             return;
                         }
-                    }
+                    };
                     app.attach_watcher(watch_res, cx);
                     if resync {
-                        app.resync_remote_views(true, cx);
+                        app.resync_remote_views(true, !snapshot_applied, cx);
                     }
                     cx.notify();
                 });
@@ -329,7 +349,7 @@ impl AeraApp {
                     if resync {
                         app.reload_repo(cx);
                         app.load_history_commits(false, cx);
-                        app.resync_remote_views(false, cx);
+                        app.resync_remote_views(false, app.repo_root.is_none(), cx);
                     }
                 });
             })
@@ -337,7 +357,7 @@ impl AeraApp {
         } else if resync {
             self.reload_repo(cx);
             self.load_history_commits(false, cx);
-            self.resync_remote_views(false, cx);
+            self.resync_remote_views(false, self.repo_root.is_none(), cx);
         }
     }
 
@@ -827,8 +847,8 @@ impl AeraApp {
                                     let transition =
                                         tracker.on_connected(connection_epoch, *daemon_boot_id);
                                     meta.platform = Some(*platform);
-                                    if meta.remote_home.as_deref() != Some(remote_home.as_str()) {
-                                        meta.remote_home = Some(remote_home.clone());
+                                    if meta.remote_home.as_deref() != Some(remote_home.as_ref()) {
+                                        meta.remote_home = Some(remote_home.as_ref().to_string());
                                     }
                                     meta.last_error = None;
                                     meta.status_step = None;
@@ -2349,7 +2369,7 @@ mod tests {
                             os: aera_remote::protocol::rpc::RemoteOs::Linux,
                             arch: aera_remote::protocol::rpc::RemoteArch::X86_64,
                         },
-                        remote_home: "/root".to_string(),
+                        remote_home: Arc::from("/root"),
                     },
                     ..Default::default()
                 },
@@ -2573,7 +2593,7 @@ mod tests {
                 os: RemoteOs::MacOs,
                 arch: RemoteArch::Aarch64,
             },
-            remote_home: "/Users/test".to_string(),
+            remote_home: Arc::from("/Users/test"),
         };
         assert_eq!(
             remote_open_action_for_state(Some(&connected)),
@@ -2713,7 +2733,7 @@ mod tests {
                     os: RemoteOs::Linux,
                     arch: RemoteArch::X86_64,
                 },
-                remote_home: "/home/test".to_string(),
+                remote_home: Arc::from("/home/test"),
             }),
             "air",
             "/srv/crawler-py",
