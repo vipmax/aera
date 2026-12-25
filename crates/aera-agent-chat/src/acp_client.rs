@@ -425,6 +425,7 @@ pub enum AcpEvent {
         session_id: SessionId,
         agent_name: Option<String>,
         config_options: Vec<SessionConfigOption>,
+        supports_embedded_context: bool,
     },
     /// Wire ACP session ID when distinct from the host/daemon session ID (e.g. remote ACP).
     RootSessionAlias(SessionId),
@@ -605,6 +606,10 @@ pub(crate) async fn drive_acp_connection(
             .unwrap_or(info.name)
     });
     let supports_load = init_resp.agent_capabilities.load_session;
+    let supports_embedded_context = init_resp
+        .agent_capabilities
+        .prompt_capabilities
+        .embedded_context;
     let advertised_methods = convert_auth_methods(&init_resp.auth_methods);
     let sys_caps = init_resp
         .agent_capabilities
@@ -721,6 +726,7 @@ pub(crate) async fn drive_acp_connection(
             session_id: session_id.clone(),
             agent_name,
             config_options,
+            supports_embedded_context,
         })
         .await;
 

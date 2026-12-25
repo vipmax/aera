@@ -18,6 +18,7 @@ mod chat_selection;
 mod chat_view;
 pub mod elicitation;
 mod image_viewer;
+mod inline_file;
 mod inline_image;
 mod markdown;
 pub mod model;
@@ -69,13 +70,18 @@ pub use elicitation::{
 pub use image_viewer::{
     ImageViewerClosed, ImageViewerItem, ImageViewerModal, OpenImageViewerRequested, ZoomMode,
 };
+pub use inline_file::{
+    InlineFile, MAX_EMBEDDED_FILE_BYTES, disambiguated_file_labels, display_name_for_path,
+    file_to_acp_content_block, file_uri_from_path, path_from_file_uri, read_embedded_file_text,
+};
 pub use inline_image::{
     MAX_MARKDOWN_IMAGE_BYTES, decode_image_bytes, is_raster_image_path, load_local_image,
 };
 pub use model::{
-    AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue, ImageBlock,
-    OffloadedToolBody, PersistedChatSession, PersistedComposerDraft, PersistedDraftImage,
-    PersistedImage, PersistedSubagentSession, PlanBlock, PreparedToolBlob, SavedEditedFilesTurn,
+    AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue,
+    FileAttachment, FileAttachmentsBlock, ImageBlock, OffloadedToolBody, PersistedChatSession,
+    PersistedComposerDraft, PersistedDraftFile, PersistedDraftImage, PersistedImage,
+    PersistedSubagentSession, PlanBlock, PreparedToolBlob, SavedEditedFilesTurn,
     SavedUserCheckpoint, SessionConfigOption, SessionMessageBlock, SubagentCardBlock,
     SubagentRecord, SubagentSummary, SubagentTree, SubagentWorkState, TextKind, ThoughtBlock,
     ToolBadge, ToolCallBlock, ToolDiff, ToolDiffHunk, ToolStatus, clean_saved_session_title,

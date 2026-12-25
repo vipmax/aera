@@ -97,6 +97,18 @@ pub fn monospace_font() -> Font {
     font(MONOSPACE_FONT)
 }
 
+/// Payload carried while dragging a file or folder row from the Files tree.
+/// Uses `Arc<Path>` so initiating or cloning drags incurs zero path heap allocations
+/// and fits within a single 64-byte L1 cache line.
+#[derive(Clone, Debug)]
+pub struct DraggedFileEntry {
+    pub full_path: std::sync::Arc<std::path::Path>,
+    pub name: gpui::SharedString,
+    pub is_dir: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<DraggedFileEntry>() <= 64);
+
 const SCROLLBAR_HIDE_DELAY: Duration = Duration::from_millis(900);
 const SCROLL_DELTA_EPSILON: f32 = 0.25;
 const TRACK_HIT_PADDING: f32 = 4.0;

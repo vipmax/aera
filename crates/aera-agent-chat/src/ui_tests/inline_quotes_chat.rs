@@ -285,7 +285,7 @@ fn test_inline_quote_escape_and_queue_during_streaming(cx: &mut TestAppContext) 
                 assert!(t.contains("> (Focused on:"));
                 assert!(t.ends_with("queued note"));
             }
-            other @ text_input::PromptPart::Image(_) => {
+            other @ (text_input::PromptPart::Image(_) | text_input::PromptPart::File(_)) => {
                 panic!("expected text prompt part, got {other:?}")
             }
         }
@@ -1456,6 +1456,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
                     session_id: sid,
                     agent_name: Some("Mock".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );

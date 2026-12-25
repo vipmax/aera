@@ -138,6 +138,7 @@ dependencies = [
 name = "aera-agent-chat"
 version = "0.1.0"
 dependencies = [
+ "aera-file-icons",
  "aera-mermaid",
  "aera-multibuffer",
  "aera-syntax",

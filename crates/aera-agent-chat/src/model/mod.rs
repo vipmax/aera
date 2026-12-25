@@ -28,6 +28,7 @@ pub enum BlockKind {
     Thought,
     Plan,
     Image,
+    Files,
     EditedFiles,
     ThematicBreak,
     Loading,
@@ -591,6 +592,20 @@ impl ImageBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAttachment {
+    pub path: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAttachmentsBlock {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentCardBlock {
     pub session_id: String,
     pub title: String,
@@ -651,6 +666,7 @@ pub enum BlockPayload {
     Thought(Box<ThoughtBlock>),
     Plan(Box<PlanBlock>),
     Image(Box<ImageBlock>),
+    Files(Box<FileAttachmentsBlock>),
     EditedFiles(Box<crate::turn_diff::EditedFilesSummary>),
     ThematicBreak,
     Loading,
@@ -788,6 +804,16 @@ impl ChatBlockItem {
     }
 
     #[must_use]
+    pub fn files(id: u64, turn_id: i32, author: AuthorRole, files: Vec<FileAttachment>) -> Self {
+        Self::new(
+            id,
+            turn_id,
+            author,
+            BlockPayload::Files(Box::new(FileAttachmentsBlock { files })),
+        )
+    }
+
+    #[must_use]
     pub fn edited_files(
         id: u64,
         turn_id: i32,
@@ -869,6 +895,7 @@ impl ChatBlockItem {
             BlockPayload::Thought(_) => BlockKind::Thought,
             BlockPayload::Plan(_) => BlockKind::Plan,
             BlockPayload::Image(_) => BlockKind::Image,
+            BlockPayload::Files(_) => BlockKind::Files,
             BlockPayload::EditedFiles(_) => BlockKind::EditedFiles,
             BlockPayload::ThematicBreak => BlockKind::ThematicBreak,
             BlockPayload::Loading => BlockKind::Loading,
@@ -904,6 +931,7 @@ impl ChatBlockItem {
             BlockPayload::ToolCall(tool) => &tool.title,
             BlockPayload::Thought(thought) => &thought.title,
             BlockPayload::Image(_) => "[image]",
+            BlockPayload::Files(_) => "[files]",
             BlockPayload::Loading => "Thinking...",
             BlockPayload::SubagentCard(card) => &card.title,
             BlockPayload::SessionMessage(msg) => &msg.markdown,
@@ -1086,6 +1114,25 @@ impl ChatBlockItem {
     }
 
     #[must_use]
+    pub fn as_files(&self) -> Option<&FileAttachmentsBlock> {
+        match &self.payload {
+            BlockPayload::Files(files) => Some(files),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_files_mut(&mut self) -> Option<&mut FileAttachmentsBlock> {
+        match &mut self.payload {
+            BlockPayload::Files(files) => {
+                self.content_revision = self.content_revision.wrapping_add(1);
+                Some(files)
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_edited_files(&self) -> Option<&crate::turn_diff::EditedFilesSummary> {
         match &self.payload {
             BlockPayload::EditedFiles(summary) => Some(summary),
@@ -1149,6 +1196,11 @@ impl ChatBlockItem {
             BlockPayload::SessionMessage(msg) => {
                 push_part(&msg.markdown);
             }
+            BlockPayload::Files(files) => {
+                for f in &files.files {
+                    push_part(&f.name);
+                }
+            }
             BlockPayload::Image(_)
             | BlockPayload::EditedFiles(_)
             | BlockPayload::ThematicBreak
@@ -1206,6 +1258,11 @@ impl ChatBlockItem {
             }
             BlockPayload::SubagentCard(card) => push_part(&card.title),
             BlockPayload::SessionMessage(msg) => push_part(&msg.markdown),
+            BlockPayload::Files(files) => {
+                for f in &files.files {
+                    push_part(&f.name);
+                }
+            }
             BlockPayload::Image(_)
             | BlockPayload::EditedFiles(_)
             | BlockPayload::ThematicBreak
@@ -1220,12 +1277,14 @@ pub struct PersistedComposerDraft {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<PersistedDraftImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PersistedDraftFile>,
 }
 
 impl PersistedComposerDraft {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.images.is_empty()
+        self.text.is_empty() && self.images.is_empty() && self.files.is_empty()
     }
 }
 
@@ -1238,6 +1297,17 @@ pub struct PersistedDraftImage {
     pub size: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedDraftFile {
+    pub path: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dir: bool,
+    /// Zero-based index among all `\u{FFFC}` attachment markers in `PersistedComposerDraft::text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_index: Option<usize>,
 }
 
 /// Persisted child subagent session stored inside the parent's [`PersistedChatSession`].
@@ -1955,6 +2025,16 @@ fn item_search_snippet(item: &ChatBlockItem, query_lower: &str) -> Option<String
         BlockPayload::SessionMessage(msg) => {
             if let Some(snippet) = snippet_from_text(&msg.markdown, query_lower) {
                 return Some(snippet);
+            }
+        }
+        BlockPayload::Files(files) => {
+            for f in &files.files {
+                if let Some(snippet) = snippet_from_text(&f.name, query_lower) {
+                    return Some(snippet);
+                }
+                if let Some(snippet) = snippet_from_text(&f.path, query_lower) {
+                    return Some(snippet);
+                }
             }
         }
         BlockPayload::Image(_)

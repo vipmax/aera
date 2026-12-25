@@ -14,7 +14,7 @@ enum InlineQuoteStyle {
 
 struct QuoteInputSnapshot {
     val: String,
-    imgs: Vec<crate::inline_image::InlineImage>,
+    attachments: Vec<crate::text_input::InlineAttachment>,
     len: usize,
     img_count: usize,
     explicit_lines: usize,
@@ -25,13 +25,13 @@ impl QuoteInputSnapshot {
     fn read(ent: &Entity<PromptInput>, cx: &App) -> Self {
         let inp = ent.read(cx);
         let val = inp.value().to_string();
-        let imgs = inp.images().to_vec();
+        let attachments = inp.attachments().to_vec();
         let len = val.len();
         let img_count = val.matches(INLINE_IMAGE_MARKER).count();
         let explicit_lines = val.matches('\n').count() + 1;
         Self {
             val,
-            imgs,
+            attachments,
             len,
             img_count,
             explicit_lines,
@@ -65,7 +65,9 @@ impl ChatView {
             last_content_rev = content_rev;
             let snap = QuoteInputSnapshot::read(&ent, cx);
             let synced = (content_changed || zoom_changed)
-                && peer.update(cx, |p, cx| p.sync_from_peer(&snap.val, &snap.imgs, cx));
+                && peer.update(cx, |p, cx| {
+                    p.sync_from_peer_attachments(&snap.val, &snap.attachments, cx)
+                });
             let mut size_changed = snap.zoom_rev != last_zoom_rev;
             last_zoom_rev = snap.zoom_rev;
 
@@ -638,10 +640,19 @@ impl ChatView {
             .flex_row()
             .items_stretch()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
+            .on_drop({
+                let input_for_drop = input_for_drop.clone();
+                move |paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    input_for_drop.update(cx, |inp, cx| {
+                        inp.insert_external_paths(paths, window, cx);
+                    });
+                }
+            })
+            .on_drop(move |dragged: &aera_ui::DraggedFileEntry, window, cx| {
                 cx.stop_propagation();
                 input_for_drop.update(cx, |inp, cx| {
-                    inp.insert_image_paths(paths, window, cx);
+                    inp.insert_dragged_file(dragged, window, cx);
                 });
             })
             .when(capture_mb_clear, |d| {
@@ -794,10 +805,19 @@ impl ChatView {
                 .flex_row()
                 .gap(px(10.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
+                .on_drop({
+                    let input_for_drop = input_for_drop.clone();
+                    move |paths: &gpui::ExternalPaths, window, cx| {
+                        cx.stop_propagation();
+                        input_for_drop.update(cx, |inp, cx| {
+                            inp.insert_external_paths(paths, window, cx);
+                        });
+                    }
+                })
+                .on_drop(move |dragged: &aera_ui::DraggedFileEntry, window, cx| {
                     cx.stop_propagation();
                     input_for_drop.update(cx, |inp, cx| {
-                        inp.insert_image_paths(paths, window, cx);
+                        inp.insert_dragged_file(dragged, window, cx);
                     });
                 })
                 .capture_action(move |_: &ClearSelection, window, cx| {
@@ -1546,7 +1566,7 @@ impl ChatView {
             .sort_by_key(|&i| self.inline_quote_sort_key(&self.queue.inline_quote_drafts[i]));
 
         let mut text_blocks: Vec<String> = Vec::new();
-        let mut images: Vec<InlineImage> = Vec::new();
+        let mut attachments: Vec<crate::text_input::InlineAttachment> = Vec::new();
 
         for i in ordered_indices {
             let draft = &self.queue.inline_quote_drafts[i];
@@ -1561,7 +1581,12 @@ impl ChatView {
             for part in draft_parts {
                 match part {
                     PromptPart::Text(t) => draft_text_parts.push(t),
-                    PromptPart::Image(img) => images.push(img),
+                    PromptPart::Image(img) => {
+                        attachments.push(crate::text_input::InlineAttachment::Image(img));
+                    }
+                    PromptPart::File(file) => {
+                        attachments.push(crate::text_input::InlineAttachment::File(file));
+                    }
                 }
             }
             let joined_user_text = draft_text_parts.join(
@@ -1632,11 +1657,14 @@ impl ChatView {
             }
         }
 
-        if text_blocks.is_empty() && images.is_empty() {
+        if text_blocks.is_empty() && attachments.is_empty() {
             return (Vec::new(), Vec::new());
         }
 
-        if !images.is_empty() {
+        if attachments
+            .iter()
+            .any(|a| matches!(a, crate::text_input::InlineAttachment::Image(_)))
+        {
             let inline_cache = Rc::clone(&self.render_cache.inline_images);
             let draft_inputs: Vec<_> = self
                 .queue
@@ -1685,8 +1713,15 @@ impl ChatView {
 ",
             )));
         }
-        for img in images {
-            parts.push(PromptPart::Image(img));
+        for att in attachments {
+            match att {
+                crate::text_input::InlineAttachment::Image(img) => {
+                    parts.push(PromptPart::Image(img));
+                }
+                crate::text_input::InlineAttachment::File(file) => {
+                    parts.push(PromptPart::File(file));
+                }
+            }
         }
         (parts, affected_item_ids)
     }

@@ -5,6 +5,9 @@ use std::rc::Rc;
 use gpui::{HighlightStyle, StyledText, pulsating_between};
 
 use crate::aura::{AURA_BREATHE_DURATION_MS, synced_pulse_element};
+use crate::inline_file::{
+    InlineFile, disambiguated_file_labels, file_to_acp_content_block, render_file_pill,
+};
 use crate::inline_image::{compute_inline_zoom_bounds, sanitized_inline_zoom};
 use crate::markdown::{
     ParsedBlockKind, parse_markdown_inline_with_links_streaming_themed, split_user_markdown_blocks,
@@ -29,6 +32,29 @@ pub(crate) enum QueuedPreviewBlock {
         height: u16,
         zoom: f32,
     },
+    Files(Vec<InlineFile>),
+}
+
+fn parts_to_acp_blocks(
+    parts: Vec<PromptPart>,
+    supports_embedded_context: bool,
+) -> Vec<ContentBlock> {
+    parts
+        .into_iter()
+        .map(|part| match part {
+            PromptPart::Text(text) => ContentBlock::Text(TextContent::new(text)),
+            PromptPart::Image(img) => ContentBlock::Image(ImageContent::new(
+                crate::model::encode_base64(&img.bytes),
+                img.mime_type.to_string(),
+            )),
+            PromptPart::File(file) => file_to_acp_content_block(
+                &file.path,
+                file.name.as_ref(),
+                file.is_dir,
+                supports_embedded_context,
+            ),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +206,13 @@ fn build_queued_preview_cache(input: &PromptInput, theme: &ChatTheme) -> QueuedP
                     height: img.height,
                     zoom: img.zoom,
                 });
+            }
+            PromptPart::File(file) => {
+                if let Some(QueuedPreviewBlock::Files(prev)) = blocks.last_mut() {
+                    prev.push(file);
+                } else {
+                    blocks.push(QueuedPreviewBlock::Files(vec![file]));
+                }
             }
         }
     }
@@ -403,16 +436,11 @@ impl ChatView {
         let turn_id = self.model.active_streaming_turn_id().unwrap_or(0);
         let sid = self.model.session_id.clone();
         if let Some(tx) = self.acp.cmd_tx.clone() {
-            let blocks: Vec<ContentBlock> = parts
-                .into_iter()
-                .map(|part| match part {
-                    PromptPart::Text(text) => ContentBlock::Text(TextContent::new(text)),
-                    PromptPart::Image(img) => ContentBlock::Image(ImageContent::new(
-                        crate::model::encode_base64(&img.bytes),
-                        img.mime_type.to_string(),
-                    )),
-                })
-                .collect();
+            let supports_embedded_context = self.acp.supports_embedded_context;
+            let needs_bg_file_read = supports_embedded_context
+                && parts
+                    .iter()
+                    .any(|part| matches!(part, PromptPart::File(f) if !f.is_dir));
             let backend_opt = self.turn_diff.backend.clone();
             let dir_opt = backend_opt.as_ref().and_then(|b| {
                 self.turn_diff
@@ -429,14 +457,15 @@ impl ChatView {
                 self.turn_diff.active_snapshot = None;
                 let dir_bg = dir.clone();
                 self.acp.active_prompt_task = Some(cx.spawn(async move |this, cx| {
-                    let (snapshot, cp_value) = cx
+                    let (snapshot, cp_value, blocks) = cx
                         .background_executor()
                         .spawn(async move {
                             let snap = backend.capture_snapshot(&dir_bg);
                             let cp = snap
                                 .as_ref()
                                 .and_then(|s| backend.snapshot_to_checkpoint(s));
-                            (snap, cp)
+                            let blocks = parts_to_acp_blocks(parts, supports_embedded_context);
+                            (snap, cp, blocks)
                         })
                         .await;
                     let _ = this.update(cx, |view, cx| {
@@ -467,8 +496,29 @@ impl ChatView {
                         }
                     });
                 }));
-            } else if tx.try_send(AcpCommand::SendPrompt(blocks)).is_err() {
-                self.handle_failed_prompt_send(Some(turn_id), cx);
+            } else if needs_bg_file_read {
+                self.acp.active_prompt_task = Some(cx.spawn(async move |this, cx| {
+                    let blocks = cx
+                        .background_executor()
+                        .spawn(async move { parts_to_acp_blocks(parts, supports_embedded_context) })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.acp.active_prompt_task = None;
+                        if !view.model.is_streaming
+                            || view.model.active_streaming_turn_id() != Some(turn_id)
+                        {
+                            return;
+                        }
+                        if tx.try_send(AcpCommand::SendPrompt(blocks)).is_err() {
+                            view.handle_failed_prompt_send(Some(turn_id), cx);
+                        }
+                    });
+                }));
+            } else {
+                let blocks = parts_to_acp_blocks(parts, supports_embedded_context);
+                if tx.try_send(AcpCommand::SendPrompt(blocks)).is_err() {
+                    self.handle_failed_prompt_send(Some(turn_id), cx);
+                }
             }
         } else {
             let text_summary: String = parts
@@ -476,6 +526,7 @@ impl ChatView {
                 .map(|p| match p {
                     PromptPart::Text(t) => t,
                     PromptPart::Image(_) => "[image]".to_string(),
+                    PromptPart::File(f) => format!("[file: {}]", f.name),
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -1217,6 +1268,78 @@ impl ChatView {
                                                                 disp_h,
                                                             )
                                                             .into_any_element()
+                                                        }
+                                                        QueuedPreviewBlock::Files(files) => {
+                                                            let labels: Option<Vec<SharedString>> =
+                                                                if files.len() > 1 {
+                                                                    let pairs: Vec<(
+                                                                        &std::path::Path,
+                                                                        &str,
+                                                                    )> = files
+                                                                        .iter()
+                                                                        .map(|f| {
+                                                                            (
+                                                                                f.path.as_ref(),
+                                                                                f.name.as_ref(),
+                                                                            )
+                                                                        })
+                                                                        .collect();
+                                                                    Some(disambiguated_file_labels(
+                                                                        &pairs,
+                                                                    ))
+                                                                } else {
+                                                                    None
+                                                                };
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .gap(px(5.))
+                                                                .children(
+                                                                    files.iter().enumerate().map(
+                                                                        |(ix, f)| {
+                                                                            let label = labels
+                                                                                .as_ref()
+                                                                                .and_then(|ls| {
+                                                                                    ls.get(ix)
+                                                                                })
+                                                                                .cloned()
+                                                                                .unwrap_or_else(
+                                                                                    || {
+                                                                                        f.name
+                                                                                            .clone()
+                                                                                    },
+                                                                                );
+                                                                            let tip: SharedString =
+                                                                                f.path
+                                                                                    .to_string_lossy()
+                                                                                    .into_owned()
+                                                                                    .into();
+                                                                            render_file_pill(
+                                                                                (
+                                                                                    "queued-file",
+                                                                                    item_id
+                                                                                        .wrapping_mul(
+                                                                                            1024,
+                                                                                        )
+                                                                                        .wrapping_add(
+                                                                                            ix as u64,
+                                                                                        ),
+                                                                                ),
+                                                                                label,
+                                                                                f.name.as_ref(),
+                                                                                f.is_dir,
+                                                                                tip,
+                                                                                false,
+                                                                                t,
+                                                                                None,
+                                                                            )
+                                                                            .into_any_element()
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .into_any_element()
                                                         }
                                                     })
                                                     .collect();

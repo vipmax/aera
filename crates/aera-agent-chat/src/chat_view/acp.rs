@@ -28,6 +28,7 @@ impl ChatView {
                     disconnect_error: None,
                     is_acp: true,
                     is_connecting: true,
+                    supports_embedded_context: false,
                     connecting_tick: 0,
                     last_seq: initial_seq,
                     reconnecting_attempt: None,
@@ -59,6 +60,7 @@ impl ChatView {
         self.acp.cmd_tx = Some(cmd_tx);
         self.acp.disconnect_error = None;
         self.acp.is_connecting = true;
+        self.acp.supports_embedded_context = false;
         self.acp.connecting_tick = 0;
         self.acp.reconnecting_attempt = None;
         self.acp.last_seq = self
@@ -438,8 +440,10 @@ impl ChatView {
                 session_id,
                 agent_name,
                 config_options,
+                supports_embedded_context,
             } => {
                 self.acp.is_connecting = false;
+                self.acp.supports_embedded_context = supports_embedded_context;
                 self.acp.reconnecting_attempt = None;
                 self.acp.auth = None;
                 self.acp.disconnect_error = None;
@@ -596,7 +600,7 @@ impl ChatView {
                             .filter_map(|item| item.as_image()?.image.as_ref().map(|img| img.id()))
                             .collect();
                         for queued in &self.queue.queued_prompts {
-                            for img in queued.input.read(cx).images() {
+                            for img in queued.input.read(cx).image_iter() {
                                 active_image_ids.insert(img.gpui_image.id());
                             }
                         }

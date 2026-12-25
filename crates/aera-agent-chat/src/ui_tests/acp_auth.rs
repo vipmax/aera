@@ -189,6 +189,7 @@ fn test_acp_auth_empty_state_flow_url_copy_cancel_error_and_connect(cx: &mut Tes
                     session_id: SessionId::new("sess-after-auth"),
                     agent_name: Some("Google Antigravity".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );
@@ -303,6 +304,7 @@ fn test_acp_auth_top_banner_queues_and_dispatches_after_login(cx: &mut TestAppCo
                     session_id: SessionId::new("prev-sess"),
                     agent_name: Some("Google Antigravity".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );
@@ -469,6 +471,7 @@ fn test_acp_connected_with_different_session_id_isolates_and_clears_previous_ses
                     session_id: new_sid,
                     agent_name: Some("Agent".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );
@@ -627,6 +630,7 @@ fn test_acp_disconnected_submit_enqueues_and_reconnects_then_dispatches(cx: &mut
                     session_id: SessionId::new("reconnected-sess"),
                     agent_name: Some("Google Antigravity".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );
@@ -957,6 +961,7 @@ fn test_acp_resume_session_load_error_populates_banner_without_mutating_items(
                     session_id: SessionId::new("saved-sess"),
                     agent_name: Some("Agent".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );
@@ -1107,6 +1112,7 @@ fn test_remote_delta_attach_mid_turn_continues_existing_tool_group_and_streaming
         session_id: SessionId::new("rsess-1"),
         agent_name: Some("Antigravity ACP Server".to_string()),
         config_options: Vec::new(),
+        supports_embedded_context: false,
     });
     let _ = event_tx.try_send(AcpEvent::StreamingChanged(true));
     cx.run_until_parked();

@@ -3,18 +3,7 @@ use gpui::ScrollStrategy;
 use super::*;
 use crate::file_ops;
 use crate::files::VisibleFilesSnapshot;
-
-/// Payload carried while dragging a file or folder row inside the Files tree.
-/// Uses `Arc<Path>` so initiating or cloning drags incurs zero path heap allocations
-/// and fits within a single 64-byte L1 cache line.
-#[derive(Clone, Debug)]
-pub(super) struct DraggedFileEntry {
-    pub(super) full_path: Arc<Path>,
-    pub(super) name: gpui::SharedString,
-    pub(super) is_dir: bool,
-}
-
-const _: () = assert!(std::mem::size_of::<DraggedFileEntry>() <= 64);
+pub(super) use aera_ui::DraggedFileEntry;
 
 /// Floating drag preview chip rendered under the cursor during a Files tree drag.
 struct DraggedFilePreview {

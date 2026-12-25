@@ -898,6 +898,7 @@ async fn drive_remote_acp(
     let mut has_explicit_agent_name = false;
     let mut cached_agent_name: Option<String> = Some(agent_id.clone());
     let mut cached_config_options: Vec<SessionConfigOption> = Vec::new();
+    let mut cached_supports_embedded_context = false;
     let mut detached = false;
 
     loop {
@@ -919,6 +920,7 @@ async fn drive_remote_acp(
                                             acp_session_id: wire_acp_sid,
                                             agent_name,
                                             config_options,
+                                            supports_embedded_context,
                                         } => {
                                             let converted = convert_remote_config_options(config_options);
                                             if agent_name.is_some() {
@@ -926,6 +928,7 @@ async fn drive_remote_acp(
                                                 has_explicit_agent_name = true;
                                             }
                                             cached_config_options.clone_from(&converted);
+                                            cached_supports_embedded_context = supports_embedded_context;
                                             if !wire_acp_sid.is_empty() {
                                                 let _ = event_tx
                                                     .send(AcpEvent::RootSessionAlias(acp_session_id(
@@ -939,6 +942,7 @@ async fn drive_remote_acp(
                                                     session_id: acp_session_id(remote_session_id.clone()),
                                                     agent_name,
                                                     config_options: converted,
+                                                    supports_embedded_context,
                                                 })
                                                 .await;
                                         }
@@ -1187,6 +1191,8 @@ async fn drive_remote_acp(
                                             session_id: acp_session_id(remote_session_id.clone()),
                                             agent_name: cached_agent_name.clone(),
                                             config_options: cached_config_options.clone(),
+                                            supports_embedded_context:
+                                                cached_supports_embedded_context,
                                         })
                                         .await;
                                 }

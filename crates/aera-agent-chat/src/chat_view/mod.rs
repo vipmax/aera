@@ -40,8 +40,8 @@ use crate::image_viewer::{
     ImageViewerClosed, ImageViewerItem, ImageViewerModal, OpenImageViewerRequested,
 };
 use crate::inline_image::{
-    BoundedInlineImageCache, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, InlineImage,
-    ZoomPillTimer, fit_inline_image_size, step_inline_zoom,
+    BoundedInlineImageCache, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER, ZoomPillTimer,
+    fit_inline_image_size, step_inline_zoom,
 };
 use crate::markdown::MarkdownLink;
 use crate::model::{AuthorRole, BlockKind, ChatSessionModel, ListOp, ToolBadge};
@@ -713,6 +713,7 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) disconnect_error: Option<String>,
     pub(crate) is_acp: bool,
     pub(crate) is_connecting: bool,
+    pub(crate) supports_embedded_context: bool,
     pub(crate) connecting_tick: u8,
     pub(crate) last_seq: u64,
     pub(crate) reconnecting_attempt: Option<u8>,
@@ -867,6 +868,18 @@ impl ChatView {
     }
     pub fn input_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
         self.input_state.focus_handle(cx)
+    }
+
+    /// Focuses the prompt input and opens the native OS file/directory picker to attach files.
+    pub fn prompt_attach_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_subagent() {
+            return;
+        }
+        let focus = self.input_state.focus_handle(cx);
+        window.focus(&focus, cx);
+        self.input_state.update(cx, |input, cx| {
+            input.prompt_for_files(window, cx);
+        });
     }
 
     pub fn with_titlebar(mut self, show: bool) -> Self {
@@ -2120,7 +2133,17 @@ impl Render for ChatView {
                         return;
                     }
                     this.input_state.update(cx, |input, cx| {
-                        input.insert_image_paths(paths, window, cx);
+                        input.insert_external_paths(paths, window, cx);
+                    });
+                }),
+            )
+            .on_drop(
+                cx.listener(|this, dragged: &aera_ui::DraggedFileEntry, window, cx| {
+                    if this.is_subagent() {
+                        return;
+                    }
+                    this.input_state.update(cx, |input, cx| {
+                        input.insert_dragged_file(dragged, window, cx);
                     });
                 }),
             )

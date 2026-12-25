@@ -837,6 +837,57 @@ impl ChatView {
             .into_any_element()
     }
 
+    pub(super) fn render_files_block(&self, item: &ChatBlockItem) -> AnyElement {
+        let Some(files_blk) = item.as_files() else {
+            return div().into_any_element();
+        };
+        if files_blk.files.is_empty() {
+            return div().into_any_element();
+        }
+        let labels: Option<Vec<SharedString>> = if files_blk.files.len() > 1 {
+            let pairs: Vec<(&std::path::Path, &str)> = files_blk
+                .files
+                .iter()
+                .map(|f| (std::path::Path::new(&f.path), f.name.as_str()))
+                .collect();
+            Some(crate::inline_file::disambiguated_file_labels(&pairs))
+        } else {
+            None
+        };
+        let item_id = item.id;
+        let t = &self.theme;
+        div()
+            .id(("chat-files-row", item_id))
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.))
+            .children(files_blk.files.iter().enumerate().map(|(ix, file)| {
+                let label: SharedString = labels
+                    .as_ref()
+                    .and_then(|ls| ls.get(ix))
+                    .cloned()
+                    .unwrap_or_else(|| file.name.clone().into());
+                let tip: SharedString = file.path.clone().into();
+                crate::inline_file::render_file_pill(
+                    (
+                        "chat-file-pill",
+                        item_id.wrapping_mul(1024).wrapping_add(ix as u64),
+                    ),
+                    label,
+                    &file.name,
+                    file.is_dir,
+                    tip,
+                    false,
+                    t,
+                    None,
+                )
+                .into_any_element()
+            }))
+            .into_any_element()
+    }
+
     pub(super) fn render_image_block(
         &self,
         item: &ChatBlockItem,

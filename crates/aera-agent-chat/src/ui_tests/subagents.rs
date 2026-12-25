@@ -667,6 +667,7 @@ fn subagent_model_persists_and_session_load_replay_does_not_duplicate_child_mess
                     session_id: SessionId::new("root_1"),
                     agent_name: Some("Codex".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );
@@ -1032,6 +1033,7 @@ fn subagent_streaming_hotpath_escape_session_reset_and_remote_alias(cx: &mut Tes
                     session_id: SessionId::new("rsess-new-2"),
                     agent_name: Some("Claude".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );

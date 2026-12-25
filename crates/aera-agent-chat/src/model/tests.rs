@@ -2929,3 +2929,66 @@ fn acp_reducer_handles_image_uri_blob_resource_and_image_resource_link() {
     assert_eq!(model.items[3].kind(), BlockKind::Text);
     assert_eq!(model.items[3].markdown(), "done");
 }
+
+#[test]
+fn user_message_chunk_files_merge_and_survive_replay_snapshot() {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, EmbeddedResource, EmbeddedResourceResource, ResourceLink,
+        SessionId, SessionNotification, SessionUpdate, TextContent, TextResourceContents,
+    };
+
+    let sid = SessionId::new("s-files");
+    let mut model = ChatSessionModel::default();
+
+    let res = EmbeddedResource::new(EmbeddedResourceResource::TextResourceContents(
+        TextResourceContents::new("fn a() {}", "file:///repo/a.rs"),
+    ));
+    let link = ResourceLink::new("b.rs", "file:///repo/b.rs");
+
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Resource(res))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::ResourceLink(link))),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "please explain",
+        )))),
+    ));
+
+    assert_eq!(model.items.len(), 2);
+    assert_eq!(model.items[0].kind(), BlockKind::Files);
+    let files = model.items[0].as_files().expect("merged files block");
+    assert_eq!(files.files.len(), 2);
+    assert_eq!(files.files[0].name, "a.rs");
+    assert_eq!(files.files[1].name, "b.rs");
+    assert_eq!(model.items[1].kind(), BlockKind::Text);
+    assert_eq!(model.items[1].markdown(), "please explain");
+
+    // Snapshot and replay when agent only echoes text (omitting Resource blocks):
+    let saved = model.user_images_snapshot();
+    model.clear_for_replay();
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "please explain",
+        )))),
+    ));
+    assert_eq!(model.items.len(), 1);
+    model.restore_user_images(&saved);
+    assert_eq!(model.items.len(), 2);
+    assert_eq!(model.items[0].kind(), BlockKind::Files);
+    assert_eq!(
+        model.items[0]
+            .as_files()
+            .expect("restored files")
+            .files
+            .len(),
+        2
+    );
+    assert_eq!(model.items[1].markdown(), "please explain");
+}

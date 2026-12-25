@@ -79,7 +79,7 @@ impl ChatView {
             }
         }
         for queued in &self.queue.queued_prompts {
-            for img in queued.input.read(cx).images() {
+            for img in queued.input.read(cx).image_iter() {
                 protected.insert(img.gpui_image.id());
             }
         }

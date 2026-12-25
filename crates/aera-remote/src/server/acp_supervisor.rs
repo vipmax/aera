@@ -787,6 +787,10 @@ async fn drive_supervised_connection(
     }
 
     let supports_load = init_resp.agent_capabilities.load_session;
+    let supports_embedded_context = init_resp
+        .agent_capabilities
+        .prompt_capabilities
+        .embedded_context;
     let advertised_methods = convert_auth_methods(&init_resp.auth_methods);
     let sys_caps = init_resp
         .agent_capabilities
@@ -919,6 +923,7 @@ async fn drive_supervised_connection(
             acp_session_id: acp_session_id.0.to_string(),
             agent_name,
             config_options,
+            supports_embedded_context,
         },
     );
 

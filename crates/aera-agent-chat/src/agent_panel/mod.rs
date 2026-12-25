@@ -878,6 +878,7 @@ impl AgentPanel {
         let bounds_for_click = Rc::clone(&self.selector_bounds);
         let chat_for_menu = root_chat.clone();
         let chat_for_bell = root_chat.clone();
+        let chat_for_attach = root_chat.clone();
         let chat_for_action = root_chat.clone();
         let panel_for_new = self.self_handle.clone();
 
@@ -986,6 +987,32 @@ impl AgentPanel {
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 chat_for_bell.update(cx, super::chat_view::ChatView::toggle_notifications);
+            });
+
+        let attach_btn = div()
+            .id(("header-attach-btn", id))
+            .w(header_btn_w)
+            .h(header_btn_h)
+            .rounded(aera_ui::rem_px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.bg(hover_bg))
+            .tooltip(|_, cx| HeaderTooltip::new("Attach Files", cx))
+            .child(
+                svg()
+                    .data(crate::inline_file::PAPERCLIP_SVG)
+                    .size(aera_ui::icon_px(13.))
+                    .flex_shrink_0()
+                    .text_color(icon_color.opacity(0.85)),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                chat_for_attach.update(cx, |chat, cx| {
+                    chat.prompt_attach_files(window, cx);
+                });
             });
 
         let send_or_stop = if is_streaming {
@@ -1100,6 +1127,7 @@ impl AgentPanel {
                 .when_some(model_selector, gpui::ParentElement::child)
                 .child(context_ring)
                 .child(bell_btn)
+                .child(attach_btn)
                 .when_some(send_or_stop, gpui::ParentElement::child)
                 .child(new_session_btn)
                 .into_any_element(),

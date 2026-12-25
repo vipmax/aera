@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 gpui = { workspace = true }
+aera-file-icons = { workspace = true }
 aera-mermaid = { workspace = true }
 aera-multibuffer = { workspace = true }
 aera-syntax = { workspace = true }

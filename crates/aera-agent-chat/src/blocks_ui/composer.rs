@@ -113,7 +113,16 @@ impl ChatView {
                 cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
                     cx.stop_propagation();
                     input.update(cx, |inp, cx| {
-                        inp.insert_image_paths(paths, window, cx);
+                        inp.insert_external_paths(paths, window, cx);
+                    });
+                })
+            })
+            .on_drop({
+                let input = input.clone();
+                cx.listener(move |_, dragged: &aera_ui::DraggedFileEntry, window, cx| {
+                    cx.stop_propagation();
+                    input.update(cx, |inp, cx| {
+                        inp.insert_dragged_file(dragged, window, cx);
                     });
                 })
             })
@@ -304,9 +313,20 @@ impl ChatView {
                                 cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
                                     cx.stop_propagation();
                                     input.update(cx, |inp, cx| {
-                                        inp.insert_image_paths(paths, window, cx);
+                                        inp.insert_external_paths(paths, window, cx);
                                     });
                                 })
+                            })
+                            .on_drop({
+                                let input = composer_input.clone();
+                                cx.listener(
+                                    move |_, dragged: &aera_ui::DraggedFileEntry, window, cx| {
+                                        cx.stop_propagation();
+                                        input.update(cx, |inp, cx| {
+                                            inp.insert_dragged_file(dragged, window, cx);
+                                        });
+                                    },
+                                )
                             })
                             .capture_action(cx.listener(
                                 move |this, _: &ClearSelection, window, cx| {

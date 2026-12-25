@@ -725,6 +725,13 @@ impl ChatSessionModel {
                         }
                         images.push(item.clone());
                     }
+                } else if let Some(files) = item.as_files() {
+                    if !files.files.is_empty() {
+                        if first_image_pos.is_none() {
+                            first_image_pos = Some(pos);
+                        }
+                        images.push(item.clone());
+                    }
                 } else {
                     let trimmed = item.raw_text().trim();
                     if !trimmed.is_empty() {
@@ -775,10 +782,12 @@ impl ChatSessionModel {
                 continue;
             }
             let slice = &self.items[start..idx];
-            let has_images = slice.iter().any(|b| b.kind() == BlockKind::Image);
+            let has_images = slice
+                .iter()
+                .any(|b| matches!(b.kind(), BlockKind::Image | BlockKind::Files));
             let text_signature = slice
                 .iter()
-                .filter(|b| b.kind() != BlockKind::Image)
+                .filter(|b| !matches!(b.kind(), BlockKind::Image | BlockKind::Files))
                 .map(|b| b.raw_text().trim())
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -1326,7 +1335,7 @@ impl ChatSessionModel {
             if let Some(cp) = self.checkpoints.get(&turn_id).cloned() {
                 let text_signature = slice
                     .iter()
-                    .filter(|b| b.kind() != BlockKind::Image)
+                    .filter(|b| !matches!(b.kind(), BlockKind::Image | BlockKind::Files))
                     .map(|b| b.raw_text().trim())
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
@@ -1363,7 +1372,7 @@ impl ChatSessionModel {
             let has_cp = self.checkpoints.contains_key(&turn_id);
             let text_signature = slice
                 .iter()
-                .filter(|b| b.kind() != BlockKind::Image)
+                .filter(|b| !matches!(b.kind(), BlockKind::Image | BlockKind::Files))
                 .map(|b| b.raw_text().trim())
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -1732,7 +1741,12 @@ fn push_item_markdown_source(item: &ChatBlockItem, out: &mut String) {
 fn turn_text_signature(slice: &[ChatBlockItem]) -> String {
     slice
         .iter()
-        .filter(|b| !matches!(b.payload, BlockPayload::Image(_) | BlockPayload::Loading))
+        .filter(|b| {
+            !matches!(
+                b.payload,
+                BlockPayload::Image(_) | BlockPayload::Files(_) | BlockPayload::Loading
+            )
+        })
         .map(|b| b.raw_text().trim())
         .filter(|s| !s.is_empty())
         .take(4)

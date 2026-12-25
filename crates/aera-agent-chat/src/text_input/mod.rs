@@ -4,8 +4,9 @@ mod element;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -35,8 +36,11 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use self::element::{ImageSegmentLayout, Segment, TextSegmentElement};
+use self::element::{AttachmentSegmentLayout, Segment, TextSegmentElement};
 use crate::image_viewer::ImageViewerItem;
+use crate::inline_file::{
+    InlineFile, disambiguated_file_labels, display_name_for_path, render_file_pill,
+};
 use crate::inline_image::{
     BoundedInlineImageCache, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER,
     INLINE_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_DIM, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE,
@@ -47,15 +51,52 @@ use crate::inline_image::{
     normalize_inline_image, persisted_inline_zoom, render_inline_image_zoom_pill,
     sanitized_inline_zoom, step_inline_zoom,
 };
-use crate::model::{PersistedComposerDraft, PersistedDraftImage, PersistedImage, decode_base64};
+use crate::model::{
+    PersistedComposerDraft, PersistedDraftFile, PersistedDraftImage, PersistedImage, decode_base64,
+};
 use crate::theme::ChatTheme;
 
 actions!(prompt_input, [PastePlainText]);
 
 #[derive(Clone, Debug)]
+pub enum InlineAttachment {
+    Image(InlineImage),
+    File(InlineFile),
+}
+
+const _: () = assert!(std::mem::size_of::<InlineAttachment>() <= 64);
+
+impl InlineAttachment {
+    #[inline]
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::Image(img) => img.id,
+            Self::File(file) => file.id,
+        }
+    }
+
+    #[inline]
+    pub const fn as_image(&self) -> Option<&InlineImage> {
+        match self {
+            Self::Image(img) => Some(img),
+            Self::File(_) => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_file(&self) -> Option<&InlineFile> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Image(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum PromptPart {
     Text(String),
     Image(InlineImage),
+    File(InlineFile),
 }
 
 #[derive(Clone, Debug)]
@@ -81,15 +122,15 @@ pub fn bind_keys(cx: &mut App) {
 
 pub struct PromptInput {
     pub(super) focus_handle: FocusHandle,
-    pub(super) core: TextEditCore<Vec<InlineImage>>,
-    images: Vec<InlineImage>,
+    pub(super) core: TextEditCore<Vec<InlineAttachment>>,
+    attachments: Vec<InlineAttachment>,
     image_cache: Rc<RefCell<BoundedInlineImageCache>>,
     pub(super) segment_layouts: Vec<TextSegmentLayout>,
-    image_layouts: Vec<ImageSegmentLayout>,
+    attachment_layouts: Vec<AttachmentSegmentLayout>,
     segment_caches: Vec<TextSegmentLayoutCache>,
     zoom_pill: ZoomPillTimer,
     pub(super) blink: CaretBlinkState,
-    next_image_id: u64,
+    next_attachment_id: u64,
     layout_revision: u64,
     zoom_revision: u64,
     /// Inner text-column width captured during prepaint (`0.0` until first prepaint).
@@ -106,7 +147,7 @@ impl std::fmt::Debug for PromptInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PromptInput")
             .field("content_len", &self.core.content.len())
-            .field("images", &self.images.len())
+            .field("attachments", &self.attachments.len())
             .field("selected_range", &self.core.selected_range)
             .finish_non_exhaustive()
     }
@@ -130,14 +171,14 @@ impl PromptInput {
         Self {
             focus_handle: cx.focus_handle(),
             core: TextEditCore::new(placeholder),
-            images: Vec::new(),
+            attachments: Vec::new(),
             image_cache: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
             segment_layouts: Vec::new(),
-            image_layouts: Vec::new(),
+            attachment_layouts: Vec::new(),
             segment_caches: Vec::new(),
             zoom_pill: ZoomPillTimer::default(),
             blink: CaretBlinkState::default(),
-            next_image_id: 1,
+            next_attachment_id: 1,
             layout_revision: 0,
             zoom_revision: 0,
             content_width: 0.0,
@@ -206,7 +247,7 @@ impl PromptInput {
     #[inline]
     #[must_use]
     pub fn has_draft_content(&self) -> bool {
-        !self.core.content.is_empty() || !self.images.is_empty()
+        !self.core.content.is_empty() || !self.attachments.is_empty()
     }
 
     #[must_use]
@@ -214,23 +255,36 @@ impl PromptInput {
         if !self.has_draft_content() {
             return None;
         }
-        let images = self
-            .images
-            .iter()
-            .map(|img| PersistedDraftImage {
-                image: Some(Arc::clone(&img.gpui_image)),
-                data: PersistedImage {
-                    data: String::new(),
-                    mime_type: img.mime_type.to_string(),
-                    hash: None,
-                },
-                size: Some((u32::from(img.width), u32::from(img.height))),
-                zoom: persisted_inline_zoom(img.zoom),
-            })
-            .collect();
+        let mut images = Vec::new();
+        let mut files = Vec::new();
+        for (marker_ix, att) in self.attachments.iter().enumerate() {
+            match att {
+                InlineAttachment::Image(img) => {
+                    images.push(PersistedDraftImage {
+                        image: Some(Arc::clone(&img.gpui_image)),
+                        data: PersistedImage {
+                            data: String::new(),
+                            mime_type: img.mime_type.to_string(),
+                            hash: None,
+                        },
+                        size: Some((u32::from(img.width), u32::from(img.height))),
+                        zoom: persisted_inline_zoom(img.zoom),
+                    });
+                }
+                InlineAttachment::File(file) => {
+                    files.push(PersistedDraftFile {
+                        path: file.path.to_string_lossy().into_owned(),
+                        name: file.name.to_string(),
+                        is_dir: file.is_dir,
+                        marker_index: Some(marker_ix),
+                    });
+                }
+            }
+        }
         Some(PersistedComposerDraft {
             text: self.core.content.to_string(),
             images,
+            files,
         })
     }
 
@@ -240,7 +294,7 @@ impl PromptInput {
         cx: &mut Context<Self>,
     ) {
         let mut decoded_images: Vec<Option<InlineImage>> = Vec::with_capacity(draft.images.len());
-        let mut next_image_id = self.next_image_id;
+        let mut next_id = self.next_attachment_id;
         for persisted in &draft.images {
             let raw_bytes: Option<Vec<u8>> = persisted
                 .image
@@ -269,8 +323,8 @@ impl PromptInput {
                 .image
                 .clone()
                 .unwrap_or_else(|| Arc::new(Image::from_bytes(format, bytes.clone())));
-            let id = next_image_id;
-            next_image_id += 1;
+            let id = next_id;
+            next_id += 1;
             decoded_images.push(Some(InlineImage {
                 id,
                 bytes: bytes.into(),
@@ -282,31 +336,80 @@ impl PromptInput {
             }));
         }
 
-        let mut final_images = Vec::with_capacity(decoded_images.len());
+        let mut files_by_marker: HashMap<usize, InlineFile> = HashMap::new();
+        let mut unindexed_files: Vec<InlineFile> = Vec::new();
+        for f in &draft.files {
+            if f.path.is_empty() {
+                continue;
+            }
+            let id = next_id;
+            next_id += 1;
+            let path: Arc<Path> = Arc::from(Path::new(&f.path));
+            let name = if f.name.is_empty() {
+                display_name_for_path(&path)
+            } else {
+                SharedString::from(f.name.clone())
+            };
+            let inline_file = InlineFile {
+                id,
+                path,
+                name,
+                is_dir: f.is_dir,
+            };
+            if let Some(m_ix) = f.marker_index {
+                files_by_marker.insert(m_ix, inline_file);
+            } else {
+                unindexed_files.push(inline_file);
+            }
+        }
+
+        let mut final_attachments = Vec::with_capacity(decoded_images.len() + draft.files.len());
         let mut final_text = String::with_capacity(draft.text.len());
+        let mut marker_ix = 0usize;
         let mut img_ix = 0usize;
+        let mut unindexed_iter = unindexed_files.into_iter();
         for ch in draft.text.chars() {
             if ch == INLINE_IMAGE_MARKER {
-                if let Some(Some(img)) = decoded_images.get_mut(img_ix).map(Option::take) {
-                    final_images.push(img);
+                if let Some(file) = files_by_marker.remove(&marker_ix) {
+                    final_attachments.push(InlineAttachment::File(file));
+                    final_text.push(ch);
+                } else if img_ix < decoded_images.len() {
+                    if let Some(img) = decoded_images[img_ix].take() {
+                        final_attachments.push(InlineAttachment::Image(img));
+                        final_text.push(ch);
+                    }
+                    img_ix += 1;
+                } else if let Some(file) = unindexed_iter.next() {
+                    final_attachments.push(InlineAttachment::File(file));
                     final_text.push(ch);
                 }
-                img_ix += 1;
+                marker_ix += 1;
             } else {
                 final_text.push(ch);
             }
         }
-        // If any decoded images had no matching marker in `draft.text`, append them cleanly.
+        // If any decoded images or files had no matching marker in `draft.text`, append them cleanly.
         for maybe_img in decoded_images.into_iter().skip(img_ix).flatten() {
-            final_images.push(maybe_img);
+            final_attachments.push(InlineAttachment::Image(maybe_img));
+            final_text.push(INLINE_IMAGE_MARKER);
+        }
+        let mut remaining_indexed: Vec<(usize, InlineFile)> = files_by_marker.into_iter().collect();
+        remaining_indexed.sort_by_key(|(ix, _)| *ix);
+        for (_, file) in remaining_indexed {
+            final_attachments.push(InlineAttachment::File(file));
+            final_text.push(INLINE_IMAGE_MARKER);
+        }
+        for file in unindexed_iter {
+            final_attachments.push(InlineAttachment::File(file));
             final_text.push(INLINE_IMAGE_MARKER);
         }
 
-        self.next_image_id = next_image_id;
-        let has_custom_zoom = final_images
-            .iter()
-            .any(|img| (sanitized_inline_zoom(img.zoom) - 1.0).abs() >= 0.005);
-        self.images = final_images;
+        self.next_attachment_id = next_id;
+        let has_custom_zoom = final_attachments.iter().any(|att| {
+            att.as_image()
+                .is_some_and(|img| (sanitized_inline_zoom(img.zoom) - 1.0).abs() >= 0.005)
+        });
+        self.attachments = final_attachments;
         self.prune_unused_cached_images(cx);
         self.zoom_pill.clear();
         self.context_menu = None;
@@ -328,8 +431,9 @@ impl PromptInput {
 
     #[inline]
     pub fn image_zoom(&self, image_id: u64) -> f32 {
-        self.images
+        self.attachments
             .iter()
+            .filter_map(InlineAttachment::as_image)
             .find(|img| img.id == image_id)
             .map_or(1.0, |img| sanitized_inline_zoom(img.zoom))
     }
@@ -363,16 +467,20 @@ impl PromptInput {
         snap_threshold: f32,
         cx: &mut Context<Self>,
     ) {
-        let Some(ix) = self.images.iter().position(|img| img.id == image_id) else {
+        let Some(ix) = self
+            .attachments
+            .iter()
+            .position(|att| att.as_image().is_some_and(|img| img.id == image_id))
+        else {
             return;
         };
-        let (nat_w, nat_h) = (
-            u32::from(self.images[ix].width),
-            u32::from(self.images[ix].height),
-        );
-        let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
         let avail_w = self.avail_image_width();
-        let cur = sanitized_inline_zoom(self.images[ix].zoom);
+        let InlineAttachment::Image(img) = &mut self.attachments[ix] else {
+            return;
+        };
+        let (nat_w, nat_h) = (u32::from(img.width), u32::from(img.height));
+        let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
+        let cur = sanitized_inline_zoom(img.zoom);
         let next = step_inline_zoom(
             cur,
             factor,
@@ -386,7 +494,7 @@ impl PromptInput {
         if (next - cur).abs() < 0.001 {
             return;
         }
-        self.images[ix].zoom = sanitized_inline_zoom(next);
+        img.zoom = sanitized_inline_zoom(next);
         self.zoom_revision = self.zoom_revision.wrapping_add(1);
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.zoom_pill.flash(image_id, cx, |i| &mut i.zoom_pill);
@@ -395,7 +503,11 @@ impl PromptInput {
 
     pub fn reset_image_zoom(&mut self, image_id: u64, cx: &mut Context<Self>) {
         let mut removed_zoom = false;
-        if let Some(img) = self.images.iter_mut().find(|img| img.id == image_id) {
+        if let Some(InlineAttachment::Image(img)) = self
+            .attachments
+            .iter_mut()
+            .find(|att| att.as_image().is_some_and(|img| img.id == image_id))
+        {
             let cur = sanitized_inline_zoom(img.zoom);
             if (cur - 1.0).abs() >= 0.005 || !img.zoom.is_finite() {
                 img.zoom = 1.0;
@@ -412,22 +524,28 @@ impl PromptInput {
         }
     }
 
-    fn drain_images_in_range(&mut self, range: &Range<usize>, cx: &mut App) {
-        if self.images.is_empty() || range.is_empty() {
+    fn drain_attachments_in_range(&mut self, range: &Range<usize>, cx: &mut App) {
+        if self.attachments.is_empty() || range.is_empty() {
             return;
         }
-        let img_start = self.core.content[..range.start]
+        let att_start = self.core.content[..range.start]
             .matches(INLINE_IMAGE_MARKER)
             .count();
-        let removed_imgs = self.core.content[range.start..range.end]
+        let removed_count = self.core.content[range.start..range.end]
             .matches(INLINE_IMAGE_MARKER)
             .count();
-        if removed_imgs > 0 {
-            let end = (img_start + removed_imgs).min(self.images.len());
-            for removed in self.images.drain(img_start..end) {
-                self.zoom_pill.clear_for(removed.id);
+        if removed_count > 0 {
+            let end = (att_start + removed_count).min(self.attachments.len());
+            let mut removed_image = false;
+            for removed in self.attachments.drain(att_start..end) {
+                if let InlineAttachment::Image(img) = removed {
+                    self.zoom_pill.clear_for(img.id);
+                    removed_image = true;
+                }
             }
-            self.prune_unused_cached_images(cx);
+            if removed_image {
+                self.prune_unused_cached_images(cx);
+            }
         }
     }
 
@@ -435,8 +553,28 @@ impl PromptInput {
         &self.core.content
     }
 
-    pub fn images(&self) -> &[InlineImage] {
-        &self.images
+    pub fn attachments(&self) -> &[InlineAttachment] {
+        &self.attachments
+    }
+
+    pub fn image_iter(&self) -> impl Iterator<Item = &InlineImage> {
+        self.attachments
+            .iter()
+            .filter_map(InlineAttachment::as_image)
+    }
+
+    pub fn file_iter(&self) -> impl Iterator<Item = &InlineFile> {
+        self.attachments
+            .iter()
+            .filter_map(InlineAttachment::as_file)
+    }
+
+    pub fn images(&self) -> Vec<InlineImage> {
+        self.image_iter().cloned().collect()
+    }
+
+    pub fn files(&self) -> Vec<InlineFile> {
+        self.file_iter().cloned().collect()
     }
 
     pub fn sync_from_peer(
@@ -445,14 +583,37 @@ impl PromptInput {
         images: &[InlineImage],
         cx: &mut Context<Self>,
     ) -> bool {
+        let attachments: Vec<InlineAttachment> = images
+            .iter()
+            .cloned()
+            .map(InlineAttachment::Image)
+            .collect();
+        self.sync_from_peer_attachments(value, &attachments, cx)
+    }
+
+    pub fn sync_from_peer_attachments(
+        &mut self,
+        value: &str,
+        attachments: &[InlineAttachment],
+        cx: &mut Context<Self>,
+    ) -> bool {
         let same_text = self.core.content.as_ref() == value;
-        let same_images = self.images.len() == images.len()
-            && self.images.iter().zip(images.iter()).all(|(a, b)| {
-                a.id == b.id
-                    && (sanitized_inline_zoom(a.zoom) - sanitized_inline_zoom(b.zoom)).abs() < 0.001
-                    && (Arc::ptr_eq(&a.bytes, &b.bytes) || a.bytes == b.bytes)
-            });
-        if same_text && same_images {
+        let same_attachments = self.attachments.len() == attachments.len()
+            && self
+                .attachments
+                .iter()
+                .zip(attachments.iter())
+                .all(|(a, b)| match (a, b) {
+                    (InlineAttachment::Image(a), InlineAttachment::Image(b)) => {
+                        a.id == b.id
+                            && (sanitized_inline_zoom(a.zoom) - sanitized_inline_zoom(b.zoom)).abs()
+                                < 0.001
+                            && (Arc::ptr_eq(&a.bytes, &b.bytes) || a.bytes == b.bytes)
+                    }
+                    (InlineAttachment::File(a), InlineAttachment::File(b)) => a == b,
+                    _ => false,
+                });
+        if same_text && same_attachments {
             return false;
         }
         if !same_text {
@@ -470,18 +631,29 @@ impl PromptInput {
             self.core.marked_range = None;
             self.core.reset_cursor_blink();
         }
-        let zooms_changed = self.images.len() != images.len()
-            || self.images.iter().zip(images.iter()).any(|(a, b)| {
-                a.id != b.id
-                    || (sanitized_inline_zoom(a.zoom) - sanitized_inline_zoom(b.zoom)).abs()
-                        >= 0.001
-            });
-        self.images = images
+        let zooms_changed = self.attachments.len() != attachments.len()
+            || self
+                .attachments
+                .iter()
+                .zip(attachments.iter())
+                .any(|(a, b)| match (a, b) {
+                    (InlineAttachment::Image(a), InlineAttachment::Image(b)) => {
+                        a.id != b.id
+                            || (sanitized_inline_zoom(a.zoom) - sanitized_inline_zoom(b.zoom)).abs()
+                                >= 0.001
+                    }
+                    (InlineAttachment::File(_), InlineAttachment::File(_)) => false,
+                    _ => true,
+                });
+        self.attachments = attachments
             .iter()
             .cloned()
-            .map(|mut img| {
-                img.zoom = sanitized_inline_zoom(img.zoom);
-                img
+            .map(|att| match att {
+                InlineAttachment::Image(mut img) => {
+                    img.zoom = sanitized_inline_zoom(img.zoom);
+                    InlineAttachment::Image(img)
+                }
+                InlineAttachment::File(file) => InlineAttachment::File(file),
             })
             .collect();
         self.prune_unused_cached_images(cx);
@@ -520,12 +692,12 @@ impl PromptInput {
             return;
         }
         let range = self.core.selected_range.clone();
-        let images = &self.images;
+        let attachments = &self.attachments;
         self.core.push_undo_with(
-            TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, &clean),
-            || images.clone(),
+            TextEditCore::<Vec<InlineAttachment>>::is_typing_burst(&range, &clean),
+            || attachments.clone(),
         );
-        self.drain_images_in_range(&range, cx);
+        self.drain_attachments_in_range(&range, cx);
         self.core.apply_replace(range, &clean);
         self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
@@ -536,12 +708,21 @@ impl PromptInput {
         if self.image_cache.borrow().entry_count() == 0 {
             return;
         }
-        if self.images.is_empty() {
+        let has_any_image = self
+            .attachments
+            .iter()
+            .any(|att| matches!(att, InlineAttachment::Image(_)));
+        if !has_any_image {
             self.image_cache.borrow_mut().clear(Some(cx));
             return;
         }
         self.image_cache.borrow_mut().retain_where(
-            |id| self.images.iter().any(|img| img.gpui_image.id() == id),
+            |id| {
+                self.attachments
+                    .iter()
+                    .filter_map(InlineAttachment::as_image)
+                    .any(|img| img.gpui_image.id() == id)
+            },
             cx,
         );
     }
@@ -560,7 +741,7 @@ impl PromptInput {
     }
 
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.images.clear();
+        self.attachments.clear();
         self.prune_unused_cached_images(cx);
         self.zoom_pill.clear();
         self.context_menu = None;
@@ -570,27 +751,46 @@ impl PromptInput {
     }
 
     #[inline]
+    fn alloc_unique_id(attachments: &[InlineAttachment], next_id: &mut u64, candidate: u64) -> u64 {
+        if candidate == 0 || attachments.iter().any(|other| other.id() == candidate) {
+            while attachments.iter().any(|other| other.id() == *next_id) {
+                *next_id += 1;
+            }
+            let assigned = *next_id;
+            *next_id += 1;
+            assigned
+        } else {
+            if candidate >= *next_id {
+                *next_id = candidate + 1;
+            }
+            candidate
+        }
+    }
+
+    #[inline]
     fn push_unique_part_image(
-        images: &mut Vec<InlineImage>,
-        next_image_id: &mut u64,
+        attachments: &mut Vec<InlineAttachment>,
+        next_id: &mut u64,
         mut img: InlineImage,
     ) {
         img.zoom = sanitized_inline_zoom(img.zoom);
-        if img.id == 0 || images.iter().any(|other| other.id == img.id) {
-            while images.iter().any(|other| other.id == *next_image_id) {
-                *next_image_id += 1;
-            }
-            img.id = *next_image_id;
-            *next_image_id += 1;
-        } else if img.id >= *next_image_id {
-            *next_image_id = img.id + 1;
-        }
-        images.push(img);
+        img.id = Self::alloc_unique_id(attachments, next_id, img.id);
+        attachments.push(InlineAttachment::Image(img));
+    }
+
+    #[inline]
+    fn push_unique_part_file(
+        attachments: &mut Vec<InlineAttachment>,
+        next_id: &mut u64,
+        mut file: InlineFile,
+    ) {
+        file.id = Self::alloc_unique_id(attachments, next_id, file.id);
+        attachments.push(InlineAttachment::File(file));
     }
 
     pub fn set_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
-        let mut images = Vec::new();
-        let mut next_image_id = self.next_image_id;
+        let mut attachments = Vec::new();
+        let mut next_id = self.next_attachment_id;
         let next_content: SharedString = match parts.len() {
             0 => SharedString::default(),
             1 => match parts.into_iter().next() {
@@ -602,7 +802,11 @@ impl PromptInput {
                     }
                 }
                 Some(PromptPart::Image(img)) => {
-                    Self::push_unique_part_image(&mut images, &mut next_image_id, img);
+                    Self::push_unique_part_image(&mut attachments, &mut next_id, img);
+                    SharedString::new_static("\u{FFFC}")
+                }
+                Some(PromptPart::File(file)) => {
+                    Self::push_unique_part_file(&mut attachments, &mut next_id, file);
                     SharedString::new_static("\u{FFFC}")
                 }
                 None => SharedString::default(),
@@ -612,7 +816,9 @@ impl PromptInput {
                     .iter()
                     .map(|p| match p {
                         PromptPart::Text(t) => t.len() + 1,
-                        PromptPart::Image(_) => INLINE_IMAGE_MARKER.len_utf8(),
+                        PromptPart::Image(_) | PromptPart::File(_) => {
+                            INLINE_IMAGE_MARKER.len_utf8()
+                        }
                     })
                     .sum();
                 let mut buf = String::with_capacity(cap);
@@ -629,7 +835,11 @@ impl PromptInput {
                         }
                         PromptPart::Image(img) => {
                             buf.push(INLINE_IMAGE_MARKER);
-                            Self::push_unique_part_image(&mut images, &mut next_image_id, img);
+                            Self::push_unique_part_image(&mut attachments, &mut next_id, img);
+                        }
+                        PromptPart::File(file) => {
+                            buf.push(INLINE_IMAGE_MARKER);
+                            Self::push_unique_part_file(&mut attachments, &mut next_id, file);
                         }
                     }
                 }
@@ -640,20 +850,21 @@ impl PromptInput {
                 }
             }
         };
-        self.next_image_id = next_image_id;
+        self.next_attachment_id = next_id;
 
-        if !self.core.content.is_empty() || !self.images.is_empty() {
-            self.core.push_undo(false, self.images.clone());
+        if !self.core.content.is_empty() || !self.attachments.is_empty() {
+            self.core.push_undo(false, self.attachments.clone());
         } else {
             self.core.clear_history();
         }
         let len = next_content.len();
         self.core.content = next_content;
         self.core.bump_content_revision();
-        let has_custom_zoom = images
-            .iter()
-            .any(|img| (sanitized_inline_zoom(img.zoom) - 1.0).abs() >= 0.005);
-        self.images = images;
+        let has_custom_zoom = attachments.iter().any(|att| {
+            att.as_image()
+                .is_some_and(|img| (sanitized_inline_zoom(img.zoom) - 1.0).abs() >= 0.005)
+        });
+        self.attachments = attachments;
         self.prune_unused_cached_images(cx);
         if has_custom_zoom {
             self.zoom_revision = self.zoom_revision.wrapping_add(1);
@@ -704,7 +915,7 @@ impl PromptInput {
         if !content.contains(INLINE_IMAGE_MARKER) {
             return !content.trim().is_empty();
         }
-        if !self.images.is_empty() {
+        if !self.attachments.is_empty() {
             return true;
         }
         content
@@ -722,7 +933,7 @@ impl PromptInput {
 
     pub fn parts(&self) -> Vec<PromptPart> {
         let content = self.core.content.as_ref();
-        if self.images.is_empty() && !content.contains(INLINE_IMAGE_MARKER) {
+        if self.attachments.is_empty() && !content.contains(INLINE_IMAGE_MARKER) {
             let trimmed = content.trim();
             return if trimmed.is_empty() {
                 Vec::new()
@@ -731,15 +942,18 @@ impl PromptInput {
             };
         }
 
-        let mut out = Vec::with_capacity(self.images.len() * 2 + 1);
+        let mut out = Vec::with_capacity(self.attachments.len() * 2 + 1);
         let mut text_start = 0usize;
-        for (img_ix, (byte_ix, marker)) in content.match_indices(INLINE_IMAGE_MARKER).enumerate() {
+        for (att_ix, (byte_ix, marker)) in content.match_indices(INLINE_IMAGE_MARKER).enumerate() {
             let slice = content[text_start..byte_ix].trim();
             if !slice.is_empty() {
                 out.push(PromptPart::Text(slice.to_string()));
             }
-            if let Some(img) = self.images.get(img_ix) {
-                out.push(PromptPart::Image(img.clone()));
+            if let Some(att) = self.attachments.get(att_ix) {
+                match att {
+                    InlineAttachment::Image(img) => out.push(PromptPart::Image(img.clone())),
+                    InlineAttachment::File(file) => out.push(PromptPart::File(file.clone())),
+                }
             }
             text_start = byte_ix + marker.len();
         }
@@ -752,6 +966,7 @@ impl PromptInput {
         out
     }
 
+    /// Attaches raster images from `paths` (ignoring non-images).
     #[allow(clippy::unused_self)]
     pub fn insert_image_paths(
         &mut self,
@@ -796,6 +1011,186 @@ impl PromptInput {
         .detach();
     }
 
+    /// Attaches all valid existing paths (raster images as inline images, other files/directories
+    /// as inline file pills), preserving input order.
+    pub fn insert_external_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list: Vec<PathBuf> = paths.paths().to_vec();
+        self.insert_paths(list, window, cx);
+    }
+
+    /// Attaches all valid existing paths (raster images as inline images, other files/directories
+    /// as inline file pills), preserving input order.
+    pub fn insert_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_paths_with_fallback(paths, None, window, cx);
+    }
+
+    fn insert_paths_with_fallback(
+        &mut self,
+        paths: Vec<PathBuf>,
+        fallback_text: Option<String>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        enum ResolvedPath {
+            Image(NormalizedInlineImage),
+            File { path: PathBuf, is_dir: bool },
+        }
+        if paths.is_empty() {
+            if let Some(text) = fallback_text {
+                let normalized = normalize_line_endings(&text);
+                self.insert_text_at_cursor(&normalized, cx);
+            }
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let Ok(meta) = std::fs::metadata(&path) else {
+                            continue;
+                        };
+                        if meta.is_dir() {
+                            out.push(ResolvedPath::File { path, is_dir: true });
+                            continue;
+                        }
+                        if let Some((mime, fmt)) = image_spec_from_path(&path) {
+                            if let Ok(bytes) = std::fs::read(&path)
+                                && let Some(img) = normalize_inline_image(bytes, mime, fmt)
+                            {
+                                out.push(ResolvedPath::Image(img));
+                            }
+                            continue;
+                        }
+                        if meta.is_file() {
+                            out.push(ResolvedPath::File {
+                                path,
+                                is_dir: false,
+                            });
+                        }
+                    }
+                    out
+                })
+                .await;
+            if resolved.is_empty() {
+                if let Some(text) = fallback_text {
+                    let normalized = normalize_line_endings(&text);
+                    let _ = this.update(cx, |input, cx| {
+                        input.insert_text_at_cursor(&normalized, cx);
+                    });
+                }
+                return;
+            }
+            let _ = this.update(cx, |input, cx| {
+                for item in resolved {
+                    match item {
+                        ResolvedPath::Image(img) => input.insert_normalized_image(img, cx),
+                        ResolvedPath::File { path, is_dir } => {
+                            input.insert_file(path, None, is_dir, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Attaches a file or directory dragged from Aera's Files tree.
+    pub fn insert_dragged_file(
+        &mut self,
+        entry: &aera_ui::DraggedFileEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !entry.is_dir && image_spec_from_path(&entry.full_path).is_some() {
+            self.insert_paths(vec![entry.full_path.to_path_buf()], window, cx);
+            return;
+        }
+        self.insert_file(&entry.full_path, Some(entry.name.clone()), entry.is_dir, cx);
+    }
+
+    /// Inserts a file or directory pill at the current cursor position.
+    pub fn insert_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        name: Option<SharedString>,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let path: Arc<Path> = Arc::from(path.as_ref());
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
+        let name = name
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| display_name_for_path(&path));
+
+        self.core.push_undo(false, self.attachments.clone());
+        let range = self.core.selected_range.clone();
+        let insert_ix = self.core.content[..range.start]
+            .matches(INLINE_IMAGE_MARKER)
+            .count();
+        self.drain_attachments_in_range(&range, cx);
+
+        let inline_file = InlineFile {
+            id,
+            path,
+            name,
+            is_dir,
+        };
+        self.attachments.insert(
+            insert_ix.min(self.attachments.len()),
+            InlineAttachment::File(inline_file),
+        );
+
+        let mut marker_buf = [0u8; 4];
+        let marker = INLINE_IMAGE_MARKER.encode_utf8(&mut marker_buf);
+        self.core.apply_replace(range, marker);
+        self.context_menu = None;
+        self.layout_revision = self.layout_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Opens the native OS file/directory picker and attaches all selected paths.
+    #[expect(
+        clippy::unused_self,
+        reason = "method sits on PromptInput so callers trigger the picker via cx.listener / entity.update"
+    )]
+    pub fn prompt_for_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Attach Files".into()),
+        });
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(paths))) = rx.await else {
+                    return;
+                };
+                if paths.is_empty() {
+                    return;
+                }
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |input, cx| {
+                        input.insert_paths(paths, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
     pub fn insert_image_bytes(
         &mut self,
         bytes: Vec<u8>,
@@ -819,15 +1214,15 @@ impl PromptInput {
             normalized.format,
             normalized.bytes.clone(),
         ));
-        let id = self.next_image_id;
-        self.next_image_id += 1;
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
 
-        self.core.push_undo(false, self.images.clone());
+        self.core.push_undo(false, self.attachments.clone());
         let range = self.core.selected_range.clone();
-        let img_insert_ix = self.core.content[..range.start]
+        let insert_ix = self.core.content[..range.start]
             .matches(INLINE_IMAGE_MARKER)
             .count();
-        self.drain_images_in_range(&range, cx);
+        self.drain_attachments_in_range(&range, cx);
 
         let inline_img = InlineImage {
             id,
@@ -838,8 +1233,10 @@ impl PromptInput {
             height: u16::try_from(normalized.height).unwrap_or(u16::MAX),
             zoom: 1.0,
         };
-        self.images
-            .insert(img_insert_ix.min(self.images.len()), inline_img);
+        self.attachments.insert(
+            insert_ix.min(self.attachments.len()),
+            InlineAttachment::Image(inline_img),
+        );
 
         let mut marker_buf = [0u8; 4];
         let marker = INLINE_IMAGE_MARKER.encode_utf8(&mut marker_buf);
@@ -849,12 +1246,17 @@ impl PromptInput {
         cx.notify();
     }
 
-    fn remove_image_at(&mut self, byte_offset: usize, image_ix: usize, cx: &mut Context<Self>) {
+    fn remove_attachment_at(
+        &mut self,
+        byte_offset: usize,
+        attachment_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
         let mut marker_buf = [0u8; 4];
         let marker = INLINE_IMAGE_MARKER.encode_utf8(&mut marker_buf);
         let marker_len = marker.len();
         if self.core.content.get(byte_offset..byte_offset + marker_len) == Some(marker) {
-            self.core.push_undo(false, self.images.clone());
+            self.core.push_undo(false, self.attachments.clone());
             let prefix = &self.core.content[..byte_offset];
             let suffix = &self.core.content[byte_offset + marker_len..];
             if prefix.is_empty() && suffix.is_empty() {
@@ -866,10 +1268,12 @@ impl PromptInput {
                 self.core.content = next.into();
             }
             self.core.bump_content_revision();
-            if image_ix < self.images.len() {
-                let removed = self.images.remove(image_ix);
-                self.zoom_pill.clear_for(removed.id);
-                self.prune_unused_cached_images(cx);
+            if attachment_ix < self.attachments.len() {
+                let removed = self.attachments.remove(attachment_ix);
+                if let InlineAttachment::Image(img) = removed {
+                    self.zoom_pill.clear_for(img.id);
+                    self.prune_unused_cached_images(cx);
+                }
             }
             let rm_start = byte_offset;
             let rm_end = byte_offset + marker_len;
@@ -915,14 +1319,21 @@ impl PromptInput {
         let mut segs = SmallVec::new();
         let mut text_start = 0usize;
         let content = self.core.content.as_ref();
-        for (img_ix, (byte_ix, marker)) in content.match_indices(INLINE_IMAGE_MARKER).enumerate() {
+        for (att_ix, (byte_ix, marker)) in content.match_indices(INLINE_IMAGE_MARKER).enumerate() {
             segs.push(Segment::Text {
                 byte_range: text_start..byte_ix,
             });
-            segs.push(Segment::Image {
-                byte_offset: byte_ix,
-                image_ix: img_ix,
-            });
+            match self.attachments.get(att_ix) {
+                Some(InlineAttachment::File(_)) => segs.push(Segment::File {
+                    byte_offset: byte_ix,
+                    attachment_ix: att_ix,
+                }),
+                Some(InlineAttachment::Image(_)) => segs.push(Segment::Image {
+                    byte_offset: byte_ix,
+                    attachment_ix: att_ix,
+                }),
+                None => {}
+            }
             text_start = byte_ix + marker.len();
         }
         segs.push(Segment::Text {
@@ -1295,14 +1706,25 @@ impl PromptInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
-    fn restore_images_from_history(&mut self, mut images: Vec<InlineImage>, cx: &mut App) {
-        for restored in &mut images {
-            if let Some(live) = self.images.iter().find(|cur| cur.id == restored.id) {
-                restored.zoom = live.zoom;
+    fn restore_attachments_from_history(
+        &mut self,
+        mut attachments: Vec<InlineAttachment>,
+        cx: &mut App,
+    ) {
+        for restored in &mut attachments {
+            if let InlineAttachment::Image(restored_img) = restored {
+                if let Some(live) = self
+                    .attachments
+                    .iter()
+                    .filter_map(InlineAttachment::as_image)
+                    .find(|cur| cur.id == restored_img.id)
+                {
+                    restored_img.zoom = live.zoom;
+                }
+                restored_img.zoom = sanitized_inline_zoom(restored_img.zoom);
             }
-            restored.zoom = sanitized_inline_zoom(restored.zoom);
         }
-        self.images = images;
+        self.attachments = attachments;
         self.prune_unused_cached_images(cx);
         self.zoom_pill.clear();
         self.context_menu = None;
@@ -1310,15 +1732,15 @@ impl PromptInput {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(images) = self.core.undo(self.images.clone()) {
-            self.restore_images_from_history(images, cx);
+        if let Some(attachments) = self.core.undo(self.attachments.clone()) {
+            self.restore_attachments_from_history(attachments, cx);
             cx.notify();
         }
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(images) = self.core.redo(self.images.clone()) {
-            self.restore_images_from_history(images, cx);
+        if let Some(attachments) = self.core.redo(self.attachments.clone()) {
+            self.restore_attachments_from_history(attachments, cx);
             cx.notify();
         }
     }
@@ -1327,53 +1749,49 @@ impl PromptInput {
         let Some(item) = cx.read_clipboard(gpui::ClipboardKind::Standard) else {
             return;
         };
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::Image(img) => {
-                    let bytes = img.bytes().to_vec();
-                    let format = img.format();
-                    let mime = canonical_mime_for_format(&format, "image/png");
-                    let is_fast_small = bytes.len() <= INLINE_IMAGE_MAX_BYTES
-                        && image::ImageReader::new(std::io::Cursor::new(&bytes))
-                            .with_guessed_format()
-                            .ok()
-                            .and_then(|r| r.into_dimensions().ok())
-                            .is_some_and(|(w, h)| {
-                                w <= INLINE_IMAGE_MAX_DIM && h <= INLINE_IMAGE_MAX_DIM
+        let Some(entry) = item.entries().first() else {
+            return;
+        };
+        match entry {
+            ClipboardEntry::Image(img) => {
+                let bytes = img.bytes().to_vec();
+                let format = img.format();
+                let mime = canonical_mime_for_format(&format, "image/png");
+                let is_fast_small = bytes.len() <= INLINE_IMAGE_MAX_BYTES
+                    && image::ImageReader::new(std::io::Cursor::new(&bytes))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|r| r.into_dimensions().ok())
+                        .is_some_and(|(w, h)| {
+                            w <= INLINE_IMAGE_MAX_DIM && h <= INLINE_IMAGE_MAX_DIM
+                        });
+                if is_fast_small {
+                    self.insert_image_bytes(bytes, &mime, format, window, cx);
+                } else {
+                    cx.spawn(async move |this, cx| {
+                        let normalized = cx
+                            .background_executor()
+                            .spawn(async move { normalize_inline_image(bytes, &mime, format) })
+                            .await;
+                        if let Some(normalized) = normalized {
+                            let _ = this.update(cx, |input, cx| {
+                                input.insert_normalized_image(normalized, cx);
                             });
-                    if is_fast_small {
-                        self.insert_image_bytes(bytes, &mime, format, window, cx);
-                    } else {
-                        cx.spawn(async move |this, cx| {
-                            let normalized = cx
-                                .background_executor()
-                                .spawn(async move { normalize_inline_image(bytes, &mime, format) })
-                                .await;
-                            if let Some(normalized) = normalized {
-                                let _ = this.update(cx, |input, cx| {
-                                    input.insert_normalized_image(normalized, cx);
-                                });
-                            }
-                        })
-                        .detach();
-                    }
-                    return;
+                        }
+                    })
+                    .detach();
                 }
-                ClipboardEntry::ExternalPaths(paths) => {
-                    if paths
-                        .paths()
-                        .iter()
-                        .any(|path| image_spec_from_path(path).is_some())
-                    {
-                        self.insert_image_paths(paths, window, cx);
-                        return;
-                    }
-                }
-                ClipboardEntry::String(text) => {
-                    let normalized = normalize_line_endings(text.text());
-                    self.replace_text_in_range(None, &normalized, window, cx);
-                    return;
-                }
+            }
+            ClipboardEntry::ExternalPaths(paths) => {
+                let fallback_text = item.entries().iter().find_map(|e| match e {
+                    ClipboardEntry::String(s) => Some(s.text().clone()),
+                    _ => None,
+                });
+                self.insert_paths_with_fallback(paths.paths().to_vec(), fallback_text, window, cx);
+            }
+            ClipboardEntry::String(text) => {
+                let normalized = normalize_line_endings(text.text());
+                self.replace_text_in_range(None, &normalized, window, cx);
             }
         }
     }
@@ -1478,7 +1896,7 @@ impl PromptInput {
             return 0;
         }
         let line_height = self.effective_line_height();
-        if self.images.is_empty() && self.image_layouts.is_empty() {
+        if self.attachments.is_empty() && self.attachment_layouts.is_empty() {
             return index_for_segment_mouse_position(
                 &self.core.content,
                 &self.segment_layouts,
@@ -1494,40 +1912,58 @@ impl PromptInput {
             }
         }
 
-        // 2. Direct vertical hit on an inline image's row:
-        //    - Left of the image (`pos.x <= left`) is before the image (`start`).
-        //    - Right of the image (`pos.x >= right`) is after the image (`end`).
-        //    - Directly over the image during a drag stays on the anchor's side until the
-        //      pointer clears the far edge of the image (or moves past its top/bottom).
-        for img in &self.image_layouts {
-            if pos.y >= img.bounds.top() && pos.y <= img.bounds.bottom() {
-                if pos.x <= img.bounds.left() {
-                    return img.start;
+        // 2. Direct vertical hit on an inline attachment's row (single image or wrapped pill row):
+        //    - Left of the row (`pos.x <= first.left`) is before the first item.
+        //    - Right of the row (`pos.x >= last.right`) is after the last item.
+        //    - Between two side-by-side pills maps to the boundary between them.
+        //    - Directly over a pill/image during a drag stays on the anchor's side until the
+        //      pointer clears the far edge (or moves past its top/bottom).
+        let row_hits: SmallVec<[&AttachmentSegmentLayout; 8]> = self
+            .attachment_layouts
+            .iter()
+            .filter(|att| pos.y >= att.bounds.top() && pos.y <= att.bounds.bottom())
+            .collect();
+        if !row_hits.is_empty() {
+            if pos.x <= row_hits[0].bounds.left() {
+                return row_hits[0].start;
+            }
+            for pair in row_hits.windows(2) {
+                let left_att = pair[0];
+                let right_att = pair[1];
+                if pos.x >= left_att.bounds.right() && pos.x <= right_att.bounds.left() {
+                    return left_att.end;
                 }
-                if pos.x >= img.bounds.right() {
-                    return img.end;
+            }
+            for att in &row_hits {
+                if pos.x >= att.bounds.left() && pos.x <= att.bounds.right() {
+                    return match anchor {
+                        Some(a) if a <= att.start => att.start,
+                        Some(a) if a >= att.end => att.end,
+                        _ if pos.x < att.bounds.center().x => att.start,
+                        _ => att.end,
+                    };
                 }
-                return match anchor {
-                    Some(a) if a <= img.start => img.start,
-                    Some(a) if a >= img.end => img.end,
-                    _ if pos.x < img.bounds.center().x => img.start,
-                    _ => img.end,
-                };
+            }
+            if let Some(last) = row_hits.last() {
+                return last.end;
             }
         }
 
         // 3. Pointer is in a gap (above first block, between blocks, or below last block).
-        //    Walk non-empty text segments and inline images in vertical/byte order so gaps
-        //    between text and an adjacent image stay on the boundary between them.
+        //    Walk non-empty text segments and inline attachments in vertical/byte order so gaps
+        //    between text and an adjacent attachment stay on the boundary between them.
         let mut t_ix = 0usize;
-        let mut i_ix = 0usize;
+        let mut a_ix = 0usize;
         let mut prev_end: Option<usize> = None;
-        while t_ix < self.segment_layouts.len() || i_ix < self.image_layouts.len() {
+        while t_ix < self.segment_layouts.len() || a_ix < self.attachment_layouts.len() {
             while t_ix < self.segment_layouts.len() && self.segment_layouts[t_ix].range.is_empty() {
                 t_ix += 1;
             }
-            let take_text = match (self.segment_layouts.get(t_ix), self.image_layouts.get(i_ix)) {
-                (Some(t), Some(img)) => t.range.start <= img.start,
+            let take_text = match (
+                self.segment_layouts.get(t_ix),
+                self.attachment_layouts.get(a_ix),
+            ) {
+                (Some(t), Some(att)) => t.range.start <= att.start,
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
                 (None, None) => break,
@@ -1537,9 +1973,9 @@ impl PromptInput {
                 t_ix += 1;
                 (t.bounds.top(), t.range.start, t.range.end)
             } else {
-                let img = &self.image_layouts[i_ix];
-                i_ix += 1;
-                (img.bounds.top(), img.start, img.end)
+                let att = &self.attachment_layouts[a_ix];
+                a_ix += 1;
+                (att.bounds.top(), att.start, att.end)
             };
             if pos.y < top {
                 return prev_end.unwrap_or(start);
@@ -1735,6 +2171,20 @@ impl PromptInput {
                                     this.close_context_menu(cx);
                                 }))
                             }),
+                        )
+                        .child(
+                            div()
+                                .h(px(1.))
+                                .my(px(2.))
+                                .mx(px(4.))
+                                .bg(theme.border_subtle),
+                        )
+                        .child(
+                            menu_row("prompt-ctx-attach-files", "Attach Files…", "", true)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_context_menu(cx);
+                                    this.prompt_for_files(window, cx);
+                                })),
                         ),
                 ),
         )
@@ -1744,7 +2194,7 @@ impl PromptInput {
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let was_selecting = self.core.is_selecting;
         self.core.end_mouse_selection();
-        if was_selecting && self.core.selected_range == (0..0) && !self.images.is_empty() {
+        if was_selecting && self.core.selected_range == (0..0) && !self.attachments.is_empty() {
             cx.notify();
         }
     }
@@ -1826,12 +2276,12 @@ impl EntityInputHandler for PromptInput {
             .unwrap_or(self.core.selected_range.clone());
         let clean = Self::sanitize_plain_text(new_text);
 
-        let images = &self.images;
+        let attachments = &self.attachments;
         self.core.push_undo_with(
-            TextEditCore::<Vec<InlineImage>>::is_typing_burst(&range, &clean),
-            || images.clone(),
+            TextEditCore::<Vec<InlineAttachment>>::is_typing_burst(&range, &clean),
+            || attachments.clone(),
         );
-        self.drain_images_in_range(&range, cx);
+        self.drain_attachments_in_range(&range, cx);
         self.core.apply_replace(range, &clean);
         self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
@@ -1854,9 +2304,9 @@ impl EntityInputHandler for PromptInput {
         let clean = Self::sanitize_plain_text(new_text);
 
         if self.core.marked_range.is_none() {
-            self.core.push_undo(false, self.images.clone());
+            self.core.push_undo(false, self.attachments.clone());
         }
-        self.drain_images_in_range(&range, cx);
+        self.drain_attachments_in_range(&range, cx);
         self.core
             .apply_replace_and_mark(range, &clean, new_selected_range_utf16);
         self.context_menu = None;
@@ -1941,8 +2391,14 @@ impl Render for PromptInput {
             .cursor(CursorStyle::IBeam)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 cx.stop_propagation();
-                this.insert_image_paths(paths, window, cx);
+                this.insert_external_paths(paths, window, cx);
             }))
+            .on_drop(
+                cx.listener(|this, dragged: &aera_ui::DraggedFileEntry, window, cx| {
+                    cx.stop_propagation();
+                    this.insert_dragged_file(dragged, window, cx);
+                }),
+            )
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_to_prev_word))
@@ -2031,11 +2487,11 @@ impl Render for PromptInput {
             });
 
         let is_empty = self.core.content.is_empty();
-        // Fast path: 99% of inputs contain zero inline images, so skip segment/children vecs completely.
-        if self.images.is_empty() && !self.core.content.contains(INLINE_IMAGE_MARKER) {
+        // Fast path: 99% of inputs contain zero inline attachments, so skip segment/children vecs completely.
+        if self.attachments.is_empty() && !self.core.content.contains(INLINE_IMAGE_MARKER) {
             let cache = self.ensure_segment_cache(0);
             self.segment_layouts.truncate(1);
-            self.image_layouts.clear();
+            self.attachment_layouts.clear();
             self.segment_caches.truncate(1);
             return root.child(TextSegmentElement {
                 input: cx.entity().clone(),
@@ -2043,6 +2499,7 @@ impl Render for PromptInput {
                 byte_range: 0..self.core.content.len(),
                 show_placeholder: is_empty,
                 register_input_handler: true,
+                is_inline_caret: false,
                 segment_slot: 0,
             });
         }
@@ -2050,9 +2507,30 @@ impl Render for PromptInput {
         let theme = ChatTheme::global(cx);
         let segs = self.segments();
         let avail_w = self.avail_image_width();
+        let file_label_map: Option<HashMap<u64, SharedString>> =
+            if self.file_iter().nth(1).is_some() {
+                let file_refs: Vec<(u64, &Path, &str)> = self
+                    .file_iter()
+                    .map(|f| (f.id, f.path.as_ref(), f.name.as_ref()))
+                    .collect();
+                let pairs: Vec<(&Path, &str)> =
+                    file_refs.iter().map(|(_, p, n)| (*p, *n)).collect();
+                let labels = disambiguated_file_labels(&pairs);
+                Some(
+                    file_refs
+                        .into_iter()
+                        .zip(labels)
+                        .map(|((id, _, _), label)| (id, label))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
         let mut children: SmallVec<[gpui::AnyElement; 5]> = SmallVec::new();
+        let mut pending_file_pills: SmallVec<[gpui::AnyElement; 4]> = SmallVec::new();
         let mut text_slot = 0usize;
-        let mut image_slot = 0usize;
+        let mut att_slot = 0usize;
         let cursor_offset = self.core.cursor_offset();
         let selection_empty = self.core.selected_range.is_empty();
         let content_len = self.core.content.len();
@@ -2061,9 +2539,28 @@ impl Render for PromptInput {
             .iter()
             .any(|s| matches!(s, Segment::Text { byte_range } if !byte_range.is_empty()));
 
-        for seg in segs {
+        let flush_file_pills =
+            |pending: &mut SmallVec<[gpui::AnyElement; 4]>,
+             out: &mut SmallVec<[gpui::AnyElement; 5]>| {
+                if !pending.is_empty() {
+                    let pills = std::mem::take(pending);
+                    out.push(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.))
+                            .children(pills)
+                            .into_any_element(),
+                    );
+                }
+            };
+
+        for (seg_idx, seg) in segs.iter().enumerate() {
             match seg {
                 Segment::Text { byte_range } => {
+                    let byte_range = byte_range.clone();
                     if byte_range.is_empty() && !is_empty {
                         let has_marked_here = marked_bounds.is_some_and(|(start, end)| {
                             start <= byte_range.start && byte_range.start <= end
@@ -2077,7 +2574,38 @@ impl Render for PromptInput {
                         if !has_marked_here && !show_caret_slot && !fallback_handler_slot {
                             continue;
                         }
+                        // When the caret sits between two consecutive file pills (without IME
+                        // composition), render a narrow inline caret right inside the pill row
+                        // so arrowing across pills does not cause them to jump to a new line.
+                        let next_is_file =
+                            matches!(segs.get(seg_idx + 1), Some(Segment::File { .. }));
+                        if !pending_file_pills.is_empty()
+                            && next_is_file
+                            && !has_marked_here
+                            && show_caret_slot
+                        {
+                            let slot = text_slot;
+                            text_slot += 1;
+                            let cache = self.ensure_segment_cache(slot);
+                            pending_file_pills.push(
+                                div()
+                                    .w(px(2.))
+                                    .flex_shrink_0()
+                                    .child(TextSegmentElement {
+                                        input: cx.entity().clone(),
+                                        shape_cache: cache,
+                                        byte_range,
+                                        show_placeholder: false,
+                                        register_input_handler: slot == 0,
+                                        is_inline_caret: true,
+                                        segment_slot: slot,
+                                    })
+                                    .into_any_element(),
+                            );
+                            continue;
+                        }
                     }
+                    flush_file_pills(&mut pending_file_pills, &mut children);
                     let slot = text_slot;
                     text_slot += 1;
                     let cache = self.ensure_segment_cache(slot);
@@ -2088,16 +2616,94 @@ impl Render for PromptInput {
                             byte_range,
                             show_placeholder: is_empty && slot == 0,
                             register_input_handler: slot == 0,
+                            is_inline_caret: false,
                             segment_slot: slot,
                         }
                         .into_any_element(),
                     );
                 }
+                Segment::File {
+                    byte_offset,
+                    attachment_ix,
+                } => {
+                    let byte_offset = *byte_offset;
+                    let attachment_ix = *attachment_ix;
+                    if let Some(InlineAttachment::File(file)) = self.attachments.get(attachment_ix)
+                    {
+                        let file_id = file.id;
+                        let label = file_label_map
+                            .as_ref()
+                            .and_then(|map| map.get(&file_id))
+                            .cloned()
+                            .unwrap_or_else(|| file.name.clone());
+                        let icon_name = file.name.clone();
+                        let is_dir = file.is_dir;
+                        let tooltip_path: SharedString =
+                            file.path.to_string_lossy().into_owned().into();
+                        let cur_slot = att_slot;
+                        att_slot += 1;
+                        let pill_start = byte_offset;
+                        let pill_end = byte_offset + INLINE_IMAGE_MARKER.len_utf8();
+                        let is_selected = !selection_empty
+                            && self.core.selected_range.start <= pill_start
+                            && pill_end <= self.core.selected_range.end;
+                        let input_entity = cx.entity();
+                        let rm_handler = cx.listener(move |this, _, _, cx| {
+                            this.remove_attachment_at(byte_offset, attachment_ix, cx);
+                        });
+                        pending_file_pills.push(
+                            render_file_pill(
+                                ("prompt-file", file_id),
+                                label,
+                                icon_name.as_ref(),
+                                is_dir,
+                                tooltip_path,
+                                is_selected,
+                                &theme,
+                                Some((("prompt-file-rm", file_id).into(), Box::new(rm_handler))),
+                            )
+                            .relative()
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _window, cx| {
+                                        input_entity.update(cx, |inp, _| {
+                                            if inp.attachment_layouts.len() <= cur_slot {
+                                                inp.attachment_layouts.resize(
+                                                    cur_slot + 1,
+                                                    AttachmentSegmentLayout {
+                                                        start: 0,
+                                                        end: 0,
+                                                        bounds: Bounds::default(),
+                                                    },
+                                                );
+                                            }
+                                            inp.attachment_layouts[cur_slot] =
+                                                AttachmentSegmentLayout {
+                                                    start: pill_start,
+                                                    end: pill_end,
+                                                    bounds,
+                                                };
+                                        });
+                                    },
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
                 Segment::Image {
                     byte_offset,
-                    image_ix,
+                    attachment_ix,
                 } => {
-                    if let Some(inline_img) = self.images.get(image_ix) {
+                    let byte_offset = *byte_offset;
+                    let attachment_ix = *attachment_ix;
+                    flush_file_pills(&mut pending_file_pills, &mut children);
+                    if let Some(InlineAttachment::Image(inline_img)) =
+                        self.attachments.get(attachment_ix)
+                    {
                         let img_id = inline_img.id;
                         let nat_w = u32::from(inline_img.width);
                         let nat_h = u32::from(inline_img.height);
@@ -2117,8 +2723,8 @@ impl Render for PromptInput {
                         let can_zoom_out = zoom > min_z + 0.01;
                         let can_zoom_in = zoom < max_z - 0.01;
                         let show_pill = self.image_zoom_pill_visible(img_id);
-                        let img_slot = image_slot;
-                        image_slot += 1;
+                        let cur_slot = att_slot;
+                        att_slot += 1;
                         let img_start = byte_offset;
                         let img_end = byte_offset + INLINE_IMAGE_MARKER.len_utf8();
                         let is_selected = !selection_empty
@@ -2137,21 +2743,22 @@ impl Render for PromptInput {
                                     gpui::canvas(
                                         move |bounds, _window, cx| {
                                             input_entity.update(cx, |inp, _| {
-                                                if inp.image_layouts.len() <= img_slot {
-                                                    inp.image_layouts.resize(
-                                                        img_slot + 1,
-                                                        ImageSegmentLayout {
+                                                if inp.attachment_layouts.len() <= cur_slot {
+                                                    inp.attachment_layouts.resize(
+                                                        cur_slot + 1,
+                                                        AttachmentSegmentLayout {
                                                             start: 0,
                                                             end: 0,
                                                             bounds: Bounds::default(),
                                                         },
                                                     );
                                                 }
-                                                inp.image_layouts[img_slot] = ImageSegmentLayout {
-                                                    start: img_start,
-                                                    end: img_end,
-                                                    bounds,
-                                                };
+                                                inp.attachment_layouts[cur_slot] =
+                                                    AttachmentSegmentLayout {
+                                                        start: img_start,
+                                                        end: img_end,
+                                                        bounds,
+                                                    };
                                             });
                                         },
                                         |_, (), _, _| {},
@@ -2203,19 +2810,23 @@ impl Render for PromptInput {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let label =
                                                 SharedString::new_static("Prompt attachment");
+                                            let mut current_index = None;
                                             let items: Arc<[ImageViewerItem]> = this
-                                                .images
-                                                .iter()
-                                                .map(|img| ImageViewerItem {
-                                                    image: img.gpui_image.clone(),
-                                                    width: u32::from(img.width),
-                                                    height: u32::from(img.height),
-                                                    title: Some(label.clone()),
+                                                .image_iter()
+                                                .enumerate()
+                                                .map(|(ix, img)| {
+                                                    if img.id == img_id {
+                                                        current_index = Some(ix);
+                                                    }
+                                                    ImageViewerItem {
+                                                        image: img.gpui_image.clone(),
+                                                        width: u32::from(img.width),
+                                                        height: u32::from(img.height),
+                                                        title: Some(label.clone()),
+                                                    }
                                                 })
                                                 .collect();
-                                            let Some(current_index) =
-                                                this.images.iter().position(|img| img.id == img_id)
-                                            else {
+                                            let Some(current_index) = current_index else {
                                                 return;
                                             };
                                             let cur = &items[current_index];
@@ -2283,7 +2894,11 @@ impl Render for PromptInput {
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.remove_image_at(byte_offset, image_ix, cx);
+                                            this.remove_attachment_at(
+                                                byte_offset,
+                                                attachment_ix,
+                                                cx,
+                                            );
                                         }))
                                         .child("×"),
                                 )
@@ -2293,9 +2908,10 @@ impl Render for PromptInput {
                 }
             }
         }
+        flush_file_pills(&mut pending_file_pills, &mut children);
 
         self.segment_layouts.truncate(text_slot);
-        self.image_layouts.truncate(image_slot);
+        self.attachment_layouts.truncate(att_slot);
         self.segment_caches.truncate(text_slot);
 
         root.children(children)
@@ -2345,7 +2961,7 @@ mod tests {
 
         window_cx.update(|window, cx| {
             input.update(cx, |p, cx| {
-                p.remove_image_at(0, 0, cx);
+                p.remove_attachment_at(0, 0, cx);
             });
             window.draw(cx).clear(cx);
         });

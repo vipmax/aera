@@ -2,6 +2,7 @@
 /tmp
 /dist
 /.blaze/
+/.agents/
 /skills/
 /aera-rust/
 .DS_Store

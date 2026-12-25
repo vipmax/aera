@@ -15,12 +15,21 @@ use super::PromptInput;
 
 #[derive(Clone, Debug)]
 pub(super) enum Segment {
-    Text { byte_range: Range<usize> },
-    Image { byte_offset: usize, image_ix: usize },
+    Text {
+        byte_range: Range<usize>,
+    },
+    Image {
+        byte_offset: usize,
+        attachment_ix: usize,
+    },
+    File {
+        byte_offset: usize,
+        attachment_ix: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ImageSegmentLayout {
+pub(super) struct AttachmentSegmentLayout {
     pub start: usize,
     pub end: usize,
     pub bounds: Bounds<Pixels>,
@@ -32,6 +41,7 @@ pub(super) struct TextSegmentElement {
     pub byte_range: Range<usize>,
     pub show_placeholder: bool,
     pub register_input_handler: bool,
+    pub is_inline_caret: bool,
     pub segment_slot: usize,
 }
 
@@ -104,8 +114,9 @@ impl Element for TextSegmentElement {
         let lines = Arc::clone(&prepaint.lines);
         let line_height = prepaint.line_height;
         let slot = self.segment_slot;
+        let is_inline_caret = self.is_inline_caret;
         self.input.update(cx, |inp, _| {
-            if slot == 0 {
+            if !is_inline_caret {
                 let w = f32::from(bounds.size.width);
                 if w > 1.0 {
                     inp.content_width = w;

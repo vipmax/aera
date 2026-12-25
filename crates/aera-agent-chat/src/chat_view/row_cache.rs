@@ -165,6 +165,15 @@ pub(crate) fn item_replay_signature(item: &ChatBlockItem) -> u64 {
             }
             hash_u64(&mut h, u64::from(img.zoom.map_or(u32::MAX, f32::to_bits)));
         }
+        BlockPayload::Files(files) => {
+            hash_u64(&mut h, 13);
+            hash_usize(&mut h, files.files.len());
+            for f in &files.files {
+                hash_str_bytes(&mut h, &f.path);
+                hash_str_bytes(&mut h, &f.name);
+                hash_bool(&mut h, f.is_dir);
+            }
+        }
         BlockPayload::EditedFiles(ef) => {
             hash_u64(&mut h, 8);
             hash_usize(&mut h, ef.files.len());
@@ -346,6 +355,15 @@ pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
                     .as_ref()
                     .map_or(0, |arc| std::sync::Arc::as_ptr(arc) as usize),
             );
+        }
+        BlockPayload::Files(files) => {
+            hash_u64(&mut h, 13);
+            hash_usize(&mut h, files.files.len());
+            for f in &files.files {
+                hash_str_identity(&mut h, &f.path);
+                hash_str_identity(&mut h, &f.name);
+                hash_bool(&mut h, f.is_dir);
+            }
         }
         BlockPayload::EditedFiles(ef) => {
             hash_u64(&mut h, 8);

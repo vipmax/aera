@@ -3614,6 +3614,7 @@ mod tests {
                     size: Some((16, 8)),
                     zoom: Some(1.5),
                 }],
+                files: Vec::new(),
             }),
             ..Default::default()
         };

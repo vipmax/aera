@@ -1,13 +1,14 @@
 use super::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ChatSessionModel, ContentBlock,
-    ContextUsage, EditSnapshotSlot, ImageBlock, ListOp, MaybeUndefined, PendingSnapshotOp,
-    PersistedImage, PlanEntryStatus, PlanLine, PromptPart, SessionMessage, SessionMessageBlock,
-    SessionMessageChunk, SessionNotification, SessionUpdate, SubagentCardBlock, TextKind,
-    ToolBadge, ToolCallBlock, ToolCallContent, ToolCallStatus, ToolDiff, ToolStatus,
-    apply_snapshot_diff, apply_tool_update_fields, encode_base64, extract_full_path,
-    extract_text_from_block, extract_tool_diffs, format_tool_detail, is_image_mime,
-    is_raster_image_uri, paths_match_loose, push_text_from_block, resolve_tool_title,
-    split_user_markdown_blocks, strip_injected_system_instructions, tool_kind_group_label,
+    ContextUsage, EditSnapshotSlot, FileAttachment, ImageBlock, ListOp, MaybeUndefined,
+    PendingSnapshotOp, PersistedImage, PlanEntryStatus, PlanLine, PromptPart, SessionMessage,
+    SessionMessageBlock, SessionMessageChunk, SessionNotification, SessionUpdate,
+    SubagentCardBlock, TextKind, ToolBadge, ToolCallBlock, ToolCallContent, ToolCallStatus,
+    ToolDiff, ToolStatus, apply_snapshot_diff, apply_tool_update_fields, encode_base64,
+    extract_full_path, extract_text_from_block, extract_tool_diffs, format_tool_detail,
+    is_image_mime, is_raster_image_uri, paths_match_loose, push_text_from_block,
+    resolve_tool_title, split_user_markdown_blocks, strip_injected_system_instructions,
+    tool_kind_group_label,
 };
 use crate::markdown::{ParsedBlock, ParsedBlockKind, split_markdown_blocks_tracked};
 
@@ -263,6 +264,16 @@ impl ChatSessionModel {
                         },
                     );
                     self.push_block(item, &mut ops);
+                }
+                PromptPart::File(file) => {
+                    self.push_user_file_attachment(
+                        FileAttachment {
+                            path: file.path.to_string_lossy().into_owned(),
+                            name: file.name.to_string(),
+                            is_dir: file.is_dir,
+                        },
+                        &mut ops,
+                    );
                 }
             }
         }
@@ -1075,12 +1086,80 @@ impl ChatSessionModel {
         }
     }
 
+    fn push_user_file_attachment(&mut self, attachment: FileAttachment, ops: &mut Vec<ListOp>) {
+        if let Some(last) = self.items.last_mut()
+            && last.turn_id == self.current_turn_id
+            && last.author == AuthorRole::User
+            && let Some(files) = last.as_files_mut()
+        {
+            files.files.push(attachment);
+            let idx = self.items.len() - 1;
+            ops.push(ListOp::Remeasure(idx..idx + 1));
+            return;
+        }
+        let id = self.alloc_id();
+        let item =
+            ChatBlockItem::files(id, self.current_turn_id, AuthorRole::User, vec![attachment]);
+        self.push_block(item, ops);
+    }
+
+    fn try_push_user_content_block_file(
+        &mut self,
+        block: &ContentBlock,
+        ops: &mut Vec<ListOp>,
+    ) -> bool {
+        use agent_client_protocol::v1::schema::EmbeddedResourceResource;
+
+        let attachment = match block {
+            ContentBlock::Resource(res) => match &res.resource {
+                EmbeddedResourceResource::TextResourceContents(tc) => {
+                    let Some((path, is_dir)) = crate::inline_file::path_from_file_uri(&tc.uri)
+                    else {
+                        return false;
+                    };
+                    let name = crate::inline_file::display_name_for_path(&path).to_string();
+                    FileAttachment {
+                        path: path.to_string_lossy().into_owned(),
+                        name,
+                        is_dir,
+                    }
+                }
+                _ => return false,
+            },
+            ContentBlock::ResourceLink(link) => {
+                let Some((path, is_dir)) = crate::inline_file::path_from_file_uri(&link.uri) else {
+                    return false;
+                };
+                let name = if link.name.trim().is_empty() {
+                    crate::inline_file::display_name_for_path(&path).to_string()
+                } else {
+                    link.name.clone()
+                };
+                FileAttachment {
+                    path: path.to_string_lossy().into_owned(),
+                    name,
+                    is_dir,
+                }
+            }
+            _ => return false,
+        };
+
+        self.finish_active_thought(ops);
+        self.begin_turn(AuthorRole::User, ops);
+        self.clear_active_tool_group(Some(ops));
+        self.push_user_file_attachment(attachment, ops);
+        true
+    }
+
     pub fn apply_acp_notification(&mut self, notif: SessionNotification) -> Vec<ListOp> {
         let mut ops = Vec::new();
         let notif_session_id = notif.session_id;
         match notif.update {
             SessionUpdate::UserMessageChunk(chunk) => {
                 if self.try_push_content_block_image(AuthorRole::User, &chunk.content, &mut ops) {
+                    return ops;
+                }
+                if self.try_push_user_content_block_file(&chunk.content, &mut ops) {
                     return ops;
                 }
                 let raw = extract_text_from_block(&chunk.content);

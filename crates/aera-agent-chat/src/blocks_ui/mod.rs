@@ -360,6 +360,7 @@ impl ChatView {
             BlockKind::Thought => self.render_thought(idx, item, cx),
             BlockKind::Plan => self.render_plan_block(item),
             BlockKind::Image => self.render_image_block(item, cx),
+            BlockKind::Files => self.render_files_block(item),
             BlockKind::EditedFiles => self.render_edited_files_card(item, cx),
             BlockKind::SubagentCard => self.render_subagent_card(item, cx),
             BlockKind::SessionMessage => {
@@ -424,6 +425,7 @@ impl ChatView {
             | BlockKind::Quote
             | BlockKind::Plan
             | BlockKind::Image
+            | BlockKind::Files
             | BlockKind::ThematicBreak
             | BlockKind::Loading => self.layout_widths.text_max_width,
         };

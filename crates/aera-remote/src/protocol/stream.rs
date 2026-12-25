@@ -126,6 +126,8 @@ pub enum AcpLifecyclePayload {
         acp_session_id: String,
         agent_name: Option<String>,
         config_options: Vec<RemoteConfigOption>,
+        #[serde(default)]
+        supports_embedded_context: bool,
     },
     TurnFinished {
         stop_reason: String,

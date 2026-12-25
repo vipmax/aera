@@ -1230,7 +1230,7 @@ fn inline_image_clone_shares_arc_bytes_and_has_sendable_content_matches_parts(
         assert_eq!(parts.len(), 1);
         match &parts[0] {
             PromptPart::Image(part_img) => assert!(Arc::ptr_eq(&part_img.bytes, &raw)),
-            PromptPart::Text(_) => panic!("expected image part"),
+            PromptPart::Text(_) | PromptPart::File(_) => panic!("expected image part"),
         }
     });
 }
@@ -1389,6 +1389,7 @@ fn store_does_not_overwrite_saved_session_on_mismatched_acp_session_id(cx: &mut 
                     session_id: new_sid,
                     agent_name: Some("Test ACP".to_string()),
                     config_options: Vec::new(),
+                    supports_embedded_context: false,
                 },
                 cx,
             );
@@ -1914,6 +1915,7 @@ fn detached_remote_sessions_surface_in_panel_attach_dedup_and_kill(cx: &mut Test
                         session_id: crate::acp_session_id(attached_sid),
                         agent_name: Some("Google Antigravity".to_string()),
                         config_options: Vec::new(),
+                        supports_embedded_context: false,
                     })
                     .await;
             })

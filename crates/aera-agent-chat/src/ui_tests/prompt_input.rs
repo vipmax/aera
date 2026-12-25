@@ -855,7 +855,7 @@ fn test_prompt_input_sync_from_peer_and_revisions(cx: &mut TestAppContext) {
 
         let (peer_text, peer_imgs) = {
             let p = peer.read(cx);
-            (p.value().to_string(), p.images().to_vec())
+            (p.value().to_string(), p.images())
         };
 
         input.update(cx, |inp, cx| {
@@ -1036,14 +1036,15 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
     std::fs::write(&png_path, make_test_png(120, 80)).expect("write png");
     std::fs::write(&jpg_path, make_test_jpeg(160, 90)).expect("write jpg");
 
-    // 1. Pasting non-image ExternalPaths falls through to ClipboardEntry::String fallback.
+    // 1. Pasting missing ExternalPaths falls through to ClipboardEntry::String fallback,
+    //    while existing non-image ExternalPaths attach as inline file pills.
     cx.update(|_, cx| {
         cx.write_clipboard(
             gpui::ClipboardKind::Standard,
             ClipboardItem {
                 entries: vec![
                     ClipboardEntry::ExternalPaths(ExternalPaths(smallvec::smallvec![
-                        txt_path.clone()
+                        missing_png.clone()
                     ])),
                     ClipboardEntry::String(gpui::ClipboardString::new("fallback text".to_string())),
                 ],
@@ -1056,9 +1057,11 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
         let inp = input.read(cx);
         assert_eq!(inp.value(), "fallback text");
         assert!(inp.images().is_empty());
+        assert_eq!(inp.files().len(), 0);
     });
 
-    // 2. Pasting ExternalPaths with valid png + missing path + unsupported txt attaches valid png only.
+    // 2. Pasting ExternalPaths with valid txt + missing path + valid png attaches txt as file
+    //    pill and png as inline image while skipping the missing path.
     cx.update(|_, cx| {
         cx.write_clipboard(
             gpui::ClipboardKind::Standard,
@@ -1073,9 +1076,14 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
     cx.run_until_parked();
     cx.update(|_, cx| {
         let inp = input.read(cx);
+        assert_eq!(inp.files().len(), 1);
+        assert_eq!(inp.files()[0].path.as_ref(), txt_path.as_path());
         assert_eq!(inp.images().len(), 1);
         assert_eq!(inp.images()[0].mime_type, "image/png");
-        assert_eq!(inp.value(), format!("fallback text{INLINE_IMAGE_MARKER}"));
+        assert_eq!(
+            inp.value(),
+            format!("fallback text{INLINE_IMAGE_MARKER}{INLINE_IMAGE_MARKER}")
+        );
     });
 
     // 3. Empty/non-image insert_image_paths is a no-op, and drag-and-drop attaches valid JPEG.
@@ -1122,8 +1130,9 @@ fn test_prompt_input_external_paths_drop_paste_and_async_oversized_resize(cx: &m
     cx.run_until_parked();
     cx.update(|_, cx| {
         let inp = input.read(cx);
-        assert_eq!(inp.images().len(), 3);
-        let last = inp.images().last().expect("resized image");
+        let imgs = inp.images();
+        assert_eq!(imgs.len(), 3);
+        let last = imgs.last().expect("resized image");
         assert!(u32::from(last.width) <= INLINE_IMAGE_MAX_DIM);
         assert_eq!(
             (u32::from(last.width), u32::from(last.height)),
@@ -2722,4 +2731,245 @@ fn test_prompt_input_mouse_selection_does_not_capture_adjacent_inline_images(
         assert_eq!(inp.core.selected_range, 0..6);
     });
     cx.simulate_mouse_up(above_first, MouseButton::Left, Modifiers::default());
+}
+
+#[gpui::test]
+fn test_prompt_input_inline_file_attachments_drop_remove_undo_and_draft_roundtrip(
+    cx: &mut TestAppContext,
+) {
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("aera_inline_file_ui_test_{}", std::process::id()));
+    let sub_dir = tmp_dir.join("src");
+    let _ = std::fs::create_dir_all(&sub_dir);
+    let rs_path = sub_dir.join("main.rs");
+    let md_path = tmp_dir.join("README.md");
+    let png_path = tmp_dir.join("shot.png");
+    std::fs::write(&rs_path, "fn main() {}\n").expect("write rs");
+    std::fs::write(&md_path, "# Hello\n").expect("write md");
+    std::fs::write(&png_path, make_test_png(64, 48)).expect("write png");
+
+    // 1. Drag & drop mixed file + directory + image via ExternalPaths.
+    let drop_center = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        input.read(cx).segment_layouts[0].bounds.center()
+    });
+    cx.simulate_mouse_move(drop_center, None, Modifiers::default());
+    cx.simulate_event(FileDropEvent::Entered {
+        position: drop_center,
+        paths: ExternalPaths(smallvec::smallvec![
+            rs_path.clone(),
+            sub_dir.clone(),
+            png_path.clone()
+        ]),
+    });
+    cx.simulate_event(FileDropEvent::Submit {
+        position: drop_center,
+    });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(inp.files().len(), 2);
+        assert_eq!(inp.files()[0].path.as_ref(), rs_path.as_path());
+        assert!(!inp.files()[0].is_dir);
+        assert_eq!(inp.files()[1].path.as_ref(), sub_dir.as_path());
+        assert!(inp.files()[1].is_dir);
+        assert_eq!(inp.images().len(), 1);
+        let parts = inp.parts();
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(&parts[0], PromptPart::File(f) if f.path.as_ref() == rs_path.as_path()));
+        assert!(matches!(&parts[1], PromptPart::File(f) if f.is_dir));
+        assert!(matches!(&parts[2], PromptPart::Image(_)));
+    });
+
+    // 2. DraggedFileEntry from Files panel inserts a file pill immediately.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.insert_text_at_cursor(" check this ", cx);
+            inp.insert_dragged_file(
+                &aera_ui::DraggedFileEntry {
+                    full_path: std::sync::Arc::from(md_path.as_path()),
+                    name: "README.md".into(),
+                    is_dir: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // 3. Draft persistence roundtrip preserves interleaved files, images, and text in order.
+    let persisted = cx.update(|_, cx| {
+        let draft = input
+            .read(cx)
+            .to_persisted_draft()
+            .expect("persisted draft with files and image");
+        assert_eq!(draft.files.len(), 3);
+        assert_eq!(draft.images.len(), 1);
+        draft
+    });
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            inp.restore_persisted_draft(&persisted, cx);
+        });
+        window.draw(cx).clear(cx);
+        let parts = input.read(cx).parts();
+        assert_eq!(parts.len(), 5);
+        assert!(matches!(&parts[0], PromptPart::File(f) if f.path.as_ref() == rs_path.as_path()));
+        assert!(
+            matches!(&parts[1], PromptPart::File(f) if f.path.as_ref() == sub_dir.as_path() && f.is_dir)
+        );
+        assert!(matches!(&parts[2], PromptPart::Image(_)));
+        assert!(matches!(&parts[3], PromptPart::Text(t) if t == "check this"));
+        assert!(matches!(&parts[4], PromptPart::File(f) if f.path.as_ref() == md_path.as_path()));
+    });
+
+    // 4. Backspace deletes trailing file pill, and Cmd+Z restores it.
+    cx.simulate_keystrokes("backspace");
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).files().len(), 2);
+    });
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-z"));
+    cx.update(|_, cx| {
+        assert_eq!(input.read(cx).files().len(), 3);
+        assert_eq!(input.read(cx).files()[2].path.as_ref(), md_path.as_path());
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[gpui::test]
+fn test_chat_view_sends_attached_files_with_acp_embedded_context_negotiation(
+    cx: &mut TestAppContext,
+) {
+    use crate::acp_client::{AcpCommand, AcpEvent};
+    use agent_client_protocol::v1::schema::{ContentBlock, EmbeddedResourceResource, SessionId};
+
+    cx.update(crate::init);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("aera_chat_file_acp_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let code_path = tmp_dir.join("lib.rs");
+    std::fs::write(&code_path, "pub fn answer() -> i32 { 42 }\n").expect("write lib.rs");
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<AcpCommand>();
+
+    // Case A: Agent advertises embedded_context = true -> text file sent as EmbeddedResource,
+    // directory sent as ResourceLink.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.acp.is_acp = true;
+            v.acp.cmd_tx = Some(cmd_tx.clone());
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("sess-embed"),
+                    agent_name: Some("Test ACP".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: true,
+                },
+                cx,
+            );
+            v.input_state.update(cx, |inp, cx| {
+                inp.insert_text_at_cursor("review ", cx);
+                inp.insert_file(code_path.clone(), None, false, cx);
+                inp.insert_file(tmp_dir.clone(), None, true, cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    let sent = cmd_rx
+        .try_recv()
+        .expect("prompt command sent with embedded_context=true");
+    match sent {
+        AcpCommand::SendPrompt(blocks) => {
+            assert_eq!(blocks.len(), 3);
+            assert!(matches!(&blocks[0], ContentBlock::Text(t) if t.text == "review"));
+            match &blocks[1] {
+                ContentBlock::Resource(res) => match &res.resource {
+                    EmbeddedResourceResource::TextResourceContents(tc) => {
+                        assert_eq!(tc.text, "pub fn answer() -> i32 { 42 }\n");
+                        assert!(tc.uri.ends_with("lib.rs"));
+                    }
+                    other => panic!("expected TextResourceContents, got {other:?}"),
+                },
+                other => panic!("expected Resource block, got {other:?}"),
+            }
+            assert!(matches!(&blocks[2], ContentBlock::ResourceLink(l) if l.uri.ends_with('/')));
+        }
+        other => panic!("expected SendPrompt, got {other:?}"),
+    }
+
+    // Sent user turn in chat model contains a merged BlockKind::Files block with both pills.
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let files_block = v
+            .model
+            .items
+            .iter()
+            .find_map(|item| item.as_files())
+            .expect("user Files block rendered in chat model");
+        assert_eq!(files_block.files.len(), 2);
+        assert_eq!(files_block.files[0].name, "lib.rs");
+        assert!(files_block.files[1].is_dir);
+    });
+
+    // Case B: Agent advertises embedded_context = false -> text file sent as ResourceLink.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "EndTurn".to_string(),
+                },
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("sess-embed"),
+                    agent_name: Some("Test ACP".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+            v.input_state.update(cx, |inp, cx| {
+                inp.insert_file(code_path.clone(), None, false, cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    let sent_link = cmd_rx
+        .try_recv()
+        .expect("prompt command sent with embedded_context=false");
+    match sent_link {
+        AcpCommand::SendPrompt(blocks) => {
+            assert_eq!(blocks.len(), 1);
+            match &blocks[0] {
+                ContentBlock::ResourceLink(link) => {
+                    assert_eq!(link.name, "lib.rs");
+                    assert!(link.uri.ends_with("lib.rs"));
+                }
+                other => panic!("expected ResourceLink fallback, got {other:?}"),
+            }
+        }
+        other => panic!("expected SendPrompt, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
