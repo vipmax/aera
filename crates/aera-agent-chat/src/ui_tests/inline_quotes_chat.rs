@@ -585,9 +585,16 @@ fn test_inline_quote_mirrors_in_bottom_composer_bidirectionally(cx: &mut TestApp
         assert_eq!(draft.input.read(cx).value(), "hello");
         assert_eq!(draft.composer_input.read(cx).value(), "hello");
 
-        // Now focus the mirrored composer_input at the bottom and edit from there.
-        let focus = draft.composer_input.focus_handle(cx);
-        window.focus(&focus, cx);
+        // Now scroll to the bottom composer, focus the mirrored composer_input, and edit from there.
+        view.update(cx, |v, cx| {
+            v.scroll_to_end();
+            let focus = v.queue.inline_quote_drafts[0]
+                .composer_input
+                .focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
     });
 
     cx.simulate_keystrokes("space w o r l d enter");
@@ -1745,6 +1752,7 @@ fn test_inline_quote_keeps_separate_main_input_visible_in_composer(cx: &mut Test
                 },
             });
             v.open_inline_quote_from_selection(window, cx);
+            v.scroll_to_end();
         });
         window.draw(cx).clear(cx);
     });
@@ -1806,4 +1814,309 @@ fn test_inline_quote_keeps_separate_main_input_visible_in_composer(cx: &mut Test
         }
         other => panic!("unexpected ACP command: {other:?}"),
     }
+}
+
+#[gpui::test]
+fn test_inline_quote_jump_between_origin_and_composer(cx: &mut TestAppContext) {
+    use std::fmt::Write as _;
+
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let op = v.model.clear_for_replay();
+        v.apply_ops(vec![op]);
+        v
+    });
+    let cx = &mut cx;
+
+    let (draft_id, origin_item_id) = cx.update(|window, cx| {
+        use crate::selection::{ChatSelection, TextAnchor};
+        use gpui::ListOffset;
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state.update(cx, |inp, cx| inp.set_value("go", cx));
+            v.submit_input(cx);
+
+            let mut long_reply = String::from("Anchor target phrase at the top of the reply.");
+            for i in 1..=60 {
+                let _ = write!(
+                    long_reply,
+                    "\n\nSpacer paragraph {i} to push the composer far below."
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(long_reply),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+
+        // Scroll to top so the first agent paragraph is visible, then open an inline quote on it.
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+
+        let origin_ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.raw_text().contains("Anchor target phrase"))
+            .expect("origin paragraph");
+        let origin_item_id = view.read(cx).model.items[origin_ix].id;
+
+        view.update(cx, |v, cx| {
+            v.selection_state.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id: origin_item_id,
+                    offset: 7,
+                },
+                focus: TextAnchor {
+                    item_id: origin_item_id,
+                    offset: 20,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+            assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        });
+        window.draw(cx).clear(cx);
+        let draft_id = view.read(cx).queue.inline_quote_drafts[0].id;
+        (draft_id, origin_item_id)
+    });
+
+    // 1. Scroll down to the bottom composer and focus the composer quote input.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.scroll_to_end();
+            let focus = v.queue.inline_quote_drafts[0]
+                .composer_input
+                .focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert!(
+            v.is_at_bottom(),
+            "expected to be scrolled to bottom composer"
+        );
+        let draft = &v.queue.inline_quote_drafts[0];
+        assert!(
+            draft.composer_input.focus_handle(cx).is_focused(window),
+            "expected composer_input to be focused"
+        );
+        assert!(
+            v.can_jump_to_inline_quote_origin(draft),
+            "attached chat quote must allow jumping back to origin"
+        );
+    });
+
+    // 2. Jump UP from composer quote card back to the original message & inline card.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.jump_to_inline_quote_origin(draft_id, window, cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert!(
+            !v.is_at_bottom(),
+            "jumping to origin at top of long reply must scroll up from bottom"
+        );
+        let draft = &v.queue.inline_quote_drafts[0];
+        assert!(
+            draft.input.focus_handle(cx).is_focused(window),
+            "jumping to origin must focus the inline quote input"
+        );
+        let origin_ix = v
+            .model
+            .items
+            .iter()
+            .position(|b| b.id == origin_item_id)
+            .expect("origin item");
+        let vp = v.list_state.viewport_bounds();
+        let card = v
+            .inline_quote_bounds(draft_id)
+            .or_else(|| v.row_bounds(origin_ix))
+            .expect("origin inline quote must be rendered in viewport");
+        assert!(
+            card.top() >= vp.top() - px(1.) && card.bottom() <= vp.bottom() + px(1.),
+            "origin inline quote ({card:?}) must be scrolled into viewport ({vp:?})"
+        );
+    });
+}
+
+#[gpui::test]
+fn test_jump_to_visible_inline_quote_at_bottom_does_not_teleport_sticky_avatar(
+    cx: &mut TestAppContext,
+) {
+    use std::fmt::Write as _;
+
+    use crate::acp_client::AcpEvent;
+    use crate::selection::{ChatSelection, TextAnchor};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let op = v.model.clear_for_replay();
+        v.apply_ops(vec![op]);
+        v.set_avatar_size(64.0, cx);
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+
+            // Previous long turn to make the chat overflow and stay bottom-pinned.
+            v.input_state.update(cx, |inp, cx| inp.set_value("turn 1", cx));
+            v.submit_input(cx);
+            let mut filler = String::new();
+            for i in 1..=35 {
+                if !filler.is_empty() {
+                    filler.push_str("\n\n");
+                }
+                let _ = write!(filler, "Filler paragraph {i} above the final turn.");
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(filler),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+
+            // Final user + multi-paragraph agent turn completely visible at the bottom.
+            v.input_state
+                .update(cx, |inp, cx| inp.set_value("по моему обратно не надо вообще", cx));
+            v.submit_input(cx);
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(
+                            "Первый абзац ответа.\n\nВторой абзац со словом только внутри.\n\nТретий абзац.",
+                        ),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        assert!(view.read(cx).is_at_bottom());
+
+        let quote_ix = view
+            .read(cx)
+            .model
+            .items
+            .iter()
+            .position(|b| b.raw_text().contains("только"))
+            .expect("second paragraph of final agent turn");
+        let quote_item_id = view.read(cx).model.items[quote_ix].id;
+        let final_agent_turn_id = view.read(cx).model.items[quote_ix].turn_id;
+
+        // Open inline quote on the visible middle paragraph while bottom-pinned.
+        let text = view.read(cx).model.items[quote_ix].raw_text().to_string();
+        let start = text.find("только").expect("word");
+        let end = start + "только".len();
+        view.update(cx, |v, cx| {
+            v.selection_state.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id: quote_item_id,
+                    offset: start,
+                },
+                focus: TextAnchor {
+                    item_id: quote_item_id,
+                    offset: end,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+        });
+        window.draw(cx).clear(cx);
+
+        // Even on Frame 1 right after opening the quote while bottom-pinned, the final
+        // agent turn's avatar must NOT teleport into a sticky overlay at the top!
+        assert_ne!(
+            view.read(cx).scroll.last_render_sticky.active_turn_id,
+            Some(final_agent_turn_id),
+            "opening inline quote on visible row at bottom must not teleport sticky avatar"
+        );
+        window.draw(cx).clear(cx);
+
+        let draft_id = view.read(cx).queue.inline_quote_drafts[0].id;
+        let sticky_before = view.read(cx).scroll.last_render_sticky.clone();
+
+        // Now click the composer quote header to jump to the already-visible origin quote.
+        view.update(cx, |v, cx| {
+            v.jump_to_inline_quote_origin(draft_id, window, cx);
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert_eq!(
+            v.scroll.last_render_sticky, sticky_before,
+            "jumping to an already-visible inline quote at bottom must not alter sticky avatar on frame 1"
+        );
+        assert!(
+            v.queue.inline_quote_drafts[0]
+                .input
+                .focus_handle(cx)
+                .is_focused(window),
+            "jumping to origin must focus the inline quote input"
+        );
+    });
 }

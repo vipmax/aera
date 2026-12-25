@@ -138,7 +138,7 @@ struct CachedCodeRender {
 }
 
 mod compact_tool_row;
-mod composer;
+pub(crate) mod composer;
 mod markdown_image;
 mod mermaid;
 mod subagents;

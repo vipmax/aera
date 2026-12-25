@@ -629,6 +629,19 @@ impl ChatListState {
         let mut s = self.0.borrow_mut();
         s.last_bounds?;
         if let Some(anchor) = s.scroll_anchor {
+            if anchor.item_ix <= s.items.len() && s.all_measured(anchor.item_ix..s.items.len()) {
+                let anchor_y = s.height_before(anchor.item_ix) + anchor.offset_in_item;
+                let max_y = s.max_scroll_offset();
+                if anchor_y > max_y {
+                    let (item_ix, offset_in_item) = s.index_for_y(max_y, true);
+                    if item_ix < s.items.len() && s.all_measured(item_ix..s.items.len()) {
+                        return Some(ListOffset {
+                            item_ix,
+                            offset_in_item,
+                        });
+                    }
+                }
+            }
             return Some(anchor);
         }
         match s.alignment {
@@ -861,30 +874,55 @@ impl StateInner {
         if ix >= self.items.len() {
             return;
         }
-        let prev_anchor = self.scroll_anchor;
-        let mut top = self.logical_scroll_top();
-        let vp_h = self.last_bounds.map_or(px(0.), |b| b.size.height);
-        if ix <= top.item_ix {
-            top = ListOffset {
+        let Some(bounds) = self.last_bounds else {
+            let prev_anchor = self.scroll_anchor;
+            self.scroll_anchor = Some(ListOffset {
                 item_ix: ix,
                 offset_in_item: px(0.),
-            };
-        } else {
-            let goal = (self.height_before(ix + 1) - vp_h).max(px(0.));
-            let cur_y = self.height_before(top.item_ix) + top.offset_in_item;
-            if goal > cur_y {
-                let (start_ix, offset_in_item) = self.index_for_y(goal, false);
-                top = ListOffset {
-                    item_ix: start_ix,
-                    offset_in_item,
-                };
+            });
+            self.pending_anchor_clamp = false;
+            self.pending_item_anchor = None;
+            self.pending_upward_anchor = None;
+            if Self::anchors_differ(prev_anchor, self.scroll_anchor) {
+                self.scroll_dirty = true;
             }
+            if set_pending {
+                self.pending_reveal = Some(ix);
+            }
+            return;
+        };
+
+        let vp_h = bounds.size.height;
+        let top = if self.scroll_anchor.is_none() && self.alignment == ListAlignment::Bottom {
+            let max_y = self.max_scroll_offset();
+            let (item_ix, offset_in_item) = self.index_for_y(max_y, true);
+            ListOffset {
+                item_ix,
+                offset_in_item,
+            }
+        } else {
+            self.logical_scroll_top()
+        };
+        let cur_y = self.height_before(top.item_ix) + top.offset_in_item;
+        let item_top = self.height_before(ix);
+        let item_bottom = self.height_before(ix + 1);
+
+        let already_visible = ix >= top.item_ix
+            && self.all_measured(top.item_ix..ix + 1)
+            && item_top >= cur_y
+            && item_bottom <= cur_y + vp_h;
+        if already_visible {
+            return;
         }
-        self.scroll_anchor = Some(top);
-        self.pending_anchor_clamp = false;
+
+        let moved = if item_top < cur_y {
+            self.scroll_to_y(item_top)
+        } else {
+            item_bottom > cur_y + vp_h && self.scroll_to_y((item_bottom - vp_h).max(px(0.)))
+        };
         self.pending_item_anchor = None;
         self.pending_upward_anchor = None;
-        if Self::anchors_differ(prev_anchor, self.scroll_anchor) {
+        if moved {
             self.scroll_dirty = true;
         }
         if set_pending {

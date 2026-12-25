@@ -182,7 +182,8 @@ impl ChatView {
                 InlineQuoteStyle::LineHeight(line_h) => inp.with_inline_line_height(line_h),
             }
         });
-        let composer_input = cx.new(|cx| PromptInput::new("Write a comment…", cx));
+        let composer_input =
+            cx.new(|cx| PromptInput::new("Write a comment…", cx).with_compact(true));
 
         if !initial_char.is_empty() {
             input.update(cx, |inp, cx| inp.insert_text_at_cursor(initial_char, cx));
@@ -757,17 +758,25 @@ impl ChatView {
             .collect::<Vec<_>>()
             .join(" ");
         let hint_text: SharedString = if preview_raw.is_empty() {
-            "Reply to selection".into()
+            "Selection".into()
         } else {
-            format!("Reply to \"{preview_raw}\"").into()
+            preview_raw.into()
         };
         Arc::new(move |_window, app| {
             let t = ChatTheme::global(app);
-            let danger_bg = t.danger_bg;
-            let danger_fg = t.danger;
-            let user_avatar = weak_chat
+            let hover_bg = t.hover;
+            let (user_avatar, eff_avatar) = weak_chat
                 .upgrade()
-                .and_then(|c| c.read(app).avatars.user_avatar.clone());
+                .map(|c| {
+                    let chat = c.read(app);
+                    (
+                        chat.avatars.user_avatar.clone(),
+                        chat.effective_avatar_size(),
+                    )
+                })
+                .unwrap_or((None, crate::avatar_settings::DEFAULT_AVATAR_SIZE * t.zoom()));
+            let quote_av =
+                crate::blocks_ui::composer::inline_quote_avatar_size(eff_avatar, t.zoom());
             let input_for_drop = slot_input.clone();
             let weak_esc = weak_chat.clone();
             let weak_action = weak_chat.clone();
@@ -776,14 +785,14 @@ impl ChatView {
             div()
                 .id(("md-inline-quote-card", draft_id))
                 .w_full()
-                .pl(px(6.))
+                .pl(px(10.))
                 .pr(px(10.))
                 .py(px(8.))
                 .rounded(px(8.))
                 .bg(t.surface)
                 .flex()
                 .flex_row()
-                .gap(px(8.))
+                .gap(px(10.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_drop(move |paths: &gpui::ExternalPaths, window, cx| {
                     cx.stop_propagation();
@@ -811,15 +820,11 @@ impl ChatView {
                         });
                     }
                 })
-                .child(
-                    div()
-                        .w(px(3.))
-                        .self_stretch()
-                        .my(px(2.))
-                        .flex_shrink_0()
-                        .rounded(px(1.5))
-                        .bg(t.accent),
-                )
+                .child(crate::blocks_ui::composer::render_inline_quote_user_avatar(
+                    user_avatar.as_ref(),
+                    quote_av,
+                    &t,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -839,21 +844,17 @@ impl ChatView {
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
-                                        .items_center()
+                                        .items_stretch()
                                         .gap(px(6.))
-                                        .child(match user_avatar {
-                                            Some(img_src) => gpui::img(img_src)
-                                                .w(px(16.))
-                                                .h(px(16.))
-                                                .rounded_full()
+                                        .child(
+                                            div()
+                                                .w(px(3.))
+                                                .self_stretch()
+                                                .my(px(2.))
                                                 .flex_shrink_0()
-                                                .into_any_element(),
-                                            None => {
-                                                crate::avatar_settings::render_default_user_avatar(
-                                                    16., &t,
-                                                )
-                                            }
-                                        })
+                                                .rounded(px(1.5))
+                                                .bg(t.accent),
+                                        )
                                         .child(
                                             div()
                                                 .flex_1()
@@ -870,13 +871,20 @@ impl ChatView {
                                     div()
                                         .id(("md-iq-cancel", draft_id))
                                         .flex_shrink_0()
-                                        .px(px(5.))
-                                        .py(px(2.))
-                                        .rounded(px(4.))
-                                        .text_size(aera_ui::rem_px(12.))
-                                        .text_color(t.dim)
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .rounded(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .tooltip(|_, cx| {
+                                            crate::agent_panel::HeaderTooltip::new(
+                                                "Remove quote",
+                                                cx,
+                                            )
+                                        })
                                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                             cx.stop_propagation();
                                             let _ = weak_close.update(cx, |this, cx| {
@@ -887,7 +895,13 @@ impl ChatView {
                                                 );
                                             });
                                         })
-                                        .child("×"),
+                                        .child(
+                                            gpui::svg()
+                                                .data(crate::theme::CLOSE_SVG)
+                                                .size(aera_ui::icon_px(11.))
+                                                .text_color(t.muted)
+                                                .flex_shrink_0(),
+                                        ),
                                 ),
                         )
                         .child(div().w_full().min_w_0().child(slot_input.clone())),
@@ -1554,10 +1568,16 @@ impl ChatView {
                 "
 ",
             );
+            let working_dir = self.turn_diff.working_dir.as_deref();
             let formatted = if let Some(ref mb) = draft.multibuffer {
+                let rel_start = crate::turn_diff::normalize_rel_path(&mb.file_path, working_dir);
+                let rel_end = mb
+                    .end_file_path
+                    .as_deref()
+                    .map(|p| crate::turn_diff::normalize_rel_path(p, working_dir));
                 let code_body = format_code_quote_prompt(
-                    &mb.file_path,
-                    mb.end_file_path.as_deref(),
+                    &rel_start,
+                    rel_end.as_deref(),
                     mb.start_lineno,
                     mb.end_lineno,
                     &draft.context_text,
@@ -1583,8 +1603,9 @@ impl ChatView {
                     &joined_user_text,
                 )
             } else if let Some(ref md) = draft.markdown {
+                let rel_path = crate::turn_diff::normalize_rel_path(&md.file_path, working_dir);
                 format_code_quote_prompt(
-                    &md.file_path,
+                    &rel_path,
                     None,
                     md.start_lineno,
                     md.end_lineno,
@@ -1677,5 +1698,135 @@ impl ChatView {
             .iter()
             .find(|(id, _)| *id == draft_id)
             .map(|(_, bounds)| *bounds)
+    }
+
+    pub(crate) fn can_jump_to_inline_quote_origin(&self, draft: &InlineQuoteDraft) -> bool {
+        if let Some(ref mb) = draft.multibuffer {
+            !mb.detached && mb.mb_view.upgrade().is_some()
+        } else if let Some(ref term) = draft.terminal {
+            !term.detached
+        } else if let Some(ref md) = draft.markdown {
+            !md.detached
+        } else if let Some(ref sub) = draft.subagent {
+            !sub.detached && sub.child_chat.upgrade().is_some()
+        } else {
+            self.model.items.iter().any(|b| b.id == draft.item_id)
+        }
+    }
+
+    pub fn jump_to_inline_quote_origin(
+        &mut self,
+        draft_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self
+            .queue
+            .inline_quote_drafts
+            .iter()
+            .find(|d| d.id == draft_id)
+        else {
+            return;
+        };
+
+        let inline_input = draft.input.clone();
+        let composer_input = draft.composer_input.clone();
+        let item_id = draft.item_id;
+        let mb_target = draft.multibuffer.clone();
+        let term_detached = draft.terminal.as_ref().map(|t| t.detached);
+        let md_detached = draft.markdown.as_ref().map(|m| m.detached);
+        let sub_target = draft.subagent.clone();
+
+        if let Some(mb) = mb_target {
+            if mb.detached {
+                let focus = composer_input.focus_handle(cx);
+                window.focus(&focus, cx);
+                return;
+            }
+            if let Some(chat_item_id) = mb.item_id {
+                self.scroll.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
+                if let Some(ix) = self.model.items.iter().position(|b| b.id == chat_item_id) {
+                    self.list_state.scroll_to_reveal_item(ix);
+                }
+            }
+            if let Some(mb_ent) = mb.mb_view.upgrade() {
+                mb_ent.update(cx, |v, cx| {
+                    if let Some(line) = mb.start_lineno {
+                        v.scroll_to_file_line(&mb.file_path, line, cx);
+                    } else {
+                        v.scroll_to_excerpt(mb.start_excerpt_index, cx);
+                    }
+                });
+            }
+            let focus = inline_input.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+
+        if let Some(detached) = term_detached {
+            let focus = if detached {
+                composer_input.focus_handle(cx)
+            } else {
+                inline_input.focus_handle(cx)
+            };
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+
+        if let Some(detached) = md_detached {
+            let focus = if detached {
+                composer_input.focus_handle(cx)
+            } else {
+                inline_input.focus_handle(cx)
+            };
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+
+        if let Some(sub) = sub_target {
+            if !sub.detached
+                && let Some(child_ent) = sub.child_chat.upgrade()
+            {
+                child_ent.update(cx, |child, cx| {
+                    child.scroll.pending_reveal_inline_quote = Some((sub.child_item_id, draft_id));
+                    if let Some(ix) = child
+                        .model
+                        .items
+                        .iter()
+                        .position(|b| b.id == sub.child_item_id)
+                    {
+                        child.list_state.scroll_to_reveal_item(ix);
+                    }
+                    cx.notify();
+                });
+                let focus = inline_input.focus_handle(cx);
+                window.focus(&focus, cx);
+                cx.notify();
+                return;
+            }
+            let focus = composer_input.focus_handle(cx);
+            window.focus(&focus, cx);
+            return;
+        }
+
+        if let Some(ix) = self.model.items.iter().position(|b| b.id == item_id) {
+            let vp = self.list_state.viewport_bounds();
+            let card_already_visible = self
+                .inline_quote_bounds(draft_id)
+                .is_some_and(|card| card.top() >= vp.top() && card.bottom() <= vp.bottom());
+            if !card_already_visible {
+                self.scroll.pending_reveal_inline_quote = Some((item_id, draft_id));
+                self.list_state.scroll_to_reveal_item(ix);
+            }
+            let focus = inline_input.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+        } else {
+            let focus = composer_input.focus_handle(cx);
+            window.focus(&focus, cx);
+        }
     }
 }

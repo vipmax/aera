@@ -1,5 +1,74 @@
 use super::*;
 
+/// Computes the avatar diameter for inline quote cards (placed to the left of the
+/// vertical accent bar), scaling with the user's configured avatar size and UI zoom.
+pub(crate) fn inline_quote_avatar_size(effective_avatar_size: f32, zoom: f32) -> f32 {
+    let scale = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let eff = if effective_avatar_size.is_finite() && effective_avatar_size > 0.0 {
+        effective_avatar_size
+    } else {
+        crate::avatar_settings::DEFAULT_AVATAR_SIZE * scale
+    };
+    (eff * 0.82).clamp(24.0 * scale, 50.0 * scale).round()
+}
+
+fn basename_only(path: &str) -> &str {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path.trim())
+}
+
+fn compact_composer_source_label(draft: &InlineQuoteDraft) -> SharedString {
+    if let Some(ref mb) = draft.multibuffer {
+        let start_name = basename_only(&mb.file_path);
+        let end_name = mb.end_file_path.as_deref().map(basename_only);
+        let loc = crate::quote::format_code_location_range(
+            start_name,
+            end_name,
+            mb.start_lineno,
+            mb.end_lineno,
+        );
+        if !loc.is_empty() {
+            return loc.into();
+        }
+    } else if let Some(ref md) = draft.markdown {
+        let name = basename_only(&md.file_path);
+        let loc = crate::quote::format_code_location(name, md.start_lineno, md.end_lineno);
+        if !loc.is_empty() {
+            return loc.into();
+        }
+    }
+    draft.source_label.clone()
+}
+
+pub(crate) fn render_inline_quote_user_avatar(
+    user_avatar: Option<&Arc<gpui::Image>>,
+    size_px: f32,
+    theme: &ChatTheme,
+) -> AnyElement {
+    let avatar = match user_avatar {
+        Some(img_src) => img(img_src.clone())
+            .w(px(size_px))
+            .h(px(size_px))
+            .rounded_full()
+            .flex_shrink_0()
+            .into_any_element(),
+        None => crate::avatar_settings::render_default_user_avatar(size_px, theme),
+    };
+    div()
+        .self_start()
+        .flex_shrink_0()
+        .child(avatar)
+        .into_any_element()
+}
+
 impl ChatView {
     pub(super) fn render_inline_quote_composer(
         &self,
@@ -7,6 +76,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
+        let quote_av = inline_quote_avatar_size(self.effective_avatar_size(), t.zoom());
         let draft_id = draft.id;
         let input = draft.input.clone();
         let preview_raw = draft
@@ -15,13 +85,12 @@ impl ChatView {
             .collect::<Vec<_>>()
             .join(" ");
         let hint_text: SharedString = if preview_raw.is_empty() {
-            "Reply to selection".into()
+            "Selection".into()
         } else {
-            format!("Reply to \"{preview_raw}\"").into()
+            preview_raw.into()
         };
 
-        let danger_bg = t.danger_bg;
-        let danger_fg = t.danger;
+        let hover_bg = t.hover;
         let owner_for_action = draft.owner_chat.clone();
         let owner_for_esc = draft.owner_chat.clone();
         let owner_for_close = draft.owner_chat.clone();
@@ -30,14 +99,14 @@ impl ChatView {
             .id(("inline-quote-card", draft_id))
             .w_full()
             .my(px(8.))
-            .pl(px(6.))
+            .pl(px(10.))
             .pr(px(10.))
             .py(px(8.))
             .rounded(px(8.))
             .bg(t.surface)
             .flex()
             .flex_row()
-            .gap(px(8.))
+            .gap(px(10.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_drop({
                 let input = input.clone();
@@ -76,15 +145,11 @@ impl ChatView {
                     }
                 }),
             )
-            .child(
-                div()
-                    .w(px(3.))
-                    .self_stretch()
-                    .my(px(2.))
-                    .flex_shrink_0()
-                    .rounded(px(1.5))
-                    .bg(t.accent),
-            )
+            .child(render_inline_quote_user_avatar(
+                self.avatars.user_avatar.as_ref(),
+                quote_av,
+                t,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -104,19 +169,17 @@ impl ChatView {
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .items_center()
+                                    .items_stretch()
                                     .gap(px(6.))
-                                    .child(match &self.avatars.user_avatar {
-                                        Some(img_src) => img(img_src.clone())
-                                            .w(px(16.))
-                                            .h(px(16.))
-                                            .rounded_full()
+                                    .child(
+                                        div()
+                                            .w(px(3.))
+                                            .self_stretch()
+                                            .my(px(2.))
                                             .flex_shrink_0()
-                                            .into_any_element(),
-                                        None => crate::avatar_settings::render_default_user_avatar(
-                                            16., t,
-                                        ),
-                                    })
+                                            .rounded(px(1.5))
+                                            .bg(t.accent),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
@@ -133,13 +196,17 @@ impl ChatView {
                                 div()
                                     .id(("iq-cancel", draft_id))
                                     .flex_shrink_0()
-                                    .px(px(5.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .text_size(aera_ui::rem_px(12.))
-                                    .text_color(t.dim)
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .rounded(px(5.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .tooltip(|_, cx| {
+                                        crate::agent_panel::HeaderTooltip::new("Remove quote", cx)
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
@@ -163,7 +230,13 @@ impl ChatView {
                                             }
                                         }),
                                     )
-                                    .child("×"),
+                                    .child(
+                                        svg()
+                                            .data(crate::theme::CLOSE_SVG)
+                                            .size(aera_ui::icon_px(11.))
+                                            .text_color(t.muted)
+                                            .flex_shrink_0(),
+                                    ),
                             ),
                     )
                     .child(div().w_full().min_w_0().child(input)),
@@ -202,7 +275,6 @@ impl ChatView {
         let ordered_drafts = self.ordered_inline_quote_drafts();
         let has_inline_drafts = !ordered_drafts.is_empty();
         let t = &self.theme;
-        let main_input_border = t.border.opacity(0.6);
 
         let mut composer_blocks: Vec<AnyElement> = Vec::new();
         for draft in ordered_drafts {
@@ -210,11 +282,15 @@ impl ChatView {
             let composer_input = draft.composer_input.clone();
             composer_blocks.push(
                 div()
-                    .w_full()
+                    .mx(px(6.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.surface)
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(5.))
                     .child(self.render_composer_quote_badge(draft, cx))
                     .child(
                         div()
@@ -255,12 +331,6 @@ impl ChatView {
                 .debug_selector(|| "composer-main-input".to_string())
                 .w_full()
                 .min_w_0()
-                .when(has_inline_drafts, |d| {
-                    d.mt(px(2.))
-                        .pt(px(8.))
-                        .border_t_1()
-                        .border_color(main_input_border)
-                })
                 .child(self.input_state.clone())
                 .into_any_element(),
         );
@@ -444,107 +514,96 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
-        let badge_hover = t.user_bubble_hover_bg;
-        let danger_bg = t.danger_bg;
-        let danger_fg = t.danger;
+        let hover_bg = t.hover;
+        let hover_fg = t.fg;
         let draft_id = draft.id;
+        let can_jump = self.can_jump_to_inline_quote_origin(draft);
+        let is_external = draft.multibuffer.is_some()
+            || draft.terminal.is_some()
+            || draft.markdown.is_some()
+            || draft.subagent.is_some();
         let snippet_raw = if draft.selected_text.trim().is_empty() {
             draft.context_text.as_str()
         } else {
             draft.selected_text.as_str()
         };
         let snippet_joined = snippet_raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        let snippet: SharedString = if snippet_joined.is_empty() {
-            "(empty line)".into()
+        let label: SharedString = if is_external {
+            let source = compact_composer_source_label(draft);
+            if snippet_joined.is_empty() {
+                source
+            } else {
+                format!("{source} · {snippet_joined}").into()
+            }
+        } else if snippet_joined.is_empty() {
+            "Selection".into()
         } else {
             snippet_joined.into()
         };
-        let composer_input = draft.composer_input.clone();
-        let group_name: SharedString = format!("composer-iq-badge-grp-{draft_id}").into();
 
         div()
             .id(("composer-iq-badge", draft_id))
-            .group(group_name.clone())
-            .mx(px(6.))
-            .pl(px(6.))
-            .pr(px(8.))
-            .py(px(5.))
-            .rounded(px(6.))
-            .bg(t.user_bubble_bg)
-            .hover(move |s| s.bg(badge_hover))
-            .cursor_pointer()
+            .w_full()
             .flex()
             .items_center()
+            .justify_between()
             .gap(px(8.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |_, _, window, cx| {
-                    cx.stop_propagation();
-                    let focus = composer_input.focus_handle(cx);
-                    window.focus(&focus, cx);
-                }),
-            )
             .child(
                 div()
-                    .w(px(3.))
-                    .self_stretch()
-                    .my(px(2.))
-                    .flex_shrink_0()
-                    .rounded(px(1.5))
-                    .bg(t.accent),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(aera_ui::rem_px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.accent)
-                    .child("❝"),
-            )
-            .child(
-                div()
+                    .id(("composer-iq-origin", draft_id))
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(aera_ui::rem_px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.fg)
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(draft.source_label.clone()),
+                    .items_stretch()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .when(can_jump, |d| {
+                        d.hover(move |s| s.text_color(hover_fg)).tooltip(|_, cx| {
+                            crate::agent_panel::HeaderTooltip::new("Go to original quote", cx)
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.jump_to_inline_quote_origin(draft_id, window, cx);
+                        }),
                     )
                     .child(
                         div()
-                            .font(aera_ui::monospace_font())
-                            .text_size(aera_ui::rem_px(11.))
+                            .w(px(3.))
+                            .self_stretch()
+                            .my(px(2.))
+                            .flex_shrink_0()
+                            .rounded(px(1.5))
+                            .bg(t.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(aera_ui::rem_px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(t.muted)
+                            .when(can_jump, |d| d.hover(move |s| s.text_color(hover_fg)))
                             .whitespace_nowrap()
                             .truncate()
-                            .child(snippet),
+                            .child(label),
                     ),
             )
             .child(
                 div()
                     .id(("composer-iq-remove", draft_id))
                     .flex_shrink_0()
-                    .w(px(18.))
-                    .h(px(18.))
-                    .rounded_full()
-                    .bg(t.control)
-                    .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(5.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(aera_ui::rem_px(10.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(t.muted)
                     .cursor_pointer()
-                    .opacity(0.65)
-                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(|_, cx| crate::agent_panel::HeaderTooltip::new("Remove quote", cx))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -556,8 +615,41 @@ impl ChatView {
                             }
                         }),
                     )
-                    .child("×"),
+                    .child(
+                        svg()
+                            .data(crate::theme::CLOSE_SVG)
+                            .size(aera_ui::icon_px(11.))
+                            .text_color(t.muted)
+                            .flex_shrink_0(),
+                    ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{basename_only, inline_quote_avatar_size};
+
+    #[test]
+    fn inline_quote_avatar_size_scales_and_clamps_cleanly() {
+        assert_eq!(inline_quote_avatar_size(24.0, 1.0), 24.0);
+        assert_eq!(inline_quote_avatar_size(46.0, 1.0), 38.0);
+        assert_eq!(inline_quote_avatar_size(64.0, 1.0), 50.0);
+        assert_eq!(inline_quote_avatar_size(46.0 * 1.5, 1.5), 57.0);
+        assert_eq!(inline_quote_avatar_size(f32::NAN, f32::NAN), 38.0);
+    }
+
+    #[test]
+    fn basename_only_strips_unix_and_windows_directories() {
+        assert_eq!(
+            basename_only(
+                "/Users/max/dev/aera/crates/aera-agent-chat/src/chat_view/inline_quotes.rs"
+            ),
+            "inline_quotes.rs"
+        );
+        assert_eq!(basename_only(r"C:\repo\src\main.rs"), "main.rs");
+        assert_eq!(basename_only("/Users/max/dev/aera/"), "aera");
+        assert_eq!(basename_only("README.md"), "README.md");
     }
 }
