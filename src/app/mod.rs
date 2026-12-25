@@ -423,6 +423,7 @@ pub struct AeraApp {
     /// preserves live terminal tabs, running processes, and scrollback.
     pub(crate) terminal_panels_by_project: HashMap<(PanelId, String), Entity<TerminalPanel>>,
     pub(crate) active_terminal_project_key: Option<String>,
+    pub(crate) conversations_path: Option<PathBuf>,
     pub(crate) project_path: Option<PathBuf>,
     pub(crate) active_remote_project: Option<crate::remote_acp::RemoteProjectTarget>,
     pub(crate) remote_registry: Arc<crate::remote_acp::SharedRemoteHosts>,
@@ -595,11 +596,19 @@ impl AeraApp {
         } else {
             None
         };
+        let raw_conversations_dir = crate::storage::default_conversations_dir();
         let project_path = if startup_remote_key.is_some() {
             None
         } else {
-            saved_current.or_else(|| std::env::current_dir().ok())
+            crate::storage::resolve_startup_project(
+                saved_current,
+                std::env::current_dir().ok(),
+                aera_ui::home_dir().as_deref(),
+                raw_conversations_dir.clone(),
+            )
         };
+        let conversations_path =
+            raw_conversations_dir.map(|dir| aera_ui::canonicalize_path(&dir).unwrap_or(dir));
         if let Some(ref p) = project_path {
             let s = p.to_string_lossy().to_string();
             recent_projects.retain(|item| item != &s);
@@ -1169,12 +1178,20 @@ impl AeraApp {
         let mut history = HistoryState::new(history_search_input);
         history.graph_visible = settings.history_show_graph;
 
+        let is_first_launch = startup.panels.is_none();
+        let mut workspace = Workspace::from_startup(startup.panels, db.clone());
+        if is_first_launch {
+            workspace.select_content(PanelId::Left, PanelContent::Projects);
+            workspace.select_content(PanelId::Center, PanelContent::Agent);
+            workspace.hide(PanelId::Right);
+        }
+
         let db_for_quit = db.clone();
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             panel_focus_handles: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
-            db: db.clone(),
-            workspace: Workspace::from_startup(startup.panels, db),
+            db,
+            workspace,
             theme,
             settings,
             settings_ui: SettingsUiState {
@@ -1200,6 +1217,7 @@ impl AeraApp {
             slots: PanelSlots::default(),
             terminal_panels_by_project: HashMap::new(),
             active_terminal_project_key: None,
+            conversations_path,
             project_path,
             active_remote_project: None,
             remote_registry,
@@ -1531,6 +1549,7 @@ impl AeraApp {
             slots: PanelSlots::default(),
             terminal_panels_by_project: HashMap::new(),
             active_terminal_project_key: None,
+            conversations_path: None,
             project_path: Some(project_dir.clone()),
             active_remote_project: None,
             remote_registry: Arc::default(),

@@ -1154,6 +1154,12 @@ impl AeraApp {
     fn switch_workspace_to_project_kind(&mut self, kind: &ProjectNodeKind, cx: &mut Context<Self>) {
         match kind {
             ProjectNodeKind::Local { path } => {
+                if self.is_conversations_str(path) {
+                    if !self.is_in_conversations() {
+                        self.open_conversations(cx);
+                    }
+                    return;
+                }
                 let current_local = self
                     .active_remote_project
                     .is_none()
@@ -1670,6 +1676,7 @@ impl AeraApp {
     fn projects_tree_state_fingerprint(&self, cx: &App) -> u64 {
         let mut h = DefaultHasher::new();
         self.project_path.hash(&mut h);
+        self.conversations_path.hash(&mut h);
         if let Some(ref remote) = self.active_remote_project {
             true.hash(&mut h);
             remote.host_id.hash(&mut h);
@@ -2348,26 +2355,66 @@ impl AeraApp {
                         .child(msg),
                 )
                 .when(is_query_empty, |empty| {
+                    let has_conversations = self.conversations_path.is_some();
                     empty.child(
                         div()
-                            .id(("projects-empty-open", panel_id.index()))
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(6.0))
-                            .bg(theme.accent.alpha(0.14))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.accent)
-                            .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(theme.accent.alpha(0.22)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_project_popover(
-                                    super::remote::ProjectPopoverTab::Local,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child("Open Project…"),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(has_conversations, |row| {
+                                row.child(
+                                    div()
+                                        .id(("projects-empty-conversations", panel_id.index()))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent.alpha(0.16))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.accent)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .hover(|s| s.bg(theme.accent.alpha(0.24)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_conversations(cx);
+                                        }))
+                                        .child("Open Conversations"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("projects-empty-open", panel_id.index()))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .bg(if has_conversations {
+                                        theme.row_alt_bg()
+                                    } else {
+                                        theme.accent.alpha(0.14)
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if has_conversations {
+                                        theme.foreground
+                                    } else {
+                                        theme.accent
+                                    })
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| {
+                                        if has_conversations {
+                                            s.bg(theme.button_hover_bg())
+                                        } else {
+                                            s.bg(theme.accent.alpha(0.22))
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_project_popover(
+                                            super::remote::ProjectPopoverTab::Local,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Open Project…"),
+                            ),
                     )
                 })
                 .into_any_element()
@@ -2621,11 +2668,15 @@ impl AeraApp {
         let key_for_menu = group.key.clone();
         let kind_for_menu = Arc::clone(&group.kind);
         let kind_for_new = Arc::clone(&group.kind);
-        let folder_icon = if group.collapsed {
+        let is_conversations = self.is_conversations_str(&group.key);
+        let folder_icon = if is_conversations {
+            Icon::Agent
+        } else if group.collapsed {
             Icon::Folder
         } else {
             Icon::FolderOpen
         };
+        let folder_icon_color = theme.gutter_foreground;
         let remote_status_color = match group.kind.as_ref() {
             ProjectNodeKind::Remote { host_id, .. } => Some(self.remote_host_status_color(host_id)),
             ProjectNodeKind::Local { .. } => None,
@@ -2686,7 +2737,7 @@ impl AeraApp {
                             .child(crate::icons::render_icon(
                                 folder_icon,
                                 14.0,
-                                theme.gutter_foreground,
+                                folder_icon_color,
                             )),
                     )
                     .child(
@@ -3696,39 +3747,42 @@ impl AeraApp {
                     ProjectNodeKind::Local { path } => path.clone(),
                     ProjectNodeKind::Remote { remote_path, .. } => remote_path.clone(),
                 };
-                card = card
-                    .child(menu_item(
-                        "project-ctx-new-agent-session",
-                        "New Agent Session",
-                        theme.foreground,
-                        Box::new(move |this, window, cx| {
-                            this.close_project_session_context_menu(cx);
-                            this.project_popover.close();
-                            this.start_new_agent_in_project(&new_kind, window, cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "project-ctx-copy-project-path",
-                        "Copy Path",
-                        theme.foreground,
-                        Box::new(move |this, _, cx| {
-                            cx.write_clipboard(
-                                gpui::ClipboardKind::Standard,
-                                ClipboardItem::new_string(copy_path.clone()),
-                            );
-                            this.close_project_session_context_menu(cx);
-                        }),
-                    ))
-                    .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
-                    .child(menu_item(
-                        "project-ctx-remove-project",
-                        "Remove from Projects",
-                        danger_color,
-                        Box::new(move |this, _, cx| {
-                            this.close_project_session_context_menu(cx);
-                            this.remove_project_from_tree(&remove_key, &remove_kind, cx);
-                        }),
-                    ));
+                let is_conv_target = self.is_conversations_str(key);
+                card = card.child(menu_item(
+                    "project-ctx-new-agent-session",
+                    "New Agent Session",
+                    theme.foreground,
+                    Box::new(move |this, window, cx| {
+                        this.close_project_session_context_menu(cx);
+                        this.project_popover.close();
+                        this.start_new_agent_in_project(&new_kind, window, cx);
+                    }),
+                ));
+                card = card.child(menu_item(
+                    "project-ctx-copy-project-path",
+                    "Copy Path",
+                    theme.foreground,
+                    Box::new(move |this, _, cx| {
+                        cx.write_clipboard(
+                            gpui::ClipboardKind::Standard,
+                            ClipboardItem::new_string(copy_path.clone()),
+                        );
+                        this.close_project_session_context_menu(cx);
+                    }),
+                ));
+                if !is_conv_target {
+                    card = card
+                        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
+                        .child(menu_item(
+                            "project-ctx-remove-project",
+                            "Remove from Projects",
+                            danger_color,
+                            Box::new(move |this, _, cx| {
+                                this.close_project_session_context_menu(cx);
+                                this.remove_project_from_tree(&remove_key, &remove_kind, cx);
+                            }),
+                        ));
+                }
             }
             ProjectContextMenuTarget::Session {
                 target: session_target,

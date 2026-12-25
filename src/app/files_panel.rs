@@ -1238,6 +1238,7 @@ impl AeraApp {
                 .tree
                 .repo_path_mode(repo_root.as_deref(), canonical_repo_root.as_deref());
             let tree_root_for_rows = root_dir.clone();
+            let is_conversations_root = self.is_in_conversations();
 
             div()
                 .relative()
@@ -1335,6 +1336,10 @@ impl AeraApp {
                                         .set(FileRowVisualFlags::IS_SEARCHING, is_searching);
                                     visual_flags.set(FileRowVisualFlags::IS_ROOT, is_root);
                                     visual_flags.set(FileRowVisualFlags::IS_RENAMING, is_renaming);
+                                    visual_flags.set(
+                                        FileRowVisualFlags::IS_CONVERSATIONS_ROOT,
+                                        is_root && is_conversations_root,
+                                    );
                                     Some(render_file_tree_row(
                                         panel_id,
                                         row_idx,
@@ -1552,7 +1557,7 @@ impl RowRelPath {
     }
 }
 
-/// Compact bitflags packing 6 row visual booleans into a single byte.
+/// Compact bitflags packing 7 row visual booleans into a single byte.
 #[derive(Clone, Copy, Default)]
 struct FileRowVisualFlags(u8);
 
@@ -1564,6 +1569,7 @@ impl FileRowVisualFlags {
     const IS_SEARCHING: u8 = 1 << 3;
     const IS_ROOT: u8 = 1 << 4;
     const IS_RENAMING: u8 = 1 << 5;
+    const IS_CONVERSATIONS_ROOT: u8 = 1 << 6;
 
     #[inline]
     const fn set(&mut self, bit: u8, enabled: bool) {
@@ -1611,6 +1617,11 @@ impl FileRowVisuals {
     #[inline]
     const fn is_renaming(self) -> bool {
         (self.flags.0 & FileRowVisualFlags::IS_RENAMING) != 0
+    }
+
+    #[inline]
+    const fn is_conversations_root(self) -> bool {
+        (self.flags.0 & FileRowVisualFlags::IS_CONVERSATIONS_ROOT) != 0
     }
 }
 
@@ -1757,7 +1768,11 @@ fn render_file_tree_row(
         })
         .flatten();
     let full_path = Arc::clone(&entry.full_path);
-    let name = gpui::SharedString::from(Arc::clone(&entry.name));
+    let name = if visuals.is_conversations_root() {
+        gpui::SharedString::new_static("Conversations")
+    } else {
+        gpui::SharedString::from(Arc::clone(&entry.name))
+    };
     let can_preview_md = !is_dir && is_markdown_path(&entry.name);
     let (md_rel_path, ctx_rel_path, click_rel_path) = if is_dir {
         (None, Arc::clone(&entry.relative_path), rel_path)

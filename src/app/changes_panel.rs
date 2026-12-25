@@ -200,7 +200,11 @@ impl AeraApp {
 
         let list_body = if count == 0 {
             let msg = if self.repo_root.is_none() {
-                "Not a git repository"
+                if self.is_in_conversations() {
+                    "Conversations (no Git)"
+                } else {
+                    "Not a git repository"
+                }
             } else if !is_query_empty {
                 "No matching files"
             } else if is_commit_mode {

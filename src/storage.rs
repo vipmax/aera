@@ -47,6 +47,105 @@ pub fn default_image_cache_dir() -> Option<PathBuf> {
     Some(home.join("aera").join("cache").join("images"))
 }
 
+/// Default personal conversations folder (`~/aera/conversations`) so users can chat and
+/// store files without opening a Git repository or choosing a project folder first.
+///
+/// Returns `None` under `cfg(test)` so tests never read or mutate real user data.
+pub fn default_conversations_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let home = aera_ui::home_dir()?;
+    Some(home.join("aera").join("conversations"))
+}
+
+/// Ensures `dir` exists on disk and returns its canonicalized path.
+pub fn ensure_conversations_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() && fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    Some(aera_ui::canonicalize_path(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+/// Returns `true` when `dir` looks like a generic OS/launcher working directory
+/// (filesystem root, `$HOME`, app bundle, or OS system folder) rather than a concrete
+/// project directory passed via CLI.
+pub fn is_generic_launch_dir(dir: &Path, home: Option<&Path>) -> bool {
+    if dir.parent().is_none() {
+        return true;
+    }
+    if let Some(home_dir) = home {
+        if dir == home_dir {
+            return true;
+        }
+        if let (Ok(canon_dir), Ok(canon_home)) = (
+            aera_ui::canonicalize_path(dir),
+            aera_ui::canonicalize_path(home_dir),
+        ) && canon_dir == canon_home
+        {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if dir.starts_with("/Applications")
+            || dir.starts_with("/System")
+            || dir.starts_with("/usr")
+            || dir == Path::new("/bin")
+            || dir == Path::new("/sbin")
+        {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if dir.starts_with("/usr") || dir == Path::new("/bin") || dir == Path::new("/sbin") {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let s = dir.to_string_lossy();
+        let lower = s.to_ascii_lowercase();
+        if lower.contains("\\windows\\system32")
+            || lower.ends_with("\\windows")
+            || lower.contains("\\program files")
+            || lower.contains("\\appdata\\local\\programs")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Chooses the initial local folder on startup:
+/// 1. Last saved project (when `restore_last_project` is enabled and the folder exists),
+/// 2. Concrete CLI `cwd` (when not a generic OS launch directory),
+/// 3. Built-in personal `conversations` folder (created on demand),
+/// 4. Fallback `cwd`.
+pub fn resolve_startup_project(
+    saved: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    home: Option<&Path>,
+    conversations: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(saved_dir) = saved.filter(|p| p.is_dir()) {
+        return Some(aera_ui::canonicalize_path(&saved_dir).unwrap_or(saved_dir));
+    }
+    let valid_cwd = cwd.filter(|p| p.is_dir());
+    if let Some(ref cwd_dir) = valid_cwd
+        && !is_generic_launch_dir(cwd_dir, home)
+    {
+        return Some(aera_ui::canonicalize_path(cwd_dir).unwrap_or_else(|_| cwd_dir.clone()));
+    }
+    if let Some(conv_dir) = conversations
+        && let Some(ensured) = ensure_conversations_dir(&conv_dir)
+    {
+        return Some(ensured);
+    }
+    valid_cwd.map(|p| aera_ui::canonicalize_path(&p).unwrap_or(p))
+}
+
 /// Thin wrapper around a SQLite connection managing the `aera` schema.
 #[derive(Debug)]
 pub struct Database {
@@ -3791,5 +3890,79 @@ mod tests {
         assert_eq!(snippets.len(), 1);
         assert_eq!(snippets[0].0, "parent-blob-1");
         assert!(snippets[0].1.contains("unique_subagent_phrase_42"));
+    }
+
+    #[test]
+    fn startup_project_resolves_saved_cli_cwd_or_conversations() {
+        let base = std::env::temp_dir().join(format!(
+            "aera-conv-startup-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        let home = base.join("home");
+        let repo = base.join("my-repo");
+        let saved = base.join("saved-repo");
+        let conversations = base.join("aera").join("conversations");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&saved).expect("mkdir saved");
+
+        // 1. Saved project wins when valid.
+        let picked = resolve_startup_project(
+            Some(saved.clone()),
+            Some(repo.clone()),
+            Some(&home),
+            Some(conversations.clone()),
+        )
+        .expect("saved picked");
+        assert_eq!(
+            picked,
+            aera_ui::canonicalize_path(&saved).unwrap_or(saved.clone())
+        );
+
+        // 2. Concrete CLI cwd wins when there is no saved project.
+        let picked = resolve_startup_project(
+            None,
+            Some(repo.clone()),
+            Some(&home),
+            Some(conversations.clone()),
+        )
+        .expect("cwd picked");
+        assert_eq!(
+            picked,
+            aera_ui::canonicalize_path(&repo).unwrap_or(repo.clone())
+        );
+
+        // 3. Generic launch dir ($HOME or filesystem root) falls back to creating Conversations.
+        assert!(!conversations.exists());
+        let picked = resolve_startup_project(
+            None,
+            Some(home.clone()),
+            Some(&home),
+            Some(conversations.clone()),
+        )
+        .expect("conversations picked for home cwd");
+        assert!(conversations.is_dir());
+        assert_eq!(
+            picked,
+            aera_ui::canonicalize_path(&conversations).unwrap_or(conversations.clone())
+        );
+
+        let root_path = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+        assert!(is_generic_launch_dir(&root_path, Some(&home)));
+        let picked_from_root = resolve_startup_project(
+            None,
+            Some(root_path),
+            Some(&home),
+            Some(conversations.clone()),
+        )
+        .expect("conversations picked for root cwd");
+        assert_eq!(
+            picked_from_root,
+            aera_ui::canonicalize_path(&conversations).unwrap_or(conversations)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

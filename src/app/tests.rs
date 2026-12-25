@@ -5873,3 +5873,90 @@ fn remote_file_context_menu_enables_file_management_without_local_os_actions(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn conversations_appear_in_lists_and_open_lazily(cx: &mut gpui::TestAppContext) {
+    use super::remote::ProjectPopoverTab;
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let base = std::env::temp_dir().join(format!(
+        "aera-app-conversations-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let other_dir = base.join("other-project");
+    let conv_dir = base.join("aera-conv").join("conversations");
+    std::fs::create_dir_all(&other_dir).expect("mkdir other");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(other_dir.clone(), window, cx);
+        app.disable_live_file_watcher = true;
+        app.disable_terminal_pty = true;
+        app.conversations_path = Some(conv_dir.clone());
+        app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Files, cx);
+        app.sync_agent_store_projects(cx);
+        app
+    });
+    cx.run_until_parked();
+
+    // Conversations is listed as a normal item in the Agent picker, Projects panel, and Recent popover.
+    let agent_has_conversations = window
+        .read_with(cx, |app, cx| {
+            app.agent_store
+                .read(cx)
+                .recent_projects()
+                .iter()
+                .any(|p| p.name == "Conversations")
+        })
+        .expect("read agent store");
+    assert!(agent_has_conversations);
+
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    window
+        .read_with(cx, |app, _| {
+            let has_conv = app
+                .projects_panel
+                .tree_cache
+                .as_ref()
+                .is_some_and(|c| c.groups.iter().any(|g| g.name.as_ref() == "Conversations"));
+            assert!(has_conv);
+        })
+        .expect("read projects panel cache");
+
+    window
+        .update(cx, |app, window, cx| {
+            app.open_project_popover(ProjectPopoverTab::Recent, window, cx);
+        })
+        .expect("open popover");
+    cx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(vcx.debug_bounds("recent-project-row-0").is_some());
+
+    // Opening Conversations lazily creates the directory on disk and labels it "Conversations".
+    assert!(!conv_dir.exists());
+    window
+        .update(cx, |app, _, cx| {
+            app.open_conversations(cx);
+        })
+        .expect("open conversations");
+    cx.run_until_parked();
+    assert!(conv_dir.is_dir());
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.is_in_conversations());
+            assert_eq!(app.current_project_name(), "Conversations");
+            assert!(app.repo_root.is_none());
+        })
+        .expect("read conversations state");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

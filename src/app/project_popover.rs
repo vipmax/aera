@@ -47,9 +47,51 @@ impl UnifiedRecentProject {
 }
 
 impl AeraApp {
+    #[inline]
+    pub(super) fn is_conversations_path(&self, path: &Path) -> bool {
+        self.conversations_path
+            .as_deref()
+            .is_some_and(|dir| dir == path)
+    }
+
+    #[inline]
+    pub(super) fn is_conversations_str(&self, path: &str) -> bool {
+        self.conversations_path
+            .as_deref()
+            .is_some_and(|dir| dir == Path::new(path))
+    }
+
+    #[inline]
+    pub(super) fn is_in_conversations(&self) -> bool {
+        self.active_remote_project.is_none()
+            && self
+                .project_path
+                .as_deref()
+                .is_some_and(|p| self.is_conversations_path(p))
+    }
+
+    pub(crate) fn open_conversations(&mut self, cx: &mut Context<Self>) {
+        let Some(conv_dir) = self.conversations_path.clone() else {
+            return;
+        };
+        let Some(ensured) = crate::storage::ensure_conversations_dir(&conv_dir) else {
+            self.project_popover.error = Some(format!(
+                "Failed to create conversations folder: {}",
+                conv_dir.display()
+            ));
+            cx.notify();
+            return;
+        };
+        self.conversations_path = Some(ensured.clone());
+        self.open_project(ensured, cx);
+    }
+
     pub(super) fn current_project_name_cow(&self) -> std::borrow::Cow<'_, str> {
         if let Some(ref remote) = self.active_remote_project {
             return std::borrow::Cow::Owned(remote.display_name());
+        }
+        if self.is_in_conversations() {
+            return std::borrow::Cow::Borrowed("Conversations");
         }
         self.project_path
             .as_deref()
@@ -184,7 +226,11 @@ impl AeraApp {
         };
         match first {
             UnifiedRecentProject::Local { path, .. } => {
-                self.open_project(PathBuf::from(path), cx);
+                if self.is_conversations_str(&path) {
+                    self.open_conversations(cx);
+                } else {
+                    self.open_project(PathBuf::from(path), cx);
+                }
             }
             UnifiedRecentProject::Remote {
                 host_id,
@@ -298,7 +344,11 @@ impl AeraApp {
         }
 
         let watch_root = new_repo_root.unwrap_or(resolved);
-        if let Some((watcher, rx)) = RepoWatcher::start(watch_root.clone()) {
+        #[cfg(test)]
+        let start_watcher = !self.disable_live_file_watcher;
+        #[cfg(not(test))]
+        let start_watcher = true;
+        if start_watcher && let Some((watcher, rx)) = RepoWatcher::start(watch_root.clone()) {
             self.agent_store.update(cx, |store, cx| {
                 store.set_watched_root(Some(watch_root), cx);
             });
@@ -364,12 +414,16 @@ impl AeraApp {
         }
     }
 
-    fn local_project_entry(path_str: &str) -> UnifiedRecentProject {
-        let name = Path::new(path_str)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| path_str.to_string());
+    fn local_project_entry(&self, path_str: &str) -> UnifiedRecentProject {
+        let name = if self.is_conversations_str(path_str) {
+            "Conversations".to_string()
+        } else {
+            Path::new(path_str)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path_str.to_string())
+        };
         UnifiedRecentProject::Local {
             path: path_str.to_string(),
             name,
@@ -408,7 +462,7 @@ impl AeraApp {
                     }
                 }
             } else if local_set.contains(key.as_str()) && seen_keys.insert(key.clone()) {
-                let entry = Self::local_project_entry(key);
+                let entry = self.local_project_entry(key);
                 if entry.matches_query(query_lower) {
                     items.push(entry);
                 }
@@ -417,7 +471,7 @@ impl AeraApp {
 
         for path_str in &self.project_popover.recent_projects {
             if seen_keys.insert(path_str.clone()) {
-                let entry = Self::local_project_entry(path_str);
+                let entry = self.local_project_entry(path_str);
                 if entry.matches_query(query_lower) {
                     items.push(entry);
                 }
@@ -435,11 +489,28 @@ impl AeraApp {
             }
         }
 
+        if let Some(ref conv_path) = self.conversations_path {
+            let conv_str = conv_path.to_string_lossy().into_owned();
+            if seen_keys.insert(conv_str.clone()) {
+                let entry = self.local_project_entry(&conv_str);
+                if entry.matches_query(query_lower) {
+                    items.push(entry);
+                }
+            }
+        }
+
         items
     }
 
     fn total_recent_projects_count(&self) -> usize {
-        self.project_popover.recent_projects.len() + self.remote_projects.len()
+        let extra_conv = usize::from(self.conversations_path.as_deref().is_some_and(|dir| {
+            !self
+                .project_popover
+                .recent_projects
+                .iter()
+                .any(|p| Path::new(p) == dir)
+        }));
+        self.project_popover.recent_projects.len() + self.remote_projects.len() + extra_conv
     }
 
     pub(crate) fn sync_agent_store_projects(&self, cx: &mut Context<Self>) {
@@ -575,7 +646,15 @@ impl AeraApp {
         }
 
         let raw_path = PathBuf::from(key);
-        let resolved = aera_ui::canonicalize_path(&raw_path).unwrap_or(raw_path);
+        let resolved = if self.is_conversations_path(&raw_path) {
+            let Some(ensured) = crate::storage::ensure_conversations_dir(&raw_path) else {
+                return;
+            };
+            self.conversations_path = Some(ensured.clone());
+            ensured
+        } else {
+            aera_ui::canonicalize_path(&raw_path).unwrap_or(raw_path)
+        };
         if !resolved.is_dir() {
             return;
         }
@@ -586,11 +665,15 @@ impl AeraApp {
             });
             return;
         }
-        let name = resolved
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| resolved_key.clone());
+        let name = if self.is_conversations_path(&resolved) {
+            "Conversations".to_string()
+        } else {
+            resolved
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| resolved_key.clone())
+        };
         let repo_root = crate::git::find_repo_root(&resolved);
         let initial_cwd = repo_root.clone().unwrap_or_else(|| resolved.clone());
 
@@ -961,6 +1044,7 @@ impl AeraApp {
         }
 
         let entries = self.unified_recent_projects(&query_lower);
+
         let current_local_str = if self.active_remote_project.is_none() {
             self.project_path
                 .as_deref()
@@ -1081,6 +1165,7 @@ impl AeraApp {
         match entry {
             UnifiedRecentProject::Local { path, name } => {
                 let is_current = current_local_str == Some(path.as_str());
+                let is_conversations = self.is_conversations_str(&path);
                 let path_for_open = PathBuf::from(&path);
                 let path_for_menu = path.clone();
                 let key_for_menu = path.clone();
@@ -1102,7 +1187,11 @@ impl AeraApp {
                     .gap(px(8.0))
                     .cursor(CursorStyle::PointingHand)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_project(path_for_open.clone(), cx);
+                        if is_conversations {
+                            this.open_conversations(cx);
+                        } else {
+                            this.open_project(path_for_open.clone(), cx);
+                        }
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -1127,7 +1216,11 @@ impl AeraApp {
                             .items_center()
                             .gap(px(8.0))
                             .child(crate::icons::render_icon(
-                                Icon::Files,
+                                if is_conversations {
+                                    Icon::Agent
+                                } else {
+                                    Icon::Files
+                                },
                                 14.0,
                                 if is_current {
                                     theme.accent
