@@ -513,13 +513,15 @@ impl<V: 'static> Element for TerminalInputElement<V> {
                     );
                 }
                 if self.is_focused {
-                    window.paint_quad(fill(
+                    let mut caret = fill(
                         Bounds::new(
                             point(bounds.origin.x, bounds.origin.y + px(metrics.caret_y_off)),
                             size(px(1.5), px(metrics.caret_h)),
                         ),
                         theme.accent,
-                    ));
+                    );
+                    caret.corner_radii = gpui::Corners::all(px(0.75));
+                    window.paint_quad(caret);
                 }
                 return;
             }
@@ -566,13 +568,15 @@ impl<V: 'static> Element for TerminalInputElement<V> {
 
                 if self.is_focused && cursor_pos >= line_start && cursor_pos <= line_end {
                     let cx_px = shaped.x_for_index(cursor_pos - line_start);
-                    window.paint_quad(fill(
+                    let mut caret = fill(
                         Bounds::new(
                             point(text_x + cx_px, y + px(metrics.caret_y_off)),
                             size(px(1.5), px(metrics.caret_h)),
                         ),
                         theme.accent,
-                    ));
+                    );
+                    caret.corner_radii = gpui::Corners::all(px(0.75));
+                    window.paint_quad(caret);
                 }
             }
         });

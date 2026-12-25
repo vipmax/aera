@@ -6,10 +6,20 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use gpui::{
-    App, Bounds, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Font, Hsla,
+    App, Bounds, Corners, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Font, Hsla,
     PaintQuad, Pixels, Point, SharedString, Style, TextRun, UnderlineStyle, Window, WrappedLine,
     fill, point, px, relative, size,
 };
+
+const CARET_WIDTH: Pixels = px(2.);
+const CARET_CORNER_RADIUS: Pixels = px(1.);
+
+#[inline]
+fn caret_quad(origin: Point<Pixels>, height: Pixels, color: Hsla) -> PaintQuad {
+    let mut quad = fill(Bounds::new(origin, size(CARET_WIDTH, height)), color);
+    quad.corner_radii = Corners::all(CARET_CORNER_RADIUS);
+    quad
+}
 
 use super::TextInputTheme;
 
@@ -566,10 +576,7 @@ pub fn prepaint_text_segment(
 
     if shaped.is_empty() {
         if cursor_offset >= seg_range.start && cursor_offset <= seg_range.end {
-            cursor = Some(fill(
-                Bounds::new(bounds.origin, size(px(2.), line_height)),
-                theme.cursor,
-            ));
+            cursor = Some(caret_quad(bounds.origin, line_height, theme.cursor));
         }
     } else {
         let mut cur_y = bounds.top();
@@ -629,11 +636,9 @@ pub fn prepaint_text_segment(
                 let pt = line
                     .position_for_index(local, line_height)
                     .unwrap_or_default();
-                cursor = Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + pt.x, cur_y + pt.y),
-                        size(px(2.), line_height),
-                    ),
+                cursor = Some(caret_quad(
+                    point(bounds.left() + pt.x, cur_y + pt.y),
+                    line_height,
                     theme.cursor,
                 ));
             }
@@ -642,11 +647,9 @@ pub fn prepaint_text_segment(
             byte_acc += line_len + 1;
         }
         if cursor.is_none() && cursor_offset >= seg_range.start && cursor_offset <= seg_range.end {
-            cursor = Some(fill(
-                Bounds::new(
-                    point(bounds.left(), bounds.bottom() - line_height),
-                    size(px(2.), line_height),
-                ),
+            cursor = Some(caret_quad(
+                point(bounds.left(), bounds.bottom() - line_height),
+                line_height,
                 theme.cursor,
             ));
         }

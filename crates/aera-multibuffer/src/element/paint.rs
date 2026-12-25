@@ -471,7 +471,9 @@ impl MultiBufferElement {
                 ctx.caret_painted_visible.set(true);
             }
             if ctx.cursor_visible && cursor_x >= gutter_edge_x {
-                window.paint_quad(fill(cursor_bounds, theme.cursor));
+                let mut cursor_quad = fill(cursor_bounds, theme.cursor);
+                cursor_quad.corner_radii = gpui::Corners::all(px(1.0));
+                window.paint_quad(cursor_quad);
             }
         }
     }
