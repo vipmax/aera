@@ -938,10 +938,30 @@ impl ChatView {
             cx,
         );
         if let Some(marker) = list_marker {
-            let marker_min_w = if marker.ends_with('.') {
-                self.theme.scaled_px(16.)
+            let marker_el: AnyElement = if marker.as_ref() == "•" {
+                let dot_size = self.theme.scaled_px(5.);
+                div()
+                    .flex_shrink_0()
+                    .w(self.theme.scaled_px(10.))
+                    .h(line_h)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(dot_size)
+                            .h(dot_size)
+                            .rounded_full()
+                            .bg(self.theme.muted),
+                    )
+                    .into_any_element()
             } else {
-                self.theme.scaled_px(8.)
+                div()
+                    .flex_shrink_0()
+                    .min_w(self.theme.scaled_px(16.))
+                    .text_color(self.theme.muted)
+                    .child(marker)
+                    .into_any_element()
             };
             return div()
                 .id(("txt-row", item.id))
@@ -953,13 +973,7 @@ impl ChatView {
                 .line_height(line_h)
                 .font_weight(weight)
                 .text_color(base_color)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .min_w(marker_min_w)
-                        .text_color(self.theme.muted)
-                        .child(marker),
-                )
+                .child(marker_el)
                 .child(div().flex_1().min_w_0().child(body))
                 .into_any_element();
         }
