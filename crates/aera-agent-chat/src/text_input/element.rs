@@ -19,6 +19,13 @@ pub(super) enum Segment {
     Image { byte_offset: usize, image_ix: usize },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ImageSegmentLayout {
+    pub start: usize,
+    pub end: usize,
+    pub bounds: Bounds<Pixels>,
+}
+
 pub(super) struct TextSegmentElement {
     pub input: Entity<PromptInput>,
     pub shape_cache: TextSegmentLayoutCache,
@@ -147,6 +154,14 @@ impl Element for TextSegmentElement {
             window,
             cx,
         );
+        if self.register_input_handler {
+            let input = self.input.clone();
+            window.on_mouse_event::<gpui::MouseMoveEvent>(move |ev, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble && input.read(cx).core.is_selecting {
+                    input.update(cx, |inp, cx| inp.on_mouse_move(ev, window, cx));
+                }
+            });
+        }
         if let Some(caret_in_mask) = caret_visible
             && window.is_window_active()
             && focus_handle.is_focused(window)

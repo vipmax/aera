@@ -765,6 +765,45 @@ pub fn paint_text_segment<V: EntityInputHandler + 'static>(
     caret_visible_in_mask
 }
 
+/// Hit-tests `pos` within a single [`TextSegmentLayout`] and returns the nearest UTF-8 byte offset
+/// clamped to `seg.range.start..=seg.range.end`.
+pub fn index_for_single_segment_mouse_position(
+    seg: &TextSegmentLayout,
+    pos: Point<Pixels>,
+    fallback_line_height: Pixels,
+) -> usize {
+    if seg.lines.is_empty() {
+        return seg.range.start;
+    }
+    let line_height = if seg.line_height > px(0.) {
+        seg.line_height
+    } else {
+        fallback_line_height
+    };
+    let rel_y = (pos.y - seg.bounds.top()).max(px(0.));
+    let rel_x = (pos.x - seg.bounds.left()).max(px(0.));
+    let mut cur_y = px(0.);
+    let mut byte_acc = seg.range.start;
+    let last_ix = seg.lines.len() - 1;
+    for (ix, line) in seg.lines.iter().enumerate() {
+        let h = line.size(line_height).height.max(line_height);
+        if rel_y < cur_y + h || ix == last_ix {
+            // Keep `local_y` strictly inside `[0, h)` so GPUI's `(y / line_height) as usize`
+            // never steps past the last wrap boundary on an exact bottom-edge hit.
+            let max_local_y = (h - px(0.001)).max(px(0.));
+            let local_y = (rel_y - cur_y).clamp(px(0.), max_local_y);
+            let local_ix = match line.closest_index_for_position(point(rel_x, local_y), line_height)
+            {
+                Ok(i) | Err(i) => i,
+            };
+            return (byte_acc + local_ix).min(seg.range.end);
+        }
+        cur_y += h;
+        byte_acc += line.len() + 1;
+    }
+    seg.range.end
+}
+
 /// Hit-tests `pos` across cached segment layouts and returns the nearest UTF-8 byte offset.
 pub fn index_for_segment_mouse_position(
     content: &str,
@@ -780,35 +819,7 @@ pub fn index_for_segment_mouse_position(
             return if seg_ix == 0 { 0 } else { seg.range.start };
         }
         if pos.y <= seg.bounds.bottom() {
-            if seg.lines.is_empty() {
-                return seg.range.start;
-            }
-            let line_height = if seg.line_height > px(0.) {
-                seg.line_height
-            } else {
-                fallback_line_height
-            };
-            let rel_y = (pos.y - seg.bounds.top()).max(px(0.));
-            let rel_x = (pos.x - seg.bounds.left()).max(px(0.));
-            let mut cur_y = px(0.);
-            let mut byte_acc = seg.range.start;
-            let last_ix = seg.lines.len() - 1;
-            for (ix, line) in seg.lines.iter().enumerate() {
-                let h = line.size(line_height).height.max(line_height);
-                if rel_y < cur_y + h || ix == last_ix {
-                    // Keep `local_y` strictly inside `[0, h)` so GPUI's `(y / line_height) as usize`
-                    // never steps past the last wrap boundary on an exact bottom-edge hit.
-                    let max_local_y = (h - px(0.001)).max(px(0.));
-                    let local_y = (rel_y - cur_y).clamp(px(0.), max_local_y);
-                    let local_ix =
-                        match line.closest_index_for_position(point(rel_x, local_y), line_height) {
-                            Ok(i) | Err(i) => i,
-                        };
-                    return (byte_acc + local_ix).min(seg.range.end);
-                }
-                cur_y += h;
-                byte_acc += line.len() + 1;
-            }
+            return index_for_single_segment_mouse_position(seg, pos, fallback_line_height);
         }
     }
     content.len()

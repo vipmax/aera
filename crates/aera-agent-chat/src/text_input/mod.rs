@@ -21,7 +21,7 @@ use aera_ui::text_input::{
     CaretBlinkState, TextEditCore, TextSelectionMode,
     element::{
         TextSegmentLayout, TextSegmentLayoutCache, cursor_screen_pos_in_segments,
-        index_for_segment_mouse_position,
+        index_for_segment_mouse_position, index_for_single_segment_mouse_position,
     },
     normalize_line_endings, resume_caret_blink, sync_caret_blink,
 };
@@ -35,7 +35,7 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use self::element::{Segment, TextSegmentElement};
+use self::element::{ImageSegmentLayout, Segment, TextSegmentElement};
 use crate::image_viewer::ImageViewerItem;
 use crate::inline_image::{
     BoundedInlineImageCache, INLINE_IMAGE_FALLBACK_SIZE, INLINE_IMAGE_MARKER,
@@ -85,6 +85,7 @@ pub struct PromptInput {
     images: Vec<InlineImage>,
     image_cache: Rc<RefCell<BoundedInlineImageCache>>,
     pub(super) segment_layouts: Vec<TextSegmentLayout>,
+    image_layouts: Vec<ImageSegmentLayout>,
     segment_caches: Vec<TextSegmentLayoutCache>,
     zoom_pill: ZoomPillTimer,
     pub(super) blink: CaretBlinkState,
@@ -132,6 +133,7 @@ impl PromptInput {
             images: Vec::new(),
             image_cache: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
             segment_layouts: Vec::new(),
+            image_layouts: Vec::new(),
             segment_caches: Vec::new(),
             zoom_pill: ZoomPillTimer::default(),
             blink: CaretBlinkState::default(),
@@ -982,12 +984,18 @@ impl PromptInput {
     }
 
     fn move_to_line_start(&mut self, _: &MoveToLineStart, _: &mut Window, cx: &mut Context<Self>) {
-        let start = self.core.line_bounds_at(self.core.cursor_offset()).start;
+        let start = self
+            .core
+            .line_bounds_at_with_stop(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER))
+            .start;
         self.move_to(start, cx);
     }
 
     fn move_to_line_end(&mut self, _: &MoveToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
-        let end = self.core.line_bounds_at(self.core.cursor_offset()).end;
+        let end = self
+            .core
+            .line_bounds_at_with_stop(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER))
+            .end;
         self.move_to(end, cx);
     }
 
@@ -1134,12 +1142,18 @@ impl PromptInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let start = self.core.line_bounds_at(self.core.cursor_offset()).start;
+        let start = self
+            .core
+            .line_bounds_at_with_stop(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER))
+            .start;
         self.select_to(start, cx);
     }
 
     fn select_to_line_end(&mut self, _: &SelectToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
-        let end = self.core.line_bounds_at(self.core.cursor_offset()).end;
+        let end = self
+            .core
+            .line_bounds_at_with_stop(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER))
+            .end;
         self.select_to(end, cx);
     }
 
@@ -1242,9 +1256,10 @@ impl PromptInput {
             if cursor == 0 {
                 return;
             }
-            let line_start = self.core.content[..cursor]
-                .rfind('\n')
-                .map_or(0, |idx| idx + 1);
+            let line_start = self
+                .core
+                .line_bounds_at_with_stop(cursor, Some(INLINE_IMAGE_MARKER))
+                .start;
             let target = if line_start < cursor {
                 line_start
             } else {
@@ -1266,7 +1281,10 @@ impl PromptInput {
             if cursor >= self.core.content.len() {
                 return;
             }
-            let line_end = self.core.line_bounds_at(cursor).end;
+            let line_end = self
+                .core
+                .line_bounds_at_with_stop(cursor, Some(INLINE_IMAGE_MARKER))
+                .end;
             let target = if line_end > cursor {
                 line_end
             } else {
@@ -1455,26 +1473,84 @@ impl PromptInput {
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
-    #[inline]
-    fn mouse_position_index(&self, pos: Point<Pixels>) -> usize {
-        // When a leading empty text slot before an image is collapsed, clicking next to the
-        // image should place the caret right after the leading image instead of popping open
-        // a blank line above it (use Up/Home/Left or drag-select to jump before byte 0).
-        if let Some(first) = self.segment_layouts.first()
-            && first.range.start > 0
-            && pos.y < first.bounds.top()
-        {
-            return first.range.start;
+    fn mouse_position_index(&self, pos: Point<Pixels>, anchor: Option<usize>) -> usize {
+        if self.core.content.is_empty() {
+            return 0;
         }
-        index_for_segment_mouse_position(
-            &self.core.content,
-            &self.segment_layouts,
-            pos,
-            self.effective_line_height(),
-        )
+        let line_height = self.effective_line_height();
+        if self.images.is_empty() && self.image_layouts.is_empty() {
+            return index_for_segment_mouse_position(
+                &self.core.content,
+                &self.segment_layouts,
+                pos,
+                line_height,
+            );
+        }
+
+        // 1. Direct vertical hit on any non-empty text segment.
+        for seg in self.segment_layouts.iter().filter(|s| !s.range.is_empty()) {
+            if pos.y >= seg.bounds.top() && pos.y <= seg.bounds.bottom() {
+                return index_for_single_segment_mouse_position(seg, pos, line_height);
+            }
+        }
+
+        // 2. Direct vertical hit on an inline image's row:
+        //    - Left of the image (`pos.x <= left`) is before the image (`start`).
+        //    - Right of the image (`pos.x >= right`) is after the image (`end`).
+        //    - Directly over the image during a drag stays on the anchor's side until the
+        //      pointer clears the far edge of the image (or moves past its top/bottom).
+        for img in &self.image_layouts {
+            if pos.y >= img.bounds.top() && pos.y <= img.bounds.bottom() {
+                if pos.x <= img.bounds.left() {
+                    return img.start;
+                }
+                if pos.x >= img.bounds.right() {
+                    return img.end;
+                }
+                return match anchor {
+                    Some(a) if a <= img.start => img.start,
+                    Some(a) if a >= img.end => img.end,
+                    _ if pos.x < img.bounds.center().x => img.start,
+                    _ => img.end,
+                };
+            }
+        }
+
+        // 3. Pointer is in a gap (above first block, between blocks, or below last block).
+        //    Walk non-empty text segments and inline images in vertical/byte order so gaps
+        //    between text and an adjacent image stay on the boundary between them.
+        let mut t_ix = 0usize;
+        let mut i_ix = 0usize;
+        let mut prev_end: Option<usize> = None;
+        while t_ix < self.segment_layouts.len() || i_ix < self.image_layouts.len() {
+            while t_ix < self.segment_layouts.len() && self.segment_layouts[t_ix].range.is_empty() {
+                t_ix += 1;
+            }
+            let take_text = match (self.segment_layouts.get(t_ix), self.image_layouts.get(i_ix)) {
+                (Some(t), Some(img)) => t.range.start <= img.start,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let (top, start, end) = if take_text {
+                let t = &self.segment_layouts[t_ix];
+                t_ix += 1;
+                (t.bounds.top(), t.range.start, t.range.end)
+            } else {
+                let img = &self.image_layouts[i_ix];
+                i_ix += 1;
+                (img.bounds.top(), img.start, img.end)
+            };
+            if pos.y < top {
+                return prev_end.unwrap_or(start);
+            }
+            prev_end = Some(end);
+        }
+
+        prev_end.unwrap_or(self.core.content.len())
     }
 
-    fn on_mouse_down(
+    pub(crate) fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
@@ -1483,9 +1559,14 @@ impl PromptInput {
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
         self.context_menu = None;
-        let idx = self.mouse_position_index(event.position);
-        self.core
-            .begin_mouse_selection(idx, event.click_count, event.modifiers.shift);
+        let anchor = event.modifiers.shift.then(|| self.core.selection_anchor());
+        let idx = self.mouse_position_index(event.position, anchor);
+        self.core.begin_mouse_selection_with_stop(
+            idx,
+            event.click_count,
+            event.modifiers.shift,
+            Some(INLINE_IMAGE_MARKER),
+        );
         cx.notify();
     }
 
@@ -1497,7 +1578,7 @@ impl PromptInput {
     ) {
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
-        let idx = self.mouse_position_index(event.position);
+        let idx = self.mouse_position_index(event.position, None);
         let keep_selection = !self.core.selected_range.is_empty()
             && idx >= self.core.selected_range.start
             && idx <= self.core.selected_range.end;
@@ -1660,25 +1741,33 @@ impl PromptInput {
         .into_any_element()
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let was_selecting = self.core.is_selecting;
         self.core.end_mouse_selection();
+        if was_selecting && self.core.selected_range == (0..0) && !self.images.is_empty() {
+            cx.notify();
+        }
     }
 
-    fn on_mouse_move(
+    pub(super) fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.core.is_selecting {
-            let idx = index_for_segment_mouse_position(
-                &self.core.content,
-                &self.segment_layouts,
-                event.position,
-                self.effective_line_height(),
-            );
-            self.core.drag_mouse_selection(idx);
-            cx.notify();
+            let prev_start = self.core.selected_range.start;
+            let prev_end = self.core.selected_range.end;
+            let prev_rev = self.core.selection_reversed;
+            let idx = self.mouse_position_index(event.position, Some(self.core.selection_anchor()));
+            self.core
+                .drag_mouse_selection_with_stop(idx, Some(INLINE_IMAGE_MARKER));
+            if self.core.selected_range.start != prev_start
+                || self.core.selected_range.end != prev_end
+                || self.core.selection_reversed != prev_rev
+            {
+                cx.notify();
+            }
         }
     }
 }
@@ -1799,7 +1888,7 @@ impl EntityInputHandler for PromptInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let offset = self.mouse_position_index(point);
+        let offset = self.mouse_position_index(point, None);
         Some(self.core.offset_to_utf16(offset))
     }
 }
@@ -1895,7 +1984,6 @@ impl Render for PromptInput {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .when(self.context_menu.is_some(), |d| {
                 d.capture_action(cx.listener(
                     |this, _: &crate::chat_view::ClearSelection, _, cx| {
@@ -1947,6 +2035,7 @@ impl Render for PromptInput {
         if self.images.is_empty() && !self.core.content.contains(INLINE_IMAGE_MARKER) {
             let cache = self.ensure_segment_cache(0);
             self.segment_layouts.truncate(1);
+            self.image_layouts.clear();
             self.segment_caches.truncate(1);
             return root.child(TextSegmentElement {
                 input: cx.entity().clone(),
@@ -1963,6 +2052,7 @@ impl Render for PromptInput {
         let avail_w = self.avail_image_width();
         let mut children: SmallVec<[gpui::AnyElement; 5]> = SmallVec::new();
         let mut text_slot = 0usize;
+        let mut image_slot = 0usize;
         let cursor_offset = self.core.cursor_offset();
         let selection_empty = self.core.selected_range.is_empty();
         let content_len = self.core.content.len();
@@ -1978,10 +2068,12 @@ impl Render for PromptInput {
                         let has_marked_here = marked_bounds.is_some_and(|(start, end)| {
                             start <= byte_range.start && byte_range.start <= end
                         });
-                        let show_caret_slot = selection_empty && cursor_offset == byte_range.start;
-                        let fallback_handler_slot = !selection_empty
-                            && !has_non_empty_text
-                            && byte_range.start == content_len;
+                        let show_caret_slot = selection_empty
+                            && cursor_offset == byte_range.start
+                            && !(self.core.is_selecting && byte_range.start == 0);
+                        let fallback_handler_slot = !has_non_empty_text
+                            && byte_range.start == content_len
+                            && (!selection_empty || (self.core.is_selecting && cursor_offset == 0));
                         if !has_marked_here && !show_caret_slot && !fallback_handler_slot {
                             continue;
                         }
@@ -2025,6 +2117,14 @@ impl Render for PromptInput {
                         let can_zoom_out = zoom > min_z + 0.01;
                         let can_zoom_in = zoom < max_z - 0.01;
                         let show_pill = self.image_zoom_pill_visible(img_id);
+                        let img_slot = image_slot;
+                        image_slot += 1;
+                        let img_start = byte_offset;
+                        let img_end = byte_offset + INLINE_IMAGE_MARKER.len_utf8();
+                        let is_selected = !selection_empty
+                            && self.core.selected_range.start <= img_start
+                            && img_end <= self.core.selected_range.end;
+                        let input_entity = cx.entity();
                         let image_source = BoundedInlineImageCache::image_source(
                             Rc::clone(&self.image_cache),
                             inline_img.gpui_image.clone(),
@@ -2033,6 +2133,42 @@ impl Render for PromptInput {
                         children.push(
                             build_inline_image_container_with_source(image_source, disp_w, disp_h)
                                 .id(("prompt-img", img_id))
+                                .child(
+                                    gpui::canvas(
+                                        move |bounds, _window, cx| {
+                                            input_entity.update(cx, |inp, _| {
+                                                if inp.image_layouts.len() <= img_slot {
+                                                    inp.image_layouts.resize(
+                                                        img_slot + 1,
+                                                        ImageSegmentLayout {
+                                                            start: 0,
+                                                            end: 0,
+                                                            bounds: Bounds::default(),
+                                                        },
+                                                    );
+                                                }
+                                                inp.image_layouts[img_slot] = ImageSegmentLayout {
+                                                    start: img_start,
+                                                    end: img_end,
+                                                    bounds,
+                                                };
+                                            });
+                                        },
+                                        |_, (), _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .when(is_selected, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .bg(theme.selection_bg)
+                                            .border_2()
+                                            .border_color(theme.accent),
+                                    )
+                                })
                                 .on_pinch(cx.listener(move |this, ev: &PinchEvent, _, cx| {
                                     if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
                                         cx.stop_propagation();
@@ -2159,6 +2295,7 @@ impl Render for PromptInput {
         }
 
         self.segment_layouts.truncate(text_slot);
+        self.image_layouts.truncate(image_slot);
         self.segment_caches.truncate(text_slot);
 
         root.children(children)

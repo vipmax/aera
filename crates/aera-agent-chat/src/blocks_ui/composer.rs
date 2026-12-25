@@ -291,6 +291,7 @@ impl ChatView {
                     .flex()
                     .flex_col()
                     .gap(px(5.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.render_composer_quote_badge(draft, cx))
                     .child(
                         div()
@@ -380,7 +381,6 @@ impl ChatView {
             .w_full()
             .px(px(18.))
             .when(row_idx == 0, |d| d.pt(px(14.)))
-            .pb(px(24.))
             .flex()
             .flex_col()
             .when_some(self.queue.pending_permission.as_ref(), |d, perm| {
@@ -464,38 +464,53 @@ impl ChatView {
             })
             .child(
                 div()
-                    .relative()
-                    .w_full()
-                    .min_h(px(av))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .child(self.render_avatar(&AuthorRole::User, cx)),
+                    .mx(px(-18.))
+                    .px(px(18.))
+                    .pb(px(24.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.input_state.update(cx, |inp, cx| {
+                                inp.on_mouse_down(ev, window, cx);
+                            });
+                        }),
                     )
                     .child(
                         div()
+                            .relative()
                             .w_full()
-                            .min_w_0()
-                            .pl(px(composer_pl))
-                            .pr(px(6.))
-                            .pt(px(if has_inline_drafts {
-                                (text_top - 4.0).max(0.0)
-                            } else {
-                                composer_pt
-                            }))
-                            .flex()
-                            .flex_col()
+                            .min_h(px(av))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .child(self.render_avatar(&AuthorRole::User, cx)),
+                            )
                             .child(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .when_some(text_max_width, |d, w| d.max_w(px(w + 12.0)))
+                                    .pl(px(composer_pl))
+                                    .pr(px(6.))
+                                    .pt(px(if has_inline_drafts {
+                                        (text_top - 4.0).max(0.0)
+                                    } else {
+                                        composer_pt
+                                    }))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(if has_inline_drafts { 8. } else { 4. }))
-                                    .children(composer_blocks),
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .when_some(text_max_width, |d, w| d.max_w(px(w + 12.0)))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(if has_inline_drafts { 8. } else { 4. }))
+                                            .children(composer_blocks),
+                                    ),
                             ),
                     ),
             );

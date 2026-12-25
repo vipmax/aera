@@ -445,3 +445,42 @@ fn utf16_and_typing_burst_ascii_fast_paths_and_empty_splice_noop() {
     core.apply_replace(0..core.content.len(), "");
     assert_eq!(core.content.as_ref(), "");
 }
+
+#[test]
+fn line_and_word_mouse_selection_respect_inline_stop_char() {
+    let marker = '\u{FFFC}';
+    let mut core = TextEditCore::<()>::new("");
+    core.reset_value(format!("да так лучше{marker}после"));
+
+    let before_end = "да так лучше".len();
+    let after_start = before_end + marker.len_utf8();
+
+    assert_eq!(
+        core.line_bounds_at_with_stop("да ".len(), Some(marker)),
+        0..before_end
+    );
+    assert_eq!(
+        core.line_bounds_at_with_stop(before_end, Some(marker)),
+        0..before_end
+    );
+    assert_eq!(
+        core.line_bounds_at_with_stop(after_start, Some(marker)),
+        after_start..core.content.len()
+    );
+
+    // Double-click at end of "лучше" (right before marker) selects "лучше", never the marker.
+    core.begin_mouse_selection_with_stop(before_end, 2, false, Some(marker));
+    assert_eq!(&core.content[core.selected_range.clone()], "лучше");
+    assert_eq!(core.selection_anchor(), "да так ".len());
+    core.end_mouse_selection();
+
+    // Triple-click on text before marker selects only that text segment, never the marker.
+    core.begin_mouse_selection_with_stop("да ".len(), 3, false, Some(marker));
+    assert_eq!(&core.content[core.selected_range.clone()], "да так лучше");
+    core.end_mouse_selection();
+
+    // Triple-click on text after marker selects only "после", never the marker.
+    core.begin_mouse_selection_with_stop(after_start + 2, 3, false, Some(marker));
+    assert_eq!(&core.content[core.selected_range.clone()], "после");
+    core.end_mouse_selection();
+}

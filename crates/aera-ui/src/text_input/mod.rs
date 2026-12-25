@@ -278,16 +278,27 @@ fn clamp_u32_offset(offset: usize) -> u32 {
 }
 
 #[inline]
-fn line_bounds_at(s: &str, offset: usize) -> Range<usize> {
+fn line_bounds_at_with_stop(s: &str, offset: usize, stop_char: Option<char>) -> Range<usize> {
     let idx = aera_text::clamp_char_boundary(s, offset);
-    let line_start = s[..idx].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = s[idx..].find('\n').map_or(s.len(), |i| idx + i);
+    let Some(stop) = stop_char else {
+        let line_start = s[..idx].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = s[idx..].find('\n').map_or(s.len(), |i| idx + i);
+        return line_start..line_end;
+    };
+    let line_start = s[..idx].rfind(['\n', stop]).map_or(0, |i| {
+        i + if s.as_bytes()[i] == b'\n' {
+            1
+        } else {
+            stop.len_utf8()
+        }
+    });
+    let line_end = s[idx..].find(['\n', stop]).map_or(s.len(), |i| idx + i);
     line_start..line_end
 }
 
 #[inline]
-fn word_bounds_on_line(s: &str, offset: usize) -> Range<usize> {
-    let line = line_bounds_at(s, offset);
+fn word_bounds_on_line_with_stop(s: &str, offset: usize, stop_char: Option<char>) -> Range<usize> {
+    let line = line_bounds_at_with_stop(s, offset, stop_char);
     let rel = aera_text::word_range_at(&s[line.clone()], offset.saturating_sub(line.start));
     (line.start + rel.start)..(line.start + rel.end)
 }
@@ -650,8 +661,40 @@ impl<E: Clone> TextEditCore<E> {
         self.reset_cursor_blink();
     }
 
+    /// Active selection anchor byte offset (the stationary end of the current selection).
+    #[inline]
+    #[must_use]
+    pub fn selection_anchor(&self) -> usize {
+        match self.selection_mode {
+            TextSelectionMode::Char => {
+                if self.selection_reversed {
+                    self.selected_range.end
+                } else {
+                    self.selected_range.start
+                }
+            }
+            TextSelectionMode::Word { base_start, .. }
+            | TextSelectionMode::Line { base_start, .. } => aera_text::clamp_char_boundary(
+                &self.content,
+                (base_start as usize).min(self.content.len()),
+            ),
+        }
+    }
+
     /// Starts a pointer selection at `offset` according to `click_count` and `shift`.
     pub fn begin_mouse_selection(&mut self, offset: usize, click_count: usize, shift: bool) {
+        self.begin_mouse_selection_with_stop(offset, click_count, shift, None);
+    }
+
+    /// Starts a pointer selection at `offset`, treating `stop_char` (e.g. an inline object marker)
+    /// as a hard boundary for double-click word and triple-click line selection.
+    pub fn begin_mouse_selection_with_stop(
+        &mut self,
+        offset: usize,
+        click_count: usize,
+        shift: bool,
+        stop_char: Option<char>,
+    ) {
         let idx = aera_text::clamp_char_boundary(&self.content, offset);
         self.is_selecting = true;
         if shift {
@@ -661,7 +704,7 @@ impl<E: Clone> TextEditCore<E> {
         }
         match click_count {
             2 => {
-                let word = word_bounds_on_line(&self.content, idx);
+                let word = word_bounds_on_line_with_stop(&self.content, idx, stop_char);
                 self.selected_range = word.clone();
                 self.selection_reversed = false;
                 self.selection_mode = TextSelectionMode::Word {
@@ -672,7 +715,7 @@ impl<E: Clone> TextEditCore<E> {
                 self.reset_cursor_blink();
             }
             n if n >= 3 => {
-                let line = line_bounds_at(&self.content, idx);
+                let line = line_bounds_at_with_stop(&self.content, idx, stop_char);
                 self.selected_range = line.clone();
                 self.selection_reversed = false;
                 self.selection_mode = TextSelectionMode::Line {
@@ -690,6 +733,12 @@ impl<E: Clone> TextEditCore<E> {
 
     /// Extends an active pointer drag selection to `offset` using the active [`TextSelectionMode`].
     pub fn drag_mouse_selection(&mut self, offset: usize) {
+        self.drag_mouse_selection_with_stop(offset, None);
+    }
+
+    /// Extends an active pointer drag selection to `offset`, treating `stop_char` as a hard
+    /// boundary for word and line selection modes.
+    pub fn drag_mouse_selection_with_stop(&mut self, offset: usize, stop_char: Option<char>) {
         let idx = aera_text::clamp_char_boundary(&self.content, offset);
         match self.selection_mode {
             TextSelectionMode::Char => self.select_to(idx),
@@ -702,7 +751,7 @@ impl<E: Clone> TextEditCore<E> {
                     aera_text::clamp_char_boundary(&self.content, (base_start as usize).min(len));
                 let base_end =
                     aera_text::clamp_char_boundary(&self.content, (base_end as usize).min(len));
-                let word = word_bounds_on_line(&self.content, idx);
+                let word = word_bounds_on_line_with_stop(&self.content, idx, stop_char);
                 if idx < base_start {
                     self.selected_range = word.start.min(base_end)..base_end;
                     self.selection_reversed = true;
@@ -724,7 +773,7 @@ impl<E: Clone> TextEditCore<E> {
                     aera_text::clamp_char_boundary(&self.content, (base_start as usize).min(len));
                 let base_end =
                     aera_text::clamp_char_boundary(&self.content, (base_end as usize).min(len));
-                let line = line_bounds_at(&self.content, idx);
+                let line = line_bounds_at_with_stop(&self.content, idx, stop_char);
                 if idx < base_start {
                     self.selected_range = line.start.min(base_end)..base_end;
                     self.selection_reversed = true;
@@ -770,7 +819,13 @@ impl<E: Clone> TextEditCore<E> {
     /// Byte range of the `\n`-delimited line containing `offset` (excluding the newline).
     #[inline]
     pub fn line_bounds_at(&self, offset: usize) -> Range<usize> {
-        line_bounds_at(&self.content, offset)
+        line_bounds_at_with_stop(&self.content, offset, None)
+    }
+
+    /// Byte range of the line containing `offset`, breaking at both `\n` and `stop_char`.
+    #[inline]
+    pub fn line_bounds_at_with_stop(&self, offset: usize, stop_char: Option<char>) -> Range<usize> {
+        line_bounds_at_with_stop(&self.content, offset, stop_char)
     }
 
     /// Previous word/punctuation run boundary before `offset`, stopping at `stop_char` if provided.

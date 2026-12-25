@@ -2070,3 +2070,656 @@ fn test_prompt_input_leading_image_collapses_empty_leading_line_and_restores_on_
         );
     });
 }
+
+#[gpui::test]
+fn test_prompt_input_mouse_selection_does_not_capture_adjacent_inline_images(
+    cx: &mut TestAppContext,
+) {
+    let (_view, input, mut cx) = setup_focused_chat_input(cx);
+    let cx = &mut cx;
+    let png_bytes = make_test_png(320, 180);
+
+    // 1. Text followed by a trailing image ("да так лучше\u{FFFC}"):
+    //    dragging right across "так лучше" while drifting down below the text line (into the gap,
+    //    alongside the image, or even below the image) must never capture the trailing image.
+    let (start_pt, seg_bounds, img_bounds) = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("да так лучше", cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::PNG, window, cx);
+            // Place caret inside the text above the image (matching normal editing state with
+            // the trailing empty caret slot collapsed).
+            inp.core.move_to("да ".len());
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+
+        let inp = input.read(cx);
+        let seg = inp.segment_layouts[0].clone();
+        let line = seg.lines.first().expect("line");
+        let lh = inp.effective_line_height();
+        let tak_off = "да ".len();
+        let p_start = line.position_for_index(tak_off, lh).unwrap_or_default();
+        (
+            point(
+                seg.bounds.left() + p_start.x + px(1.),
+                seg.bounds.top() + lh * 0.5,
+            ),
+            seg.bounds,
+            take_recorded_image_bounds()[0],
+        )
+    });
+
+    // Drag right and slightly down (3px below text bottom into the 6px gap above the image),
+    // down along the LEFT side, or anywhere directly OVER the image: must not capture the image
+    // until the pointer clears the right edge (or passes below the image).
+    cx.simulate_mouse_down(start_pt, MouseButton::Left, Modifiers::default());
+    for drag_pt in [
+        point(seg_bounds.left() + px(220.), seg_bounds.bottom() + px(3.)),
+        point(img_bounds.left() - px(16.), img_bounds.top() + px(20.)),
+        point(img_bounds.left() - px(16.), img_bounds.bottom() - px(10.)),
+        point(img_bounds.center().x + px(40.), img_bounds.center().y),
+        point(img_bounds.right() - px(4.), img_bounds.bottom() - px(10.)),
+    ] {
+        cx.simulate_mouse_move(drag_pt, MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| {
+            let inp = input.read(cx);
+            assert_eq!(
+                &inp.value()[inp.core.selected_range.clone()],
+                "так лучше",
+                "gap, left-side, or over-image drag at {drag_pt:?} must select only text without capturing trailing image"
+            );
+        });
+    }
+    // Dragging down to the RIGHT of the image (at any height, including upper half) or below
+    // the image immediately selects text + trailing image; moving back to the gap releases it.
+    for drag_pt in [
+        point(img_bounds.right() + px(20.), img_bounds.top() + px(8.)),
+        point(img_bounds.right() + px(20.), img_bounds.bottom() - px(8.)),
+        point(img_bounds.left() - px(16.), img_bounds.bottom() + px(16.)),
+    ] {
+        cx.simulate_mouse_move(drag_pt, MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| {
+            let inp = input.read(cx);
+            assert_eq!(
+                &inp.value()[inp.core.selected_range.clone()],
+                format!("так лучше{INLINE_IMAGE_MARKER}"),
+                "right-side or below-image drag at {drag_pt:?} must include trailing image"
+            );
+        });
+    }
+    cx.simulate_mouse_move(
+        point(seg_bounds.left() + px(220.), seg_bounds.bottom() + px(3.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(seg_bounds.left() + px(220.), seg_bounds.bottom() + px(3.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+
+    // Pressing Backspace must delete only "так лучше" and keep the attached image intact.
+    cx.simulate_keystrokes("backspace");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), format!("да {INLINE_IMAGE_MARKER}"));
+        assert_eq!(
+            inp.images().len(),
+            1,
+            "trailing inline image must survive deleting drag-selected text"
+        );
+    });
+
+    // Double-click at the right edge of the text & triple-click on the text must not capture image.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("да так лучше", cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::PNG, window, cx);
+            inp.core.move_to("да ".len());
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    let (right_edge_pt, gap_pt, mid_pt) = cx.update(|_, cx| {
+        let inp = input.read(cx);
+        let seg = &inp.segment_layouts[0];
+        let lh = inp.effective_line_height();
+        (
+            point(seg.bounds.left() + px(240.), seg.bounds.top() + lh * 0.5),
+            point(seg.bounds.left() + px(240.), seg.bounds.bottom() + px(2.)),
+            point(seg.bounds.left() + px(30.), seg.bounds.top() + lh * 0.5),
+        )
+    });
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: right_edge_pt,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(right_edge_pt, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(&inp.value()[inp.core.selected_range.clone()], "лучше");
+    });
+
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: mid_pt,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 3,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(mid_pt, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            "да так лучше"
+        );
+    });
+
+    // Plain click in the small gap right below text (above image) lands before the image,
+    // and Shift-click there from inside text selects to end of text without capturing the image.
+    cx.simulate_mouse_down(start_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(start_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_down(
+        gap_pt,
+        MouseButton::Left,
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    );
+    cx.simulate_mouse_up(gap_pt, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(&inp.value()[inp.core.selected_range.clone()], "так лучше");
+    });
+
+    // 2. Leading image followed by text ("\u{FFFC}да так лучше"):
+    //    dragging right-to-left while drifting up above the text line must never capture image.
+    let (lead_end_pt, lead_seg_bounds, lead_img_bounds) = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            inp.insert_image_bytes(png_bytes.clone(), "image/png", ImageFormat::PNG, window, cx);
+            inp.insert_text_at_cursor("да так лучше", cx);
+        });
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let inp = input.read(cx);
+        let seg = inp.segment_layouts[0].clone();
+        let lh = inp.effective_line_height();
+        (
+            point(seg.bounds.left() + px(240.), seg.bounds.top() + lh * 0.5),
+            seg.bounds,
+            take_recorded_image_bounds()[0],
+        )
+    });
+    cx.simulate_mouse_down(lead_end_pt, MouseButton::Left, Modifiers::default());
+    for drag_pt in [
+        point(lead_seg_bounds.left(), lead_seg_bounds.top() - px(3.)),
+        point(
+            lead_img_bounds.right() + px(16.),
+            lead_img_bounds.bottom() - px(10.),
+        ),
+        point(
+            lead_img_bounds.right() + px(16.),
+            lead_img_bounds.top() + px(10.),
+        ),
+        point(lead_img_bounds.left() + px(4.), lead_img_bounds.center().y),
+    ] {
+        cx.simulate_mouse_move(drag_pt, MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| {
+            let inp = input.read(cx);
+            assert_eq!(
+                &inp.value()[inp.core.selected_range.clone()],
+                "да так лучше",
+                "gap, right-side, or over-image upward drag at {drag_pt:?} must not capture leading image"
+            );
+        });
+    }
+    // Dragging up to the LEFT of the leading image (at any height) or above it selects it too.
+    for drag_pt in [
+        point(
+            lead_img_bounds.left() - px(16.),
+            lead_img_bounds.bottom() - px(10.),
+        ),
+        point(
+            lead_img_bounds.left() - px(16.),
+            lead_img_bounds.top() + px(10.),
+        ),
+        point(
+            lead_img_bounds.right() + px(16.),
+            lead_img_bounds.top() - px(10.),
+        ),
+    ] {
+        cx.simulate_mouse_move(drag_pt, MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| {
+            let inp = input.read(cx);
+            assert_eq!(
+                &inp.value()[inp.core.selected_range.clone()],
+                format!("{INLINE_IMAGE_MARKER}да так лучше"),
+                "left-side or above-image drag at {drag_pt:?} must include leading image"
+            );
+        });
+    }
+    cx.simulate_mouse_move(
+        point(lead_seg_bounds.left(), lead_seg_bounds.top() - px(3.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        lead_seg_bounds.origin,
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+
+    // 3. Text -> Image -> Text ("top line\u{FFFC}bottom line"):
+    //    side-aware selection on the image row:
+    //    - top-to-bottom on the LEFT of image stays in "top line" (any height)
+    //    - top-to-bottom on the RIGHT of image selects the image immediately (any height)
+    //    - crossing into "bottom line" selects across the image; moving back left releases it.
+    let (top_start, img_left_low, img_right_high, bottom_mid) = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("top line", cx);
+            inp.insert_image_bytes(png_bytes, "image/png", ImageFormat::PNG, window, cx);
+            inp.insert_text_at_cursor("bottom line", cx);
+        });
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let inp = input.read(cx);
+        let top_seg = &inp.segment_layouts[0];
+        let bot_seg = &inp.segment_layouts[1];
+        let img_b = take_recorded_image_bounds()[0];
+        let lh = inp.effective_line_height();
+        (
+            point(
+                top_seg.bounds.left() + px(2.),
+                top_seg.bounds.top() + lh * 0.5,
+            ),
+            point(
+                (img_b.left() - px(16.)).max(px(4.)),
+                img_b.bottom() - px(8.),
+            ),
+            point(img_b.right() + px(20.), img_b.top() + px(8.)),
+            point(
+                bot_seg.bounds.left() + px(40.),
+                bot_seg.bounds.top() + lh * 0.5,
+            ),
+        )
+    });
+
+    cx.simulate_mouse_down(top_start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(img_left_low, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            "top line",
+            "top-to-bottom drag to the left of image (even near bottom) must not select image"
+        );
+    });
+    cx.simulate_mouse_move(img_right_high, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            format!("top line{INLINE_IMAGE_MARKER}"),
+            "top-to-bottom drag to the right of image (even near top) must select image"
+        );
+    });
+    cx.simulate_mouse_move(bottom_mid, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        let sel = &inp.value()[inp.core.selected_range.clone()];
+        assert!(
+            sel.starts_with("top line") && sel.contains(INLINE_IMAGE_MARKER) && sel.contains("bot"),
+            "dragging into bottom text segment must cross image cleanly, got {sel:?}"
+        );
+    });
+    cx.simulate_mouse_move(img_left_low, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            "top line",
+            "dragging back to left of image must release image"
+        );
+    });
+    cx.simulate_mouse_up(img_left_low, MouseButton::Left, Modifiers::default());
+
+    // 4. Line-boundary keyboard shortcuts stop at inline image markers before crossing them.
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.core.move_to(0);
+            cx.notify();
+        });
+        window.dispatch_action(Box::new(crate::text_input::SelectToLineEnd), cx);
+    });
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(&inp.value()[inp.core.selected_range.clone()], "top line");
+    });
+
+    cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            let end = inp.value().len();
+            inp.core.move_to(end);
+            cx.notify();
+        });
+        window.dispatch_action(Box::new(crate::text_input::DeleteToLineStart), cx);
+    });
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), format!("top line{INLINE_IMAGE_MARKER}"));
+        assert_eq!(inp.images().len(), 1);
+    });
+
+    // 5. Dragging right-to-left across an inline image (starting beside its right side) selects
+    //    only that image; dragging back right deselects it; Backspace removes only the image.
+    let img_b = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("фыва ыфва", cx);
+            inp.insert_image_bytes(
+                make_test_png(320, 180),
+                "image/png",
+                ImageFormat::PNG,
+                window,
+                cx,
+            );
+            inp.insert_text_at_cursor("фывафыв", cx);
+        });
+        window.draw(cx).clear(cx);
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()[0]
+    });
+    let right_of_img = point(img_b.right() + px(28.), img_b.bottom() - px(12.));
+    let over_img = point(img_b.center().x - px(4.), img_b.bottom() - px(12.));
+    let left_of_img = point(img_b.left() - px(2.), img_b.bottom() - px(12.));
+    cx.simulate_mouse_down(right_of_img, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(over_img, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).core.selected_range.is_empty(),
+            "dragging over the middle of image must wait until pointer clears left edge"
+        );
+    });
+    cx.simulate_mouse_move(left_of_img, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            INLINE_IMAGE_MARKER.to_string(),
+            "dragging past left edge of image must select only the image"
+        );
+    });
+    // Dragging back right off the image deselects it cleanly.
+    cx.simulate_mouse_move(right_of_img, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).core.selected_range.is_empty(),
+            "dragging back to right of image must deselect it"
+        );
+    });
+    // Dragging all the way left past the image and releasing keeps only the image selected.
+    cx.simulate_mouse_move(left_of_img, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(left_of_img, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            INLINE_IMAGE_MARKER.to_string()
+        );
+    });
+    cx.simulate_keystrokes("backspace");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "фыва ыфвафывафыв");
+        assert!(inp.images().is_empty());
+    });
+
+    // 6. Dragging left-to-right across an inline image starting from the composer's left margin
+    //    (under the avatar, well outside PromptInput's 6px padding) selects only the image,
+    //    both for a middle image and for a leading image at byte 0.
+    let mid_img_b = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("фыва ыфва", cx);
+            inp.insert_image_bytes(
+                make_test_png(320, 180),
+                "image/png",
+                ImageFormat::PNG,
+                window,
+                cx,
+            );
+            inp.insert_text_at_cursor("фывафыв", cx);
+        });
+        window.draw(cx).clear(cx);
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()[0]
+    });
+    let far_left_of_img = point(
+        (mid_img_b.left() - px(28.)).max(px(4.)),
+        mid_img_b.bottom() - px(12.),
+    );
+    let mid_over = point(mid_img_b.center().x + px(4.), mid_img_b.bottom() - px(12.));
+    let far_right_of_img = point(mid_img_b.right() + px(28.), mid_img_b.bottom() - px(12.));
+    cx.simulate_mouse_down(far_left_of_img, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(mid_over, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).core.selected_range.is_empty(),
+            "dragging over middle of image left-to-right must wait until pointer clears right edge"
+        );
+    });
+    cx.simulate_mouse_move(far_right_of_img, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            INLINE_IMAGE_MARKER.to_string(),
+            "dragging left-to-right past right edge of middle image must select only the image"
+        );
+    });
+    cx.simulate_mouse_move(far_left_of_img, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).core.selected_range.is_empty(),
+            "dragging back left off middle image must deselect it"
+        );
+    });
+    cx.simulate_mouse_move(far_right_of_img, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(far_right_of_img, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            INLINE_IMAGE_MARKER.to_string()
+        );
+    });
+
+    // Leading image at byte 0: dragging left-to-right from under avatar selects only the image
+    // without popping open a blank leading line.
+    let lead_img_b = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            inp.insert_image_bytes(
+                make_test_png(320, 180),
+                "image/png",
+                ImageFormat::PNG,
+                window,
+                cx,
+            );
+            inp.insert_text_at_cursor("фывафыв", cx);
+        });
+        window.draw(cx).clear(cx);
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()[0]
+    });
+    let lead_left = point(
+        (lead_img_b.left() - px(28.)).max(px(4.)),
+        lead_img_b.bottom() - px(12.),
+    );
+    let lead_right = point(lead_img_b.right() + px(28.), lead_img_b.bottom() - px(12.));
+    cx.simulate_mouse_down(lead_left, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(lead_right, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(lead_right, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            INLINE_IMAGE_MARKER.to_string(),
+            "dragging left-to-right across leading image must select only the image"
+        );
+        assert_eq!(
+            inp.segment_layouts.len(),
+            1,
+            "selecting leading image left-to-right must not pop open a blank leading line"
+        );
+    });
+    cx.simulate_keystrokes("backspace");
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.value(), "фывафыв");
+        assert!(inp.images().is_empty());
+    });
+
+    // 7. Vertical-only drags across inline images:
+    //    (a) Top-to-bottom starting strictly above a leading image selects only the image.
+    let top_lead_b = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            inp.insert_image_bytes(
+                make_test_png(320, 180),
+                "image/png",
+                ImageFormat::PNG,
+                window,
+                cx,
+            );
+            inp.insert_text_at_cursor("низ", cx);
+        });
+        window.draw(cx).clear(cx);
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()[0]
+    });
+    let above_lead = point(top_lead_b.center().x, top_lead_b.top() - px(4.));
+    let below_lead_gap = point(top_lead_b.center().x, top_lead_b.bottom() + px(2.));
+    cx.simulate_mouse_down(above_lead, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(below_lead_gap, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            INLINE_IMAGE_MARKER.to_string(),
+            "top-to-bottom drag across leading image must select only the image"
+        );
+    });
+    cx.simulate_mouse_move(above_lead, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).core.selected_range.is_empty(),
+            "dragging back above leading image must deselect it"
+        );
+    });
+    cx.simulate_mouse_up(above_lead, MouseButton::Left, Modifiers::default());
+
+    //    (b) Bottom-to-top starting below a trailing image selects only the image when crossing
+    //        above it (or onto its left side); moving along its right side stays deselected.
+    let trail_b = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("верх", cx);
+            inp.insert_image_bytes(
+                make_test_png(320, 180),
+                "image/png",
+                ImageFormat::PNG,
+                window,
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()[0]
+    });
+    let below_trail_right = point(trail_b.right() + px(24.), trail_b.bottom() + px(14.));
+    let trail_right_mid = point(trail_b.right() + px(24.), trail_b.center().y);
+    let above_trail_gap = point(trail_b.right() + px(24.), trail_b.top() - px(2.));
+    cx.simulate_mouse_down(below_trail_right, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(trail_right_mid, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).core.selected_range.is_empty(),
+            "moving up along the right side of trailing image must not select it yet"
+        );
+    });
+    cx.simulate_mouse_move(above_trail_gap, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(
+            &inp.value()[inp.core.selected_range.clone()],
+            INLINE_IMAGE_MARKER.to_string(),
+            "bottom-to-top drag above trailing image must select only the image"
+        );
+    });
+    cx.simulate_mouse_move(below_trail_right, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        assert!(
+            input.read(cx).core.selected_range.is_empty(),
+            "dragging back below trailing image must deselect it"
+        );
+    });
+    cx.simulate_mouse_up(below_trail_right, MouseButton::Left, Modifiers::default());
+
+    //    (c) Stacked images ("\u{FFFC}\u{FFFC}"): vertical drag selects one, then both images.
+    let stacked = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.set_value("", cx);
+            inp.insert_image_bytes(
+                make_test_png(240, 120),
+                "image/png",
+                ImageFormat::PNG,
+                window,
+                cx,
+            );
+            inp.insert_image_bytes(
+                make_test_png(240, 120),
+                "image/png",
+                ImageFormat::PNG,
+                window,
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        clear_recorded_image_bounds();
+        window.draw(cx).clear(cx);
+        take_recorded_image_bounds()
+    });
+    assert_eq!(stacked.len(), 2);
+    let below_second = point(stacked[1].center().x, stacked[1].bottom() + px(14.));
+    let between_imgs = point(stacked[1].center().x, stacked[1].top() - px(2.));
+    let above_first = point(stacked[0].center().x, stacked[0].top() - px(2.));
+    cx.simulate_mouse_down(below_second, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(between_imgs, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.core.selected_range, 3..6);
+    });
+    cx.simulate_mouse_move(above_first, MouseButton::Left, Modifiers::default());
+    cx.update(|_, cx| {
+        let inp = input.read(cx);
+        assert_eq!(inp.core.selected_range, 0..6);
+    });
+    cx.simulate_mouse_up(above_first, MouseButton::Left, Modifiers::default());
+}
