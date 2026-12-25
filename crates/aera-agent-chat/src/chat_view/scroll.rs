@@ -874,10 +874,48 @@ impl ChatView {
         }
 
         let vp = self.list_state.viewport_bounds();
-        let top = self.list_state.logical_scroll_top();
-        let active_ix = if top.item_ix >= list_count {
-            // In `ListAlignment::Bottom` pinned mode (`logical_scroll_top == None`),
-            // `bounds_for_item` returns `None`; read the prepainted row bounds instead.
+        let resolved_top = self.list_state.resolved_scroll_top();
+        let row_bounds_for_frame = |ix: usize| -> Option<Bounds<Pixels>> {
+            if let Some(top_off) = resolved_top {
+                self.list_state
+                    .unclipped_bounds_for_item_at(top_off, ix)
+                    .or_else(|| {
+                        (ix >= top_off.item_ix)
+                            .then(|| self.row_bounds(ix))
+                            .flatten()
+                    })
+            } else {
+                self.row_bounds(ix)
+            }
+        };
+
+        let (active_ix, active_prepaint_bounds) = if let Some(top_off) = resolved_top {
+            if let Some(composer_b) = row_bounds_for_frame(item_count)
+                && composer_b.origin.y - vp.origin.y <= sticky_top
+            {
+                return StickyAvatarState {
+                    active_turn_id: None,
+                    active_role: AuthorRole::User,
+                    is_sticking: false,
+                    sticky_y: sticky_top,
+                };
+            }
+            // Advance active_ix to the item actually crossing `y = sticky_top`, so a turn
+            // hands off cleanly to the next turn at `y == sticky_top` with zero jump.
+            let mut ix = top_off.item_ix;
+            while ix + 1 < list_count {
+                if let Some(next_b) = row_bounds_for_frame(ix + 1)
+                    && next_b.origin.y - vp.origin.y <= sticky_top
+                {
+                    ix += 1;
+                    continue;
+                }
+                break;
+            }
+            (ix, None)
+        } else {
+            // In `ListAlignment::Bottom` pinned mode with unmeasured rows, read the
+            // prepainted row bounds instead.
             let mut best_le: Option<(usize, Bounds<Pixels>)> = None;
             let mut min_row: Option<(usize, Bounds<Pixels>)> = None;
             for &(ix, b) in self.selection_state.rendered_row_bounds.borrow().iter() {
@@ -890,7 +928,7 @@ impl ChatView {
                     best_le = Some((ix, b));
                 }
             }
-            let Some((ix, _)) = best_le.or(min_row) else {
+            let Some((ix, b)) = best_le.or(min_row) else {
                 let cached = self.scroll.last_render_sticky.clone();
                 if cached
                     .active_turn_id
@@ -905,31 +943,7 @@ impl ChatView {
                     sticky_y: sticky_top,
                 };
             };
-            ix
-        } else {
-            if let Some(composer_b) = self.row_bounds(item_count)
-                && composer_b.origin.y - vp.origin.y <= sticky_top
-            {
-                return StickyAvatarState {
-                    active_turn_id: None,
-                    active_role: AuthorRole::User,
-                    is_sticking: false,
-                    sticky_y: sticky_top,
-                };
-            }
-            // Advance active_ix to the item actually crossing `y = sticky_top`, so a turn
-            // hands off cleanly to the next turn at `y == sticky_top` with zero jump.
-            let mut ix = top.item_ix;
-            while ix + 1 < list_count {
-                if let Some(next_b) = self.row_bounds(ix + 1)
-                    && next_b.origin.y - vp.origin.y <= sticky_top
-                {
-                    ix += 1;
-                    continue;
-                }
-                break;
-            }
-            ix
+            (ix, Some(b))
         };
 
         if active_ix >= item_count {
@@ -951,36 +965,97 @@ impl ChatView {
             .model
             .next_turn_start_index(turn_id)
             .unwrap_or(item_count);
-        let next_bounds = self.row_bounds(next_ix);
+        let next_bounds = row_bounds_for_frame(next_ix);
 
-        let is_sticking = if let Some(first_ix) = self.model.turn_first_index(turn_id) {
-            let extra_top = if first_ix == 0 { px(14.) } else { px(0.) };
-            if let Some(b) = self.row_bounds(first_ix) {
-                let inline_y = (b.origin.y - vp.origin.y) + extra_top;
-                let long_enough = if let Some(next_b) = next_bounds {
-                    (next_b.origin.y - b.origin.y) - extra_top >= min_sticky_span
-                } else if first_ix + 1 == next_ix {
-                    b.size.height - extra_top >= min_sticky_span
-                } else {
-                    true
-                };
-                long_enough && (first_ix < active_ix || inline_y < sticky_top)
-            } else if first_ix < active_ix {
-                let short_tail_from_no_stick = self.scroll.last_render_sticky.active_turn_id
-                    == Some(turn_id)
-                    && !self.scroll.last_render_sticky.is_sticking
-                    && next_bounds.is_some_and(|next_b| {
-                        (next_b.origin.y - vp.origin.y) <= sticky_top + px(24.)
-                    });
-                !short_tail_from_no_stick
-            } else {
-                false
-            }
-        } else {
-            false
+        let Some(first_ix) = self.model.turn_first_index(turn_id) else {
+            return StickyAvatarState {
+                active_turn_id: Some(turn_id),
+                active_role: role,
+                is_sticking: false,
+                sticky_y: sticky_top,
+            };
         };
 
-        if !is_sticking {
+        let extra_top = if first_ix == 0 { px(14.) } else { px(0.) };
+        let first_is_rendered = if let Some(top_off) = resolved_top {
+            first_ix >= top_off.item_ix
+        } else {
+            self.selection_state
+                .rendered_row_bounds
+                .borrow()
+                .iter()
+                .any(|&(ix, _)| ix == first_ix)
+        };
+        let first_bounds = row_bounds_for_frame(first_ix).or_else(|| {
+            if first_ix >= active_ix {
+                return None;
+            }
+            let active_b = active_prepaint_bounds?;
+            let h_above = self.list_state.measured_range_height(first_ix..active_ix)?;
+            let first_h = self
+                .list_state
+                .measured_range_height(first_ix..first_ix + 1)?;
+            let y = active_b.origin.y - h_above;
+            Some(Bounds::from_corners(
+                gpui::point(vp.origin.x, y),
+                gpui::point(vp.origin.x + vp.size.width, y + first_h),
+            ))
+        });
+
+        let long_enough = if let (Some(b), Some(next_b)) = (first_bounds, next_bounds) {
+            (next_b.origin.y - b.origin.y) - extra_top >= min_sticky_span
+        } else if let Some(total_h) = self.list_state.measured_range_height(first_ix..next_ix) {
+            total_h - extra_top >= min_sticky_span
+        } else if first_ix + 1 == next_ix
+            && let Some(b) = first_bounds
+        {
+            b.size.height - extra_top >= min_sticky_span
+        } else {
+            true
+        };
+
+        if !long_enough {
+            // Short turns do not pin at `sticky_top`. However, on a multi-item short turn
+            // where `first_ix` is shorter than `avatar_size`, the inline avatar overhangs
+            // below `first_ix` into the following row(s). Once `first_ix` scrolls completely
+            // above the viewport and is unmounted by `ChatList`, keep painting the remaining
+            // visible tail at its exact natural `inline_y` so it glides off-screen without
+            // blinking, popping out, or jumping.
+            if !first_is_rendered && let Some(b) = first_bounds {
+                let inline_y = (b.origin.y - vp.origin.y) + extra_top;
+                let has_aura = role == AuthorRole::Agent
+                    && (self.model.active_streaming_turn_id() == Some(turn_id)
+                        || self.overlays.fading_aura_turn == Some(turn_id));
+                let visible_extent = if has_aura {
+                    avatar_size + px(crate::aura::aura_padding(av))
+                } else {
+                    avatar_size
+                };
+                if inline_y + visible_extent > px(0.) {
+                    return StickyAvatarState {
+                        active_turn_id: Some(turn_id),
+                        active_role: role,
+                        is_sticking: true,
+                        sticky_y: inline_y,
+                    };
+                }
+            }
+            return StickyAvatarState {
+                active_turn_id: Some(turn_id),
+                active_role: role,
+                is_sticking: false,
+                sticky_y: sticky_top,
+            };
+        }
+
+        let should_stick = if let Some(b) = first_bounds {
+            let inline_y = (b.origin.y - vp.origin.y) + extra_top;
+            !first_is_rendered || inline_y < sticky_top
+        } else {
+            first_ix < active_ix
+        };
+
+        if !should_stick {
             return StickyAvatarState {
                 active_turn_id: Some(turn_id),
                 active_role: role,

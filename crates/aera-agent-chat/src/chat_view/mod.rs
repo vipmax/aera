@@ -1848,6 +1848,11 @@ impl Render for ChatView {
         }
         let block_count = self.model.items.len();
         let is_streaming = self.model.is_streaming;
+        let has_messages_or_queue =
+            !self.model.items.is_empty() || !self.queue.queued_prompts.is_empty();
+        if has_messages_or_queue || self.acp.auth.is_none() {
+            self.list_state.step_smooth_scroll_for_frame(window);
+        }
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
         self.sync_mermaid_state_on_render();
@@ -1911,8 +1916,6 @@ impl Render for ChatView {
             None
         };
 
-        let has_messages_or_queue =
-            !self.model.items.is_empty() || !self.queue.queued_prompts.is_empty();
         let auth_empty_el = if has_messages_or_queue {
             None
         } else {

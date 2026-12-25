@@ -3393,6 +3393,297 @@ fn test_sticky_avatar_skips_short_turns_and_respects_custom_avatar_size_push_gap
     });
 }
 
+#[gpui::test]
+fn test_short_multi_item_turn_avatar_does_not_blink_or_jump_on_scroll(cx: &mut TestAppContext) {
+    use std::fmt::Write as _;
+
+    use crate::acp_client::AcpEvent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let op = v.model.clear_for_replay();
+        v.apply_ops(vec![op]);
+        v.set_avatar_size(64.0, cx);
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+
+            // Turn 0: short user prompt.
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("привет", cx);
+            });
+            v.submit_input(cx);
+
+            // Turn 1: short 2-paragraph agent reply where `first_ix` is shorter than the
+            // 64px avatar, so the inline avatar overhangs into paragraph 2, yet total turn
+            // height stays below `min_sticky_span` (64 + 16 + 24 = 104px).
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid.clone(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(
+                            "Кайф!\n\nЗакоммитить и запушить этот дифф в main?",
+                        ),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+
+            // Turn 2: short user turn + tall agent tail so we can scroll smoothly past Turn 1.
+            v.input_state.update(cx, |input, cx| {
+                input.set_value("ну ты проверь все", cx);
+            });
+            v.submit_input(cx);
+            let mut tail_reply = String::new();
+            for i in 1..=50 {
+                if !tail_reply.is_empty() {
+                    tail_reply.push_str("\n\n");
+                }
+                let _ = write!(
+                    tail_reply,
+                    "Tail paragraph {i}: enough height to scroll past the short 2-item turn."
+                );
+            }
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(tail_reply),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+
+        // Settle initial overflow transition to bottom-aligned mode, then jump to top.
+        window.draw(cx).clear(cx);
+        view.update(cx, |v, cx| {
+            v.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+
+        let user0_turn_id = view.read(cx).model.items[0].turn_id;
+        let short_agent_first_ix = view
+            .read(cx)
+            .model
+            .next_turn_start_index(user0_turn_id)
+            .expect("short 2-paragraph agent turn");
+        let short_agent_turn_id = view.read(cx).model.items[short_agent_first_ix].turn_id;
+        let next_user_ix = view
+            .read(cx)
+            .model
+            .next_turn_start_index(short_agent_turn_id)
+            .expect("following user turn");
+        assert_eq!(
+            next_user_ix,
+            short_agent_first_ix + 2,
+            "short agent reply should produce exactly 2 paragraph items"
+        );
+
+        let first_h = view
+            .read(cx)
+            .list_state
+            .measured_range_height(short_agent_first_ix..short_agent_first_ix + 1)
+            .expect("first paragraph measured");
+        let turn_h = view
+            .read(cx)
+            .list_state
+            .measured_range_height(short_agent_first_ix..next_user_ix)
+            .expect("full 2-paragraph turn measured");
+        assert!(
+            first_h < px(64.),
+            "first paragraph ({first_h:?}) should be shorter than 64px avatar"
+        );
+        assert!(
+            turn_h < px(104.),
+            "2-paragraph turn ({turn_h:?}) should be shorter than min_sticky_span (104px)"
+        );
+
+        // Scroll 1px at a time past the entire short 2-paragraph agent turn.
+        // Track the rendered avatar's top Y across both inline and overhang-overlay frames.
+        let mut prev_avatar_y: Option<Pixels> = None;
+        let mut saw_inline_near_top = false;
+        let mut saw_overhang_overlay = false;
+        let mut saw_clean_exit = false;
+
+        for step in 0..240 {
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_by(px(1.));
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+
+            let v = view.read(cx);
+            let vp = v.list_state.viewport_bounds();
+            let top_off = v.list_state.resolved_scroll_top().expect("resolved scroll top");
+            let first_b = v
+                .list_state
+                .unclipped_bounds_for_item_at(top_off, short_agent_first_ix)
+                .expect("unclipped bounds for short turn first_ix");
+            let expected_inline_y = first_b.origin.y - vp.origin.y;
+            let first_painted = v
+                .selection_state
+                .rendered_row_bounds
+                .borrow()
+                .iter()
+                .any(|&(ix, _)| ix == short_agent_first_ix);
+            let render_sticky = v.scroll.last_render_sticky.clone();
+            let post_sticky = v.compute_sticky_avatar();
+            assert_eq!(
+                render_sticky, post_sticky,
+                "step {step}: render sticky must match post-prepaint sticky with zero 1-frame lag"
+            );
+
+            let overlay_for_turn = render_sticky.is_sticking
+                && render_sticky.active_turn_id == Some(short_agent_turn_id);
+            let inline_drawn = first_painted && !overlay_for_turn;
+
+            if expected_inline_y < px(20.) && expected_inline_y + px(64.) > px(0.5) {
+                assert!(
+                    inline_drawn ^ overlay_for_turn,
+                    "step {step}: avatar must be rendered by exactly one source while visible \
+                     (inline_y={expected_inline_y:?}, first_painted={first_painted}, sticky={render_sticky:?})"
+                );
+                let drawn_y = if overlay_for_turn {
+                    saw_overhang_overlay = true;
+                    render_sticky.sticky_y
+                } else {
+                    saw_inline_near_top = true;
+                    expected_inline_y
+                };
+                assert!(
+                    (drawn_y - expected_inline_y).abs() < px(0.01),
+                    "step {step}: short-turn avatar must stay at natural inline_y={expected_inline_y:?}, got {drawn_y:?}"
+                );
+                if let Some(prev_y) = prev_avatar_y {
+                    assert!(
+                        drawn_y <= prev_y + px(0.01),
+                        "step {step}: avatar jumped downward from {prev_y:?} to {drawn_y:?}"
+                    );
+                }
+                prev_avatar_y = Some(drawn_y);
+            } else if expected_inline_y + px(64.) <= px(0.) {
+                assert!(
+                    !overlay_for_turn,
+                    "step {step}: short-turn overlay must stop once avatar scrolls above viewport \
+                     (inline_y={expected_inline_y:?}, sticky={render_sticky:?})"
+                );
+                if saw_overhang_overlay {
+                    saw_clean_exit = true;
+                    break;
+                }
+            }
+        }
+
+        assert!(saw_inline_near_top, "expected to observe inline avatar near top");
+        assert!(
+            saw_overhang_overlay,
+            "expected overlay to seamlessly continue overhanging avatar after first_ix unmounted"
+        );
+        assert!(
+            saw_clean_exit,
+            "expected overhanging avatar overlay to clear cleanly once scrolled off-screen"
+        );
+    });
+
+    // Now scroll back UP across the unmount boundary using smooth-queued wheel events
+    // and verify zero 1-frame lag or disappearance in the reverse direction too.
+    let (wheel_pt, short_agent_first_ix, short_agent_turn_id) = cx.update(|_, cx| {
+        let v = view.read(cx);
+        let user0_turn_id = v.model.items[0].turn_id;
+        let first_ix = v
+            .model
+            .next_turn_start_index(user0_turn_id)
+            .expect("short 2-paragraph agent turn");
+        let turn_id = v.model.items[first_ix].turn_id;
+        (v.list_state.viewport_bounds().center(), first_ix, turn_id)
+    });
+
+    let mut saw_return_to_inline = false;
+    for _ in 0..80 {
+        let prev_top = cx.update(|_, cx| view.read(cx).list_state.logical_scroll_top());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: wheel_pt,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(2.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            let render_sticky = v.scroll.last_render_sticky.clone();
+            let post_sticky = v.compute_sticky_avatar();
+            assert_eq!(
+                render_sticky, post_sticky,
+                "smooth scroll frame must keep render sticky in lockstep with post-prepaint sticky"
+            );
+            if let Some(top_off) = v.list_state.resolved_scroll_top()
+                && let Some(first_b) = v
+                    .list_state
+                    .unclipped_bounds_for_item_at(top_off, short_agent_first_ix)
+            {
+                let vp = v.list_state.viewport_bounds();
+                let expected_inline_y = first_b.origin.y - vp.origin.y;
+                let first_painted = v
+                    .selection_state
+                    .rendered_row_bounds
+                    .borrow()
+                    .iter()
+                    .any(|&(ix, _)| ix == short_agent_first_ix);
+                let overlay_for_turn = render_sticky.is_sticking
+                    && render_sticky.active_turn_id == Some(short_agent_turn_id);
+                if expected_inline_y < px(20.) && expected_inline_y + px(64.) > px(0.5) {
+                    assert!(
+                        (first_painted && !overlay_for_turn) ^ overlay_for_turn,
+                        "upward smooth scroll must never blink or double-render avatar \
+                         (prev_top={prev_top:?}, top_off={top_off:?}, inline_y={expected_inline_y:?}, first_painted={first_painted}, sticky={render_sticky:?})"
+                    );
+                    if first_painted && !overlay_for_turn {
+                        saw_return_to_inline = true;
+                    }
+                }
+            }
+        });
+        if saw_return_to_inline {
+            break;
+        }
+    }
+    assert!(
+        saw_return_to_inline,
+        "expected upward smooth scroll to return smoothly to inline avatar"
+    );
+}
+
 #[test]
 fn test_config_popover_list_max_height_bounds() {
     use crate::chat_view::popovers::{config_option_matches_query, config_popover_list_max_height};

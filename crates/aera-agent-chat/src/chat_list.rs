@@ -122,6 +122,7 @@ struct StateInner {
     last_step_dy: f32,
     scroll_dirty: bool,
     smooth_scroll_enabled: bool,
+    smooth_stepped_in_render: bool,
     interactive_scroll_until: Option<Instant>,
     pending_smooth_delta_y: f32,
     smooth_remaining_secs: f32,
@@ -197,6 +198,7 @@ impl ChatListState {
                 last_step_dy: 0.0,
                 scroll_dirty: false,
                 smooth_scroll_enabled: true,
+                smooth_stepped_in_render: false,
                 interactive_scroll_until: None,
                 pending_smooth_delta_y: 0.0,
                 smooth_remaining_secs: 0.0,
@@ -600,6 +602,97 @@ impl ChatListState {
         ))
     }
 
+    /// Advance pending smooth scroll once for the current render frame so callers
+    /// (e.g., sticky avatar layout) observe the exact scroll offset that
+    /// `ChatList::prepaint` will lay out and paint.
+    pub fn step_smooth_scroll_for_frame(&self, window: &mut Window) {
+        let mut s = self.0.borrow_mut();
+        if s.last_bounds.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let smooth_continues = s.step_smooth_scroll(now);
+        let keep_alive = smooth_continues
+            || (s.smooth_scroll_enabled
+                && s.scroll_keep_alive_until.is_some_and(|until| now < until));
+        if keep_alive {
+            window.request_animation_frame();
+        }
+        s.smooth_stepped_in_render = true;
+    }
+
+    /// Returns the effective top `(item_ix, offset_in_item)` for the current frame.
+    /// In bottom-pinned mode (`scroll_anchor == None && alignment == Bottom`), returns
+    /// `Some` only when every item from the computed top through the end of the list
+    /// is measured; otherwise returns `None` so callers fall back to prepainted bounds.
+    pub fn resolved_scroll_top(&self) -> Option<ListOffset> {
+        let mut s = self.0.borrow_mut();
+        s.last_bounds?;
+        if let Some(anchor) = s.scroll_anchor {
+            return Some(anchor);
+        }
+        match s.alignment {
+            ListAlignment::Top => Some(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            }),
+            ListAlignment::Bottom => {
+                let max_y = s.max_scroll_offset();
+                let (item_ix, offset_in_item) = s.index_for_y(max_y, true);
+                let tail_measured =
+                    item_ix < s.items.len() && s.all_measured(item_ix..s.items.len());
+                tail_measured.then_some(ListOffset {
+                    item_ix,
+                    offset_in_item,
+                })
+            }
+        }
+    }
+
+    /// Returns the viewport bounds of item `ix` relative to `top_off`, including items
+    /// scrolled above `top_off.item_ix`, provided `ix` and every item between `ix` and
+    /// `top_off.item_ix` are measured.
+    pub fn unclipped_bounds_for_item_at(
+        &self,
+        top_off: ListOffset,
+        ix: usize,
+    ) -> Option<Bounds<Pixels>> {
+        let mut s = self.0.borrow_mut();
+        let bounds = s.last_bounds?;
+        if top_off.item_ix >= s.items.len() {
+            return None;
+        }
+        let item_height = s.items.get(ix).filter(|r| r.measured)?.height;
+        let between = if ix < top_off.item_ix {
+            ix..top_off.item_ix
+        } else {
+            top_off.item_ix..ix
+        };
+        if !s.all_measured(between) {
+            return None;
+        }
+        let scroll_y = s.height_before(top_off.item_ix) + top_off.offset_in_item;
+        let item_y = s.height_before(ix);
+        let y = bounds.top() + item_y - scroll_y;
+        Some(Bounds::from_corners(
+            point(bounds.left(), y),
+            point(bounds.right(), y + item_height),
+        ))
+    }
+
+    /// Returns the sum of measured heights for `range`, or `None` if out of bounds or
+    /// any item in `range` is not yet measured.
+    pub fn measured_range_height(&self, range: Range<usize>) -> Option<Pixels> {
+        let mut s = self.0.borrow_mut();
+        if range.start > range.end || range.end > s.items.len() {
+            return None;
+        }
+        if !s.all_measured(range.clone()) {
+            return None;
+        }
+        Some(s.height_before(range.end) - s.height_before(range.start))
+    }
+
     pub fn set_offset_from_scrollbar(&self, pt: Point<Pixels>) {
         let mut s = self.0.borrow_mut();
         s.clear_smooth_scroll();
@@ -654,6 +747,16 @@ impl ChatListState {
 }
 
 impl StateInner {
+    #[inline]
+    fn all_measured(&self, range: Range<usize>) -> bool {
+        if self.unmeasured_count == 0 || range.is_empty() {
+            return true;
+        }
+        let slice = &self.items[range];
+        // Check the tail first so streaming updates at the end of a long list exit in O(1).
+        slice.last().is_some_and(|r| r.measured) && slice.iter().all(|r| r.measured)
+    }
+
     #[inline]
     fn mark_heights_dirty_from(&mut self, ix: usize) {
         self.dirty_from = Some(self.dirty_from.map_or(ix, |prev| prev.min(ix)));
@@ -845,6 +948,7 @@ impl StateInner {
         self.smooth_remaining_secs = 0.0;
         self.smooth_ema_gap_secs = FRAME_DT_120HZ_SECS;
         self.smooth_last_frame = None;
+        self.smooth_stepped_in_render = false;
     }
 
     fn clamp_smooth_ended(&mut self) {
@@ -1380,13 +1484,15 @@ impl Element for ChatList {
         let effective_overdraw = s.overdraw * rem_scale.clamp(1.0, 2.5);
         self.state.1.set(bounds);
 
-        let now = Instant::now();
-        let smooth_continues = s.step_smooth_scroll(now);
-        let keep_alive = smooth_continues
-            || (s.smooth_scroll_enabled
-                && s.scroll_keep_alive_until.is_some_and(|until| now < until));
-        if keep_alive {
-            window.request_animation_frame();
+        if !std::mem::take(&mut s.smooth_stepped_in_render) {
+            let now = Instant::now();
+            let smooth_continues = s.step_smooth_scroll(now);
+            let keep_alive = smooth_continues
+                || (s.smooth_scroll_enabled
+                    && s.scroll_keep_alive_until.is_some_and(|until| now < until));
+            if keep_alive {
+                window.request_animation_frame();
+            }
         }
 
         let scroll_mutated = std::mem::take(&mut s.scroll_dirty);
