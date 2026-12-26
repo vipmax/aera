@@ -403,7 +403,7 @@ impl ChatView {
         if parts.is_empty() {
             return false;
         }
-        if self.acp.is_acp
+        if (self.acp.is_acp || !cfg!(debug_assertions))
             && self
                 .acp
                 .cmd_tx
@@ -434,7 +434,6 @@ impl ChatView {
         cx.notify();
 
         let turn_id = self.model.active_streaming_turn_id().unwrap_or(0);
-        let sid = self.model.session_id.clone();
         if let Some(tx) = self.acp.cmd_tx.clone() {
             let supports_embedded_context = self.acp.supports_embedded_context;
             let needs_bg_file_read = supports_embedded_context
@@ -521,70 +520,79 @@ impl ChatView {
                 }
             }
         } else {
-            let text_summary: String = parts
-                .into_iter()
-                .map(|p| match p {
-                    PromptPart::Text(t) => t,
-                    PromptPart::Image(_) => "[image]".to_string(),
-                    PromptPart::File(f) => format!("[file: {}]", f.name),
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.model.bump_mock_context_usage();
-            let backend_opt = self.turn_diff.backend.clone();
-            let dir_opt = backend_opt.as_ref().and_then(|b| {
-                self.turn_diff
-                    .working_dir
-                    .clone()
-                    .filter(|d| !b.requires_local_working_dir() || d.exists())
-            });
-            if let (Some(backend), Some(dir)) = (backend_opt, dir_opt) {
-                self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
-                let diff_gen = self.turn_diff.generation;
-                self.turn_diff.live_in_flight = false;
-                self.turn_diff.live_pending = false;
-                self.turn_diff.saw_fs_change_in_turn = false;
-                self.turn_diff.active_snapshot = None;
-                let dir_bg = dir.clone();
-                self.acp.active_prompt_task = Some(cx.spawn(async move |this, cx| {
-                    let (snapshot, cp_value) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let snap = backend.capture_snapshot(&dir_bg);
-                            let cp = snap
-                                .as_ref()
-                                .and_then(|s| backend.snapshot_to_checkpoint(s));
-                            (snap, cp)
-                        })
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.acp.active_prompt_task = None;
-                        if view.turn_diff.generation != diff_gen
-                            || !view.model.is_streaming
-                            || view.model.active_streaming_turn_id() != Some(turn_id)
-                        {
-                            return;
-                        }
-                        if let Some(cp_val) = cp_value
-                            && let Some(u_turn_id) = user_turn_id
-                        {
-                            let ops = view.model.set_checkpoint_for_turn(
-                                u_turn_id,
-                                TurnCheckpoint {
-                                    snapshot: cp_val,
-                                    undo_restore_snapshot: None,
-                                },
-                            );
-                            view.apply_ops(ops);
-                        }
-                        if let Some(snap) = snapshot {
-                            view.turn_diff.active_snapshot = Some((turn_id, dir, snap));
-                        }
-                        view.spawn_stream_task(sid, text_summary, seq, cx);
-                    });
-                }));
-            } else {
-                self.spawn_stream_task(sid, text_summary, seq, cx);
+            #[cfg(debug_assertions)]
+            {
+                let sid = self.model.session_id.clone();
+                let text_summary: String = parts
+                    .into_iter()
+                    .map(|p| match p {
+                        PromptPart::Text(t) => t,
+                        PromptPart::Image(_) => "[image]".to_string(),
+                        PromptPart::File(f) => format!("[file: {}]", f.name),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.model.bump_mock_context_usage();
+                let backend_opt = self.turn_diff.backend.clone();
+                let dir_opt = backend_opt.as_ref().and_then(|b| {
+                    self.turn_diff
+                        .working_dir
+                        .clone()
+                        .filter(|d| !b.requires_local_working_dir() || d.exists())
+                });
+                if let (Some(backend), Some(dir)) = (backend_opt, dir_opt) {
+                    self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
+                    let diff_gen = self.turn_diff.generation;
+                    self.turn_diff.live_in_flight = false;
+                    self.turn_diff.live_pending = false;
+                    self.turn_diff.saw_fs_change_in_turn = false;
+                    self.turn_diff.active_snapshot = None;
+                    let dir_bg = dir.clone();
+                    self.acp.active_prompt_task = Some(cx.spawn(async move |this, cx| {
+                        let (snapshot, cp_value) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let snap = backend.capture_snapshot(&dir_bg);
+                                let cp = snap
+                                    .as_ref()
+                                    .and_then(|s| backend.snapshot_to_checkpoint(s));
+                                (snap, cp)
+                            })
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.acp.active_prompt_task = None;
+                            if view.turn_diff.generation != diff_gen
+                                || !view.model.is_streaming
+                                || view.model.active_streaming_turn_id() != Some(turn_id)
+                            {
+                                return;
+                            }
+                            if let Some(cp_val) = cp_value
+                                && let Some(u_turn_id) = user_turn_id
+                            {
+                                let ops = view.model.set_checkpoint_for_turn(
+                                    u_turn_id,
+                                    TurnCheckpoint {
+                                        snapshot: cp_val,
+                                        undo_restore_snapshot: None,
+                                    },
+                                );
+                                view.apply_ops(ops);
+                            }
+                            if let Some(snap) = snapshot {
+                                view.turn_diff.active_snapshot = Some((turn_id, dir, snap));
+                            }
+                            view.spawn_stream_task(sid, text_summary, seq, cx);
+                        });
+                    }));
+                } else {
+                    self.spawn_stream_task(sid, text_summary, seq, cx);
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let _ = (seq, parts, user_turn_id);
+                self.handle_failed_prompt_send(Some(turn_id), cx);
             }
         }
         true
@@ -756,6 +764,7 @@ impl ChatView {
         cx.notify();
     }
 
+    #[cfg(debug_assertions)]
     #[allow(clippy::needless_pass_by_value)]
     pub(super) fn spawn_stream_task(
         &mut self,

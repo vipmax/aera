@@ -766,6 +766,7 @@ impl ChatView {
         cx.notify();
     }
 
+    #[cfg(debug_assertions)]
     pub fn append_stress_history(&mut self, cx: &mut Context<Self>) {
         if self.model.is_streaming {
             return;
@@ -776,6 +777,7 @@ impl ChatView {
         cx.notify();
     }
 
+    #[cfg(debug_assertions)]
     pub fn append_stress_tools(&mut self, tool_count: usize, cx: &mut Context<Self>) {
         if self.model.is_streaming {
             return;
@@ -786,6 +788,7 @@ impl ChatView {
         cx.notify();
     }
 
+    #[cfg(debug_assertions)]
     pub fn reset_demo(&mut self, cx: &mut Context<Self>) {
         if self.model.is_streaming {
             return;
@@ -1078,6 +1081,7 @@ impl ChatView {
         }
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn render_titlebar(
         &self,
         block_count: usize,
@@ -1094,7 +1098,7 @@ impl ChatView {
             .bg(t.bg)
             .border_b_1()
             .border_color(t.border)
-            .window_control_area(WindowControlArea::Drag)
+            .window_control_area(gpui::WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev, window, _| {
                 if ev.click_count == 2 {
                     window.zoom_window();
@@ -1218,6 +1222,7 @@ impl ChatView {
             .into_any_element()
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn render_subheader(
         &self,
         is_streaming: bool,

@@ -49,7 +49,10 @@ fn main() {
         };
 
         cx.open_window(options, |window, cx| {
+            #[cfg(debug_assertions)]
             let view = cx.new(|cx| ChatView::new(window, cx));
+            #[cfg(not(debug_assertions))]
+            let view = cx.new(|cx| ChatView::new_empty(window, cx));
             window.focus(&view.read(cx).input_focus_handle(cx), cx);
             view
         })

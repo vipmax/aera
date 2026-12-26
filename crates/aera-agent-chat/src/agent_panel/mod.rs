@@ -1217,7 +1217,10 @@ impl AgentPanel {
                     cx.notify();
                 }
             }
+            #[cfg(debug_assertions)]
             None => self.launch_mock_agent(window, cx),
+            #[cfg(not(debug_assertions))]
+            None => {}
         }
     }
 
@@ -1349,6 +1352,7 @@ impl AgentPanel {
     }
 
     /// Starts a new Mock Agent session in the shared store and opens it here.
+    #[cfg(debug_assertions)]
     pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sessions_popover = None;
         let id = self
@@ -2302,6 +2306,7 @@ impl AgentPanel {
             ))
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn render_agent_card(
         &self,
         id: &'static str,

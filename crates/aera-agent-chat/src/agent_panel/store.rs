@@ -1468,9 +1468,12 @@ impl AgentSessionStore {
                 if needs_acp_sid && !chat_sid.is_empty() {
                     sess.persistent_id = Some(chat_sid.to_string());
                     pid_assigned = true;
-                } else if sess.agent.is_none() && sess.remote_host_id.is_none() {
-                    sess.persistent_id = Some(format!("mock-{}", sess.short_id));
-                    pid_assigned = true;
+                } else {
+                    #[cfg(debug_assertions)]
+                    if sess.agent.is_none() && sess.remote_host_id.is_none() {
+                        sess.persistent_id = Some(format!("mock-{}", sess.short_id));
+                        pid_assigned = true;
+                    }
                 }
             }
             if chat_last_seq > sess.last_seq {
@@ -2240,6 +2243,7 @@ impl AgentSessionStore {
             };
             profiles.push((a.id.clone(), label));
         }
+        #[cfg(debug_assertions)]
         profiles.push(("mock".to_string(), "Mock Agent".to_string()));
         profiles
     }
@@ -2738,6 +2742,7 @@ impl AgentSessionStore {
     }
 
     /// Starts a new Mock Agent session and returns its id.
+    #[cfg(debug_assertions)]
     pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let id = self.next_id;
         self.next_id += 1;
@@ -3209,7 +3214,7 @@ impl AgentSessionStore {
             let chat_cwd = (!cwd.as_os_str().is_empty()).then(|| cwd.clone());
             let turn_diff_backend = self.resolve_turn_diff_backend(None);
             cx.new(|cx| {
-                ChatView::new(window, cx)
+                ChatView::new_empty(window, cx)
                     .with_titlebar(false)
                     .with_theme(chat_theme)
                     .with_layout_widths(layout_widths)

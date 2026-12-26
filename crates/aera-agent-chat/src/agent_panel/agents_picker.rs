@@ -394,9 +394,77 @@ impl AgentPanel {
         let has_sessions =
             !store.sessions().is_empty() || !store.detached_remote_active_sessions(cx).is_empty();
         let groups = store.agent_groups();
+        #[cfg(not(debug_assertions))]
+        let groups_empty = groups.is_empty();
         let mut installed_cards = Vec::with_capacity(groups.len());
         for (ix, group) in groups.into_iter().enumerate() {
             installed_cards.push(self.render_agent_group_card(ix, group, cx));
+        }
+
+        let mut cards_list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(installed_cards);
+
+        #[cfg(not(debug_assertions))]
+        if groups_empty {
+            let hover_bg = theme.hover;
+            cards_list = cards_list.child(
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(18.))
+                    .rounded(px(14.))
+                    .bg(theme.surface)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(aera_ui::rem_px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .child("No agents installed yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(aera_ui::rem_px(12.))
+                            .text_color(theme.muted)
+                            .text_center()
+                            .child("Install an ACP agent from the Registry to start chatting."),
+                    )
+                    .child(
+                        div()
+                            .id("empty-browse-registry")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(theme.control)
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(aera_ui::rem_px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.armed_session_action = None;
+                                this.open_registry(cx);
+                            }))
+                            .child("Browse Registry"),
+                    ),
+            );
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            cards_list = cards_list.child(self.render_agent_card(
+                "agent-card-mock",
+                "Mock Agent",
+                "Default · Mock ACP v1",
+                cx,
+            ));
         }
 
         let picker_column = div()
@@ -431,20 +499,7 @@ impl AgentPanel {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(installed_cards)
-                    .child(self.render_agent_card(
-                        "agent-card-mock",
-                        "Mock Agent",
-                        "Default · Mock ACP v1",
-                        cx,
-                    )),
-            );
+            .child(cards_list);
 
         let is_agents_tab = self.empty_tab == EmptyTab::Agents;
         let is_sessions_tab = self.empty_tab == EmptyTab::Sessions;

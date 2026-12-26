@@ -22,13 +22,14 @@ use gpui::{
     EntityInputHandler as _, EventEmitter, FocusHandle, Focusable as _, Font, FontWeight, Hsla,
     Image, IntoElement, KeyDownEvent, ListAlignment, ListOffset, MouseButton, OngoingScroll,
     Pixels, Point, ScrollEvent, ScrollHandle, ShapedLine, SharedString, Subscription, TouchPhase,
-    WeakEntity, Window, WindowControlArea, actions, anchored, deferred, div, prelude::*, px, svg,
+    WeakEntity, Window, actions, anchored, deferred, div, prelude::*, px, svg,
 };
 
 use crate::acp_client::{
     AcpAuthMethod, AcpAuthMethodKind, AcpCommand, AcpEvent, AcpLaunchConfig, PermissionKind,
     PermissionOptionChoice, run_acp_connection,
 };
+#[cfg(debug_assertions)]
 use crate::acp_mock;
 use crate::blocks_ui::AuraState;
 use crate::chat_list::{ChatListState, chat_list_with_metrics};
@@ -721,6 +722,7 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) awaiting_attach_replay: bool,
     pub(crate) replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     pub(crate) active_prompt_task: Option<gpui::Task<()>>,
+    #[cfg(debug_assertions)]
     pub(crate) mock_stream_task: Option<gpui::Task<()>>,
     pub(crate) cancel_cleanup_seq: u64,
     pub(crate) cancel_cleanup_task: Option<gpui::Task<()>>,
@@ -1607,14 +1609,33 @@ impl ChatView {
         cx.notify();
     }
 
+    #[cfg(debug_assertions)]
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = ChatSessionModel::new_demo();
-        Self::init_common(
+        let mut view = Self::init_common(
             ChatViewInit {
                 model,
                 list_alignment: ListAlignment::Bottom,
                 placeholder: "Ask anything…",
                 show_titlebar: true,
+                working_dir: None,
+                acp: AcpRuntimeState::default(),
+            },
+            cx,
+        );
+        view.avatars.agent_id = "mock".to_string();
+        view.avatars.agent_label = "Mock Agent".to_string();
+        view.avatars.available_profiles = vec![("mock".to_string(), "Mock Agent".to_string())];
+        view
+    }
+
+    pub fn new_empty(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::init_common(
+            ChatViewInit {
+                model: ChatSessionModel::default(),
+                list_alignment: ListAlignment::Top,
+                placeholder: "Ask anything…",
+                show_titlebar: false,
                 working_dir: None,
                 acp: AcpRuntimeState::default(),
             },
@@ -1732,9 +1753,9 @@ impl ChatView {
                 agent_avatar_bytes: None,
                 user_avatar_bytes: None,
                 size: DEFAULT_AVATAR_SIZE,
-                agent_id: "mock".to_string(),
-                agent_label: "Mock Agent".to_string(),
-                available_profiles: vec![("mock".to_string(), "Mock Agent".to_string())],
+                agent_id: String::new(),
+                agent_label: String::new(),
+                available_profiles: Vec::new(),
                 saved_agent_paths: Arc::new(BTreeMap::new()),
                 popover: None,
             },
@@ -1914,7 +1935,9 @@ impl Render for ChatView {
                 self.recompute_search_matches_from(dirty_from, false, cx);
             }
         }
+        #[cfg(debug_assertions)]
         let block_count = self.model.items.len();
+        #[cfg(debug_assertions)]
         let is_streaming = self.model.is_streaming;
         let has_messages_or_queue =
             !self.model.items.is_empty() || !self.queue.queued_prompts.is_empty();
@@ -2170,7 +2193,7 @@ impl Render for ChatView {
                 .into_any_element()
         };
 
-        div()
+        let root = div()
             .id("chat-view-root")
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
@@ -2209,55 +2232,56 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .bg(self.theme.bg)
-            .text_color(self.theme.text)
-            .when(self.show_titlebar, |d| {
-                let status_text = SharedString::from(self.model.status_text.clone());
-                d.child(self.render_titlebar(block_count, is_streaming, cx))
-                    .child(self.render_subheader(is_streaming, status_text))
-            })
-            .child(
-                div()
-                    .id("chat-viewport")
-                    .key_context("ChatView")
-                    .track_focus(&self.focus_handle)
-                    .on_action(cx.listener(Self::copy_selection))
-                    .on_action(cx.listener(Self::clear_selection))
-                    .on_action(cx.listener(Self::find))
-                    .on_action(cx.listener(Self::find_next))
-                    .on_action(cx.listener(Self::find_prev))
-                    .when(self.overlays.selection_menu.is_some(), |d| {
-                        d.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.overlays.last_escape_at = None;
-                                this.close_selection_menu(cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                    })
-                    .on_key_down(cx.listener(Self::on_chat_key_down))
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(Self::on_chat_right_mouse_down),
-                    )
-                    .when(
-                        !self.selection_state.is_selecting
-                            && (self.selection_state.hovered_link.is_some()
-                                || self.render_cache.hovered_review_item.get().is_some()),
-                        |d| d.cursor(CursorStyle::PointingHand),
-                    )
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .when_some(top_banner_el, gpui::ParentElement::child)
-                    .child(viewport_body),
-            )
-            .when_some(self.overlays.image_viewer.as_ref(), |d, viewer| {
-                d.child(viewer.clone())
-            })
+            .text_color(self.theme.text);
+        #[cfg(debug_assertions)]
+        let root = root.when(self.show_titlebar, |d| {
+            let status_text = SharedString::from(self.model.status_text.clone());
+            d.child(self.render_titlebar(block_count, is_streaming, cx))
+                .child(self.render_subheader(is_streaming, status_text))
+        });
+        root.child(
+            div()
+                .id("chat-viewport")
+                .key_context("ChatView")
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::copy_selection))
+                .on_action(cx.listener(Self::clear_selection))
+                .on_action(cx.listener(Self::find))
+                .on_action(cx.listener(Self::find_next))
+                .on_action(cx.listener(Self::find_prev))
+                .when(self.overlays.selection_menu.is_some(), |d| {
+                    d.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.overlays.last_escape_at = None;
+                            this.close_selection_menu(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                })
+                .on_key_down(cx.listener(Self::on_chat_key_down))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chat_mouse_down))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(Self::on_chat_right_mouse_down),
+                )
+                .when(
+                    !self.selection_state.is_selecting
+                        && (self.selection_state.hovered_link.is_some()
+                            || self.render_cache.hovered_review_item.get().is_some()),
+                    |d| d.cursor(CursorStyle::PointingHand),
+                )
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .when_some(top_banner_el, gpui::ParentElement::child)
+                .child(viewport_body),
+        )
+        .when_some(self.overlays.image_viewer.as_ref(), |d, viewer| {
+            d.child(viewer.clone())
+        })
     }
 }
 

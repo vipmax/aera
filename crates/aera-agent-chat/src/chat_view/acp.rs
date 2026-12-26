@@ -36,6 +36,7 @@ impl ChatView {
                     awaiting_attach_replay: is_attaching,
                     replay_buffer: Vec::new(),
                     active_prompt_task: None,
+                    #[cfg(debug_assertions)]
                     mock_stream_task: None,
                     cancel_cleanup_seq: 0,
                     cancel_cleanup_task: None,
@@ -936,7 +937,10 @@ impl ChatView {
             .cmd_tx
             .as_ref()
             .is_some_and(|tx| tx.try_send(AcpCommand::Cancel).is_ok());
+        #[cfg(debug_assertions)]
         let was_mock = self.acp.mock_stream_task.take().is_some();
+        #[cfg(not(debug_assertions))]
+        let was_mock = false;
         self.acp.active_prompt_task.take();
         self.acp.cancel_cleanup_task = None;
         let was_streaming = self.model.is_streaming;
@@ -981,7 +985,10 @@ impl ChatView {
         self.acp.auth = None;
         self.acp.disconnect_error = None;
         self.acp.launch_config = None;
-        self.acp.mock_stream_task = None;
+        #[cfg(debug_assertions)]
+        {
+            self.acp.mock_stream_task = None;
+        }
         self.acp.active_prompt_task = None;
         self.acp.cancel_cleanup_task = None;
         self.turn_diff.reset();

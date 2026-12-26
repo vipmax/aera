@@ -5,6 +5,7 @@
 //! inside any window.
 
 mod acp_client;
+#[cfg(debug_assertions)]
 mod acp_mock;
 pub mod acp_profiles;
 pub mod acp_registry;

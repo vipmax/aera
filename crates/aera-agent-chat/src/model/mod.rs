@@ -1579,6 +1579,7 @@ pub struct ChatSessionModel {
     compaction_details: HashMap<String, CompactionDetailState>,
     pending_snapshot_ops: Vec<PendingSnapshotOp>,
     pending_fs_writes: Vec<(String, Option<String>, String)>,
+    #[cfg(debug_assertions)]
     pub stress_batch: usize,
     pub stream_seq: u32,
     pub config_options: Vec<SessionConfigOption>,
@@ -1629,6 +1630,7 @@ impl Default for ChatSessionModel {
             compaction_details: HashMap::new(),
             pending_snapshot_ops: Vec::new(),
             pending_fs_writes: Vec::new(),
+            #[cfg(debug_assertions)]
             stress_batch: 0,
             stream_seq: 1,
             config_options: Vec::new(),
