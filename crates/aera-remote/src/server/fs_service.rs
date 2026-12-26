@@ -435,8 +435,10 @@ impl RemoteFsService {
 
         let trash_root = std::env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
-            .map(|v| PathBuf::from(v).join("Trash"))
-            .unwrap_or_else(|| PathBuf::from(&self.remote_home).join(".local/share/Trash"));
+            .map_or_else(
+                || PathBuf::from(&self.remote_home).join(".local/share/Trash"),
+                |v| PathBuf::from(v).join("Trash"),
+            );
         move_to_xdg_trash(path, is_dir, &trash_root).map(|_| ())
     }
 }
@@ -693,7 +695,7 @@ fn move_entry_to_exact_dest(source: &Path, dest: &Path) -> Result<(), RemoteErro
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(target_os = "macos")]
 fn move_to_trash_directory(
     path: &Path,
     is_dir: bool,
