@@ -22,12 +22,12 @@ Built in Rust with [GPUI](https://github.com/zed-industries/gpui) for working wi
 
 Download prebuilt binaries from [GitHub Releases](https://github.com/vipmax/aera/releases/latest):
 
-* **macOS**: [Apple Silicon (`.dmg`)](https://github.com/vipmax/aera/releases/download/v0.0.12/Aera-0.0.12-macos-arm64.dmg) · [Intel (`.dmg`)](https://github.com/vipmax/aera/releases/download/v0.0.12/Aera-0.0.12-macos-x86_64.dmg)
+* **macOS**: [Apple Silicon (`.dmg`)](https://github.com/vipmax/aera/releases/download/v0.0.13/Aera-0.0.13-macos-arm64.dmg) · [Intel (`.dmg`)](https://github.com/vipmax/aera/releases/download/v0.0.13/Aera-0.0.13-macos-x86_64.dmg)
   * *Note*: Builds are currently ad-hoc signed. If Gatekeeper blocks first launch, move `Aera.app` to `/Applications` and run `xattr -cr /Applications/Aera.app`.
-* **Windows (`x86_64`)**: [Windows (`.zip`)](https://github.com/vipmax/aera/releases/download/v0.0.12/Aera-0.0.12-windows-x86_64.zip) — extract `aera.exe` and run it.
+* **Windows (`x86_64`)**: [Windows (`.zip`)](https://github.com/vipmax/aera/releases/download/v0.0.13/Aera-0.0.13-windows-x86_64.zip) — extract `aera.exe` and run it.
 * **Linux (`x86_64`, Wayland / X11 + Vulkan)**:
-  * Debian / Ubuntu: [`.deb` package](https://github.com/vipmax/aera/releases/download/v0.0.12/Aera-0.0.12-linux-x86_64.deb) (`sudo apt install ./Aera-0.0.12-linux-x86_64.deb`)
-  * Other distros: [`.tar.gz` archive](https://github.com/vipmax/aera/releases/download/v0.0.12/Aera-0.0.12-linux-x86_64.tar.gz) (includes `aera`, `.desktop` entry, and icon).
+  * Debian / Ubuntu: [`.deb` package](https://github.com/vipmax/aera/releases/download/v0.0.13/Aera-0.0.13-linux-x86_64.deb) (`sudo apt install ./Aera-0.0.13-linux-x86_64.deb`)
+  * Other distros: [`.tar.gz` archive](https://github.com/vipmax/aera/releases/download/v0.0.13/Aera-0.0.13-linux-x86_64.tar.gz) (includes `aera`, `.desktop` entry, and icon).
 
 ## Shortcuts
 
