@@ -1408,8 +1408,18 @@ impl MultiBufferView {
         if !self.inline_quote_enabled || ch.trim().is_empty() {
             return;
         }
+        if self.emit_inline_quote_for_selection(ch.to_string(), cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn emit_inline_quote_for_selection(
+        &self,
+        initial_char: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(sel) = self.selection else {
-            return;
+            return false;
         };
         let whole_line = sel.is_empty();
         let (start, end) = if whole_line {
@@ -1426,7 +1436,7 @@ impl MultiBufferView {
         let (Some((first_code_row, first_line_text)), Some((last_code_row, last_line_text))) =
             (code_rows.first(), code_rows.last())
         else {
-            return;
+            return false;
         };
         let selected_text = if whole_line {
             first_line_text.clone()
@@ -1437,13 +1447,13 @@ impl MultiBufferView {
             .display_map
             .code_anchor_for_display_line(*first_code_row)
         else {
-            return;
+            return false;
         };
         let Some((end_excerpt_index, end_code_offset)) = self
             .display_map
             .code_anchor_for_display_line(*last_code_row)
         else {
-            return;
+            return false;
         };
         let start_col = if whole_line {
             0
@@ -1496,9 +1506,9 @@ impl MultiBufferView {
             end_lineno,
             selected_text,
             context_text,
-            initial_char: ch.to_string(),
+            initial_char,
         });
-        cx.stop_propagation();
+        true
     }
 }
 

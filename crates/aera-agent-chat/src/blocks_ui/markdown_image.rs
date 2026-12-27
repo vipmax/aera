@@ -202,6 +202,7 @@ impl ChatView {
         &self,
         item: &ChatBlockItem,
         img_blk: &ImageBlock,
+        focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let item_id = item.id;
@@ -210,7 +211,13 @@ impl ChatView {
             return div().into_any_element();
         };
         let Some(kind) = classify_uri_image(uri, self.turn_diff.working_dir.as_deref()) else {
-            return self.render_uri_image_fallback(item_id, &title, "Unsupported image URL", None);
+            return self.render_uri_image_fallback(
+                item_id,
+                &title,
+                "Unsupported image URL",
+                focused,
+                None,
+            );
         };
 
         let cache_key = uri_image_cache_key(&kind);
@@ -278,6 +285,7 @@ impl ChatView {
                     image,
                     size,
                     zoom,
+                    focused,
                     cx.listener(move |this, _, window, cx| {
                         this.open_chat_image_viewer(item_id, Some(window), cx);
                     }),
@@ -285,7 +293,7 @@ impl ChatView {
                 )
             }
             CacheLookup::Loading => {
-                self.render_uri_image_fallback(item_id, &title, "Loading image…", None)
+                self.render_uri_image_fallback(item_id, &title, "Loading image…", focused, None)
             }
             CacheLookup::Failed(err) => {
                 let retry_key = cache_key;
@@ -298,11 +306,17 @@ impl ChatView {
                     this.remeasure_item_by_id(item_id);
                     cx.notify();
                 });
-                self.render_uri_image_fallback(item_id, &title, &err, Some(Box::new(on_retry)))
+                self.render_uri_image_fallback(
+                    item_id,
+                    &title,
+                    &err,
+                    focused,
+                    Some(Box::new(on_retry)),
+                )
             }
             CacheLookup::NeedSpawn => {
                 self.spawn_uri_image_load(item_id, cache_key, kind, cx);
-                self.render_uri_image_fallback(item_id, &title, "Loading image…", None)
+                self.render_uri_image_fallback(item_id, &title, "Loading image…", focused, None)
             }
         }
     }
@@ -494,6 +508,7 @@ impl ChatView {
         item_id: u64,
         title: &str,
         status: &str,
+        focused: bool,
         on_retry: Option<Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>>,
     ) -> AnyElement {
         let t = &self.theme;
@@ -511,9 +526,9 @@ impl ChatView {
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(7.))
-                    .bg(t.surface)
+                    .bg(if focused { t.hover } else { t.surface })
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(if focused { accent } else { t.border })
                     .text_size(aera_ui::rem_px(12.5))
                     .text_color(t.muted)
                     .child(div().text_color(t.fg).child(title.to_string()))

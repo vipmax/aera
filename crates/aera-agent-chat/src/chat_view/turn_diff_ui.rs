@@ -378,13 +378,192 @@ impl ChatView {
             turn_id,
             role,
             anchor,
+            selected_idx: 0,
+            previous_focus: None,
         });
+        self.scroll.pending_focus_handle = Some(self.overlays.checkpoint_menu_focus.clone());
         cx.notify();
     }
 
-    pub(crate) fn close_checkpoint_menu(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.checkpoint_menu.take().is_some() {
+    pub(crate) fn open_checkpoint_menu_action(
+        &mut self,
+        _: &OpenCheckpointMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlays.image_viewer.is_some() {
+            return;
+        }
+        if self.overlays.checkpoint_menu.is_some() {
+            self.close_checkpoint_menu_with_focus(window, cx);
+            return;
+        }
+        let vp = self.list_state.viewport_bounds();
+        let fallback_anchor = if vp.size.width > px(1.) && vp.size.height > px(1.) {
+            Point::new(vp.left() + px(28.), vp.top() + px(24.))
+        } else {
+            Point::new(px(28.), px(24.))
+        };
+        let target = if let Some(sel) = self.selection_state.selection
+            && let Some((ix, item)) = self
+                .model
+                .items
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.id == sel.focus.item_id)
+        {
+            let anchor = self.row_bounds(ix).map_or(fallback_anchor, |rb| {
+                Point::new(rb.left() + px(24.), rb.top() + px(20.))
+            });
+            Some((Some(item.turn_id), item.author, anchor))
+        } else if let Some(user_tid) = self.model.last_user_turn_id() {
+            let anchor = self
+                .model
+                .items
+                .iter()
+                .position(|b| b.turn_id == user_tid)
+                .and_then(|ix| self.row_bounds(ix))
+                .map_or(fallback_anchor, |rb| {
+                    Point::new(rb.left() + px(24.), rb.top() + px(20.))
+                });
+            Some((Some(user_tid), AuthorRole::User, anchor))
+        } else {
+            self.model
+                .items
+                .last()
+                .map(|item| (Some(item.turn_id), item.author, fallback_anchor))
+        };
+        let Some((turn_id, role, anchor)) = target else {
+            return;
+        };
+        let replaced_prev_focus = self
+            .overlays
+            .config_menu
+            .take()
+            .and_then(|m| m.previous_focus)
+            .or_else(|| self.avatars.popover.take().and_then(|p| p.previous_focus));
+        self.clear_config_filter(cx);
+        let prev_focus = replaced_prev_focus.or_else(|| window.focused(cx));
+        self.overlays.selection_menu = None;
+        self.overlays.checkpoint_menu = Some(CheckpointMenuState {
+            turn_id,
+            role,
+            anchor,
+            selected_idx: 0,
+            previous_focus: prev_focus,
+        });
+        let focus = self.overlays.checkpoint_menu_focus.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_checkpoint_menu_with_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(menu) = self.overlays.checkpoint_menu.take() {
+            let target = menu
+                .previous_focus
+                .unwrap_or_else(|| self.focus_handle.clone());
+            window.focus(&target, cx);
             cx.notify();
+        }
+    }
+
+    fn checkpoint_menu_actions(&self, menu: &CheckpointMenuState) -> Vec<CheckpointMenuAction> {
+        let is_restoring = !self.turn_diff.restoring_checkpoint_turns.is_empty();
+        let checkpoint_turn_id = menu.turn_id.filter(|&tid| {
+            menu.role == AuthorRole::User
+                && self.turn_diff.backend.is_some()
+                && self.model.checkpoint_for_turn(tid).is_some()
+        });
+        let can_undo_restore = checkpoint_turn_id.is_some_and(|tid| {
+            self.model
+                .checkpoint_for_turn(tid)
+                .is_some_and(|cp| cp.undo_restore_snapshot.is_some())
+        });
+        let msg_text = menu
+            .turn_id
+            .map_or_default(|tid| self.model.turn_copy_text(tid, menu.role));
+        let avatar_tab = match menu.role {
+            AuthorRole::User => crate::avatar_settings::AvatarPopoverTab::UserAvatar,
+            AuthorRole::Agent => crate::avatar_settings::AvatarPopoverTab::AgentAvatar,
+        };
+        let mut actions = Vec::with_capacity(4);
+        if let Some(cp_turn_id) = checkpoint_turn_id
+            && !is_restoring
+        {
+            if can_undo_restore {
+                actions.push(CheckpointMenuAction::UndoRestore(cp_turn_id));
+            }
+            actions.push(CheckpointMenuAction::Restore(cp_turn_id));
+        }
+        if !msg_text.is_empty() {
+            actions.push(CheckpointMenuAction::CopyMessage(msg_text));
+        }
+        actions.push(CheckpointMenuAction::AvatarSettings(avatar_tab));
+        actions
+    }
+
+    pub(crate) fn step_checkpoint_menu_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(menu) = self.overlays.checkpoint_menu.as_ref() else {
+            return;
+        };
+        let count = self.checkpoint_menu_actions(menu).len();
+        if count == 0 {
+            return;
+        }
+        if let Some(menu) = self.overlays.checkpoint_menu.as_mut() {
+            let cur = menu.selected_idx.min(count - 1);
+            let next = if delta >= 0 {
+                (cur + delta.unsigned_abs()) % count
+            } else {
+                (cur + count - (delta.unsigned_abs() % count)) % count
+            };
+            menu.selected_idx = next;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_checkpoint_menu_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.overlays.checkpoint_menu.as_ref() else {
+            return;
+        };
+        let anchor = menu.anchor;
+        let selected_idx = menu.selected_idx;
+        let actions = self.checkpoint_menu_actions(menu);
+        let Some(action) = actions
+            .get(selected_idx.min(actions.len().saturating_sub(1)))
+            .cloned()
+        else {
+            return;
+        };
+        match action {
+            CheckpointMenuAction::UndoRestore(cp_turn_id) => {
+                self.close_checkpoint_menu_with_focus(window, cx);
+                self.undo_restore_checkpoint_for_turn(cp_turn_id, cx);
+            }
+            CheckpointMenuAction::Restore(cp_turn_id) => {
+                self.close_checkpoint_menu_with_focus(window, cx);
+                self.restore_checkpoint_for_turn(cp_turn_id, cx);
+            }
+            CheckpointMenuAction::CopyMessage(msg_text) => {
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(msg_text),
+                );
+                self.close_checkpoint_menu_with_focus(window, cx);
+            }
+            CheckpointMenuAction::AvatarSettings(avatar_tab) => {
+                self.close_checkpoint_menu_with_focus(window, cx);
+                let popover_anchor = gpui::Point::new(anchor.x - px(24.), anchor.y + px(18.));
+                self.open_avatar_popover_in_window(avatar_tab, popover_anchor, window, cx);
+            }
         }
     }
 
@@ -538,9 +717,16 @@ impl ChatView {
 
         let mut rows = div().flex().flex_col().gap(px(2.));
         let mut has_previous_section = false;
+        let action_count = self.checkpoint_menu_actions(menu).len();
+        let highlighted_ix = (action_count > 0).then(|| menu.selected_idx.min(action_count - 1));
+        let mut cur_action_ix = 0usize;
 
         if let Some(cp_turn_id) = checkpoint_turn_id {
             if can_undo_restore {
+                let is_highlighted = !is_restoring && highlighted_ix == Some(cur_action_ix);
+                if !is_restoring {
+                    cur_action_ix += 1;
+                }
                 rows = rows.child(
                     div()
                         .id("checkpoint-menu-undo-restore")
@@ -548,6 +734,7 @@ impl ChatView {
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
+                        .when(is_highlighted, |d| d.bg(hover_bg))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -556,8 +743,8 @@ impl ChatView {
                         .when(!is_restoring, |d| {
                             d.hover(move |s| s.bg(hover_bg))
                                 .cursor(CursorStyle::PointingHand)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_checkpoint_menu(cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_checkpoint_menu_with_focus(window, cx);
                                     this.undo_restore_checkpoint_for_turn(cp_turn_id, cx);
                                 }))
                         })
@@ -568,6 +755,10 @@ impl ChatView {
                         }),
                 );
             }
+            let is_highlighted = !is_restoring && highlighted_ix == Some(cur_action_ix);
+            if !is_restoring {
+                cur_action_ix += 1;
+            }
             rows = rows.child(
                 div()
                     .id("checkpoint-menu-restore")
@@ -575,6 +766,7 @@ impl ChatView {
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(6.))
+                    .when(is_highlighted, |d| d.bg(hover_bg))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -583,8 +775,8 @@ impl ChatView {
                     .when(!is_restoring, |d| {
                         d.hover(move |s| s.bg(hover_bg))
                             .cursor(CursorStyle::PointingHand)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_checkpoint_menu(cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_checkpoint_menu_with_focus(window, cx);
                                 this.restore_checkpoint_for_turn(cp_turn_id, cx);
                             }))
                     })
@@ -602,6 +794,8 @@ impl ChatView {
         }
 
         if !msg_text.is_empty() {
+            let is_highlighted = highlighted_ix == Some(cur_action_ix);
+            cur_action_ix += 1;
             rows = rows.child(
                 div()
                     .id("checkpoint-menu-copy")
@@ -609,23 +803,25 @@ impl ChatView {
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(6.))
+                    .when(is_highlighted, |d| d.bg(hover_bg))
                     .flex()
                     .items_center()
                     .text_size(aera_ui::rem_px(12.5))
                     .text_color(t.fg)
                     .hover(move |s| s.bg(hover_bg))
                     .cursor(CursorStyle::PointingHand)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         cx.write_clipboard(
                             gpui::ClipboardKind::Standard,
                             ClipboardItem::new_string(msg_text.clone()),
                         );
-                        this.close_checkpoint_menu(cx);
+                        this.close_checkpoint_menu_with_focus(window, cx);
                     }))
                     .child("Copy Message"),
             );
         }
 
+        let is_avatar_highlighted = highlighted_ix == Some(cur_action_ix);
         rows = rows.child(
             div()
                 .id("checkpoint-menu-avatar-settings")
@@ -634,6 +830,7 @@ impl ChatView {
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(px(6.))
+                .when(is_avatar_highlighted, |d| d.bg(hover_bg))
                 .flex()
                 .items_center()
                 .text_size(aera_ui::rem_px(12.5))
@@ -641,7 +838,7 @@ impl ChatView {
                 .hover(move |s| s.bg(hover_bg))
                 .cursor(CursorStyle::PointingHand)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_checkpoint_menu(cx);
+                    this.close_checkpoint_menu_with_focus(window, cx);
                     let popover_anchor = gpui::Point::new(anchor.x - px(24.), anchor.y + px(18.));
                     this.open_avatar_popover_in_window(avatar_tab, popover_anchor, window, cx);
                 }))
@@ -678,11 +875,15 @@ impl ChatView {
             .inset_0()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close_checkpoint_menu(cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.close_checkpoint_menu_with_focus(window, cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| this.close_checkpoint_menu(cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.close_checkpoint_menu_with_focus(window, cx);
+                }),
             )
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(deferred(
@@ -694,6 +895,37 @@ impl ChatView {
                         div()
                             .id("checkpoint-menu-popover")
                             .debug_selector(|| "checkpoint-menu-popover".to_string())
+                            .track_focus(&self.overlays.checkpoint_menu_focus)
+                            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                                this.step_checkpoint_menu_selection(-1, cx);
+                                cx.stop_propagation();
+                            }))
+                            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                this.step_checkpoint_menu_selection(1, cx);
+                                cx.stop_propagation();
+                            }))
+                            .capture_action(cx.listener(|this, _: &QuoteSelection, window, cx| {
+                                this.confirm_checkpoint_menu_selection(window, cx);
+                                cx.stop_propagation();
+                            }))
+                            .capture_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                                this.close_checkpoint_menu_with_focus(window, cx);
+                                cx.stop_propagation();
+                            }))
+                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                let ks = &ev.keystroke;
+                                if ks.modifiers.platform
+                                    || ks.modifiers.control
+                                    || ks.modifiers.alt
+                                    || ks.modifiers.shift
+                                {
+                                    return;
+                                }
+                                if ks.key == "space" {
+                                    this.confirm_checkpoint_menu_selection(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .w(px(228.))
                             .p(px(5.))
                             .rounded(px(10.))
@@ -709,4 +941,12 @@ impl ChatView {
             ))
             .into_any_element()
     }
+}
+
+#[derive(Clone, Debug)]
+enum CheckpointMenuAction {
+    UndoRestore(i32),
+    Restore(i32),
+    CopyMessage(String),
+    AvatarSettings(crate::avatar_settings::AvatarPopoverTab),
 }

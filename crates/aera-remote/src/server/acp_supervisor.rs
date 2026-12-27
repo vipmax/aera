@@ -13,7 +13,7 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
     ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities,
     FileSystemCapabilities, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-    NoticeCapabilities, PermissionOptionKind, PromptRequest, ReadTextFileRequest,
+    NoticeCapabilities, PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
     ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
@@ -25,7 +25,7 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ErrorCode, LineDirection};
 use anyhow::anyhow;
 use bytes::Bytes;
-use futures::FutureExt as _;
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use serde::Serialize;
 
 use crate::protocol::rpc::{
@@ -700,69 +700,30 @@ async fn run_supervised_acp(
     );
 }
 
+struct InitializedAgent {
+    agent_name: Option<String>,
+    supports_load: bool,
+    supports_embedded_context: bool,
+    advertised_methods: Vec<RemoteAuthMethod>,
+    native_system_prompt: Option<SystemPrompt>,
+    fallback_prompt: Option<String>,
+}
+
+struct EstablishedSession {
+    session_id: SessionId,
+    config_options: Vec<RemoteConfigOption>,
+    pending_fallback_prompt: Option<String>,
+}
+
 enum EstablishSessionError {
     AuthRequired(String),
     Fatal(agent_client_protocol::Error),
 }
 
-async fn establish_session(
+async fn initialize_connection(
     connection: &ConnectionTo<Agent>,
-    config: &SupervisorLaunchConfig,
-    supports_load: bool,
-    native_system_prompt: Option<SystemPrompt>,
-    fallback_prompt: Option<String>,
-) -> Result<(SessionId, Vec<RemoteConfigOption>, Option<String>), EstablishSessionError> {
-    if let Some(ref resume_id) = config.resume_session_id
-        && supports_load
-    {
-        let mut req =
-            LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
-        if let Some(sys) = native_system_prompt.clone() {
-            req = req.system_prompt(sys);
-        }
-        match connection.send_request(req).block_task().await {
-            Ok(resp) => {
-                return Ok((
-                    SessionId::new(resume_id.clone()),
-                    resp.config_options
-                        .as_deref()
-                        .map_or_default(convert_acp_config_options),
-                    None,
-                ));
-            }
-            Err(err) if is_auth_required_error(&err) => {
-                return Err(EstablishSessionError::AuthRequired(format_acp_error(&err)));
-            }
-            Err(_) => {}
-        }
-    }
-
-    let mut new_req = NewSessionRequest::new(config.cwd.clone());
-    if let Some(sys) = native_system_prompt {
-        new_req = new_req.system_prompt(sys);
-    }
-    match connection.send_request(new_req).block_task().await {
-        Ok(new_resp) => {
-            let opts = new_resp
-                .config_options
-                .as_deref()
-                .map_or_default(convert_acp_config_options);
-            Ok((new_resp.session_id, opts, fallback_prompt))
-        }
-        Err(err) if is_auth_required_error(&err) => {
-            Err(EstablishSessionError::AuthRequired(format_acp_error(&err)))
-        }
-        Err(err) => Err(EstablishSessionError::Fatal(err)),
-    }
-}
-
-async fn drive_supervised_connection(
-    session: Arc<ManagedAcpSession>,
-    connection: ConnectionTo<Agent>,
-    config: SupervisorLaunchConfig,
-    cmd_rx: async_channel::Receiver<LocalAcpCommand>,
-    auth_active: Arc<AtomicBool>,
-) -> Result<(), agent_client_protocol::Error> {
+    system_prompt: Option<&RemoteSystemPrompt>,
+) -> Result<InitializedAgent, agent_client_protocol::Error> {
     let capabilities = ClientCapabilities::new()
         .fs(FileSystemCapabilities::new()
             .read_text_file(true)
@@ -788,16 +749,6 @@ async fn drive_supervised_connection(
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(info.name)
     });
-    if let Ok(mut guard) = session.agent_name.lock() {
-        (*guard).clone_from(&agent_name);
-    }
-
-    let supports_load = init_resp.agent_capabilities.load_session;
-    let supports_embedded_context = init_resp
-        .agent_capabilities
-        .prompt_capabilities
-        .embedded_context;
-    let advertised_methods = convert_auth_methods(&init_resp.auth_methods);
     let sys_caps = init_resp
         .agent_capabilities
         .session_capabilities
@@ -808,149 +759,385 @@ async fn drive_supervised_connection(
         .and_then(|c| c.mode.as_ref())
         .and_then(|m| m.override_.as_ref())
         .is_some();
-    let (native_system_prompt, fallback_prompt) = resolve_acp_system_prompt(
-        config.system_prompt.as_ref(),
-        supports_system_prompt,
-        supports_override,
-    );
+    let (native_system_prompt, fallback_prompt) =
+        resolve_acp_system_prompt(system_prompt, supports_system_prompt, supports_override);
 
-    let mut had_auth_attempt = false;
-    let (acp_session_id, config_options, mut pending_fallback_prompt) = loop {
-        match establish_session(
-            &connection,
-            &config,
-            supports_load,
-            native_system_prompt.clone(),
-            fallback_prompt.clone(),
-        )
-        .await
-        {
-            Ok(res) => break res,
-            Err(EstablishSessionError::Fatal(err)) => return Err(err),
-            Err(EstablishSessionError::AuthRequired(reason)) => {
-                session.set_status(RemoteSessionStatus::NeedsAttention);
-                let methods = fallback_auth_methods(advertised_methods.clone());
-                let detail = auth_required_detail(&reason, had_auth_attempt);
-                session.emit_json(
-                    StreamEventTag::AcpLifecycle,
-                    &AcpLifecyclePayload::AuthRequired {
-                        agent_name: agent_name.clone(),
-                        methods,
-                        error: detail,
-                    },
-                );
+    Ok(InitializedAgent {
+        agent_name,
+        supports_load: init_resp.agent_capabilities.load_session,
+        supports_embedded_context: init_resp
+            .agent_capabilities
+            .prompt_capabilities
+            .embedded_context,
+        advertised_methods: convert_auth_methods(&init_resp.auth_methods),
+        native_system_prompt,
+        fallback_prompt,
+    })
+}
 
-                loop {
-                    let Ok(cmd) = cmd_rx.recv().await else {
-                        return Ok(());
-                    };
-                    match cmd {
-                        LocalAcpCommand::Shutdown => return Ok(()),
-                        LocalAcpCommand::Authenticate { method_id } => {
-                            auth_active.store(true, Ordering::Relaxed);
-                            let req = AuthenticateRequest::new(AuthMethodId::new(method_id));
-                            let auth_raw =
-                                std::pin::pin!(connection.send_request(req).block_task());
-                            let mut auth_fut = auth_raw.fuse();
-                            let mut retry_session = false;
-                            let mut shutdown = false;
+async fn establish_session(
+    connection: &ConnectionTo<Agent>,
+    config: &SupervisorLaunchConfig,
+    init: &InitializedAgent,
+) -> Result<EstablishedSession, EstablishSessionError> {
+    if let Some(ref resume_id) = config.resume_session_id
+        && init.supports_load
+    {
+        let mut req =
+            LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
+        if let Some(sys) = init.native_system_prompt.clone() {
+            req = req.system_prompt(sys);
+        }
+        match connection.send_request(req).block_task().await {
+            Ok(resp) => {
+                return Ok(EstablishedSession {
+                    session_id: SessionId::new(resume_id.clone()),
+                    config_options: resp
+                        .config_options
+                        .as_deref()
+                        .map_or_default(convert_acp_config_options),
+                    pending_fallback_prompt: None,
+                });
+            }
+            Err(err) if is_auth_required_error(&err) => {
+                return Err(EstablishSessionError::AuthRequired(format_acp_error(&err)));
+            }
+            Err(_) => {}
+        }
+    }
 
-                            loop {
-                                let next_cmd_raw = std::pin::pin!(cmd_rx.recv());
-                                let mut next_cmd_fut = next_cmd_raw.fuse();
-                                futures::select! {
-                                    res = auth_fut => {
-                                        auth_active.store(false, Ordering::Relaxed);
-                                        match res {
-                                            Ok(_) => {
-                                                had_auth_attempt = true;
-                                                session.emit_json(
-                                                    StreamEventTag::AcpLifecycle,
-                                                    &AcpLifecyclePayload::AuthSucceeded,
-                                                );
-                                                retry_session = true;
-                                            }
-                                            Err(err) => {
-                                                session.emit_json(
-                                                    StreamEventTag::AcpLifecycle,
-                                                    &AcpLifecyclePayload::AuthFailed {
-                                                        error: format_acp_error(&err),
-                                                    },
-                                                );
-                                            }
-                                        }
-                                        break;
-                                    }
-                                    next_cmd = next_cmd_fut => {
-                                        match next_cmd {
-                                            Ok(LocalAcpCommand::Shutdown | LocalAcpCommand::Cancel) | Err(_) => {
-                                                auth_active.store(false, Ordering::Relaxed);
-                                                shutdown = true;
-                                                break;
-                                            }
-                                            Ok(
-                                                LocalAcpCommand::Authenticate { .. }
-                                                | LocalAcpCommand::CancelSession { .. }
-                                                | LocalAcpCommand::SendPrompt { .. }
-                                                | LocalAcpCommand::SetConfigOption { .. },
-                                            ) => {}
-                                        }
-                                    }
-                                }
-                            }
+    let mut new_req = NewSessionRequest::new(config.cwd.clone());
+    if let Some(sys) = init.native_system_prompt.clone() {
+        new_req = new_req.system_prompt(sys);
+    }
+    match connection.send_request(new_req).block_task().await {
+        Ok(new_resp) => Ok(EstablishedSession {
+            session_id: new_resp.session_id,
+            config_options: new_resp
+                .config_options
+                .as_deref()
+                .map_or_default(convert_acp_config_options),
+            pending_fallback_prompt: init.fallback_prompt.clone(),
+        }),
+        Err(err) if is_auth_required_error(&err) => {
+            Err(EstablishSessionError::AuthRequired(format_acp_error(&err)))
+        }
+        Err(err) => Err(EstablishSessionError::Fatal(err)),
+    }
+}
 
-                            if shutdown {
-                                return Ok(());
-                            }
-                            if retry_session {
-                                break;
-                            }
-                        }
-                        LocalAcpCommand::Cancel
+enum AuthOutcome {
+    RetrySession,
+    Shutdown,
+}
+
+enum AuthRequestOutcome {
+    Succeeded,
+    Failed(String),
+    Shutdown,
+}
+
+async fn run_authenticate_request(
+    connection: &ConnectionTo<Agent>,
+    method_id: String,
+    cmd_rx: &async_channel::Receiver<LocalAcpCommand>,
+    auth_active: &AtomicBool,
+) -> AuthRequestOutcome {
+    auth_active.store(true, Ordering::Relaxed);
+    let auth_fut = connection
+        .send_request(AuthenticateRequest::new(AuthMethodId::new(method_id)))
+        .block_task();
+    tokio::pin!(auth_fut);
+
+    let outcome = loop {
+        tokio::select! {
+            res = &mut auth_fut => {
+                break match res {
+                    Ok(_) => AuthRequestOutcome::Succeeded,
+                    Err(err) => AuthRequestOutcome::Failed(format_acp_error(&err)),
+                };
+            }
+            next_cmd = cmd_rx.recv() => {
+                match next_cmd {
+                    Ok(LocalAcpCommand::Shutdown | LocalAcpCommand::Cancel) | Err(_) => {
+                        break AuthRequestOutcome::Shutdown;
+                    }
+                    Ok(
+                        LocalAcpCommand::Authenticate { .. }
                         | LocalAcpCommand::CancelSession { .. }
                         | LocalAcpCommand::SendPrompt { .. }
-                        | LocalAcpCommand::SetConfigOption { .. } => {}
-                    }
+                        | LocalAcpCommand::SetConfigOption { .. },
+                    ) => {}
                 }
             }
         }
     };
+    auth_active.store(false, Ordering::Relaxed);
+    outcome
+}
 
-    if let Ok(mut guard) = session.acp_session_id.lock() {
-        *guard = Some(acp_session_id.0.to_string());
-    }
-    if let Ok(mut guard) = session.config_options.lock() {
-        guard.clone_from(&config_options);
-    }
-    session.set_status(RemoteSessionStatus::Idle);
-    session.emit_json(
-        StreamEventTag::AcpLifecycle,
-        &AcpLifecyclePayload::Connected {
-            acp_session_id: acp_session_id.0.to_string(),
-            agent_name,
-            config_options,
-            supports_embedded_context,
-        },
-    );
-
-    while let Ok(cmd) = cmd_rx.recv().await {
+async fn wait_for_authentication(
+    session: &ManagedAcpSession,
+    connection: &ConnectionTo<Agent>,
+    cmd_rx: &async_channel::Receiver<LocalAcpCommand>,
+    auth_active: &AtomicBool,
+    had_auth_attempt: &mut bool,
+) -> AuthOutcome {
+    loop {
+        let Ok(cmd) = cmd_rx.recv().await else {
+            return AuthOutcome::Shutdown;
+        };
         match cmd {
-            LocalAcpCommand::Shutdown => break,
-            LocalAcpCommand::Cancel => {
-                let _ =
-                    connection.send_notification(CancelNotification::new(acp_session_id.clone()));
+            LocalAcpCommand::Shutdown => return AuthOutcome::Shutdown,
+            LocalAcpCommand::Authenticate { method_id } => {
+                match run_authenticate_request(connection, method_id, cmd_rx, auth_active).await {
+                    AuthRequestOutcome::Succeeded => {
+                        *had_auth_attempt = true;
+                        session.emit_json(
+                            StreamEventTag::AcpLifecycle,
+                            &AcpLifecyclePayload::AuthSucceeded,
+                        );
+                        return AuthOutcome::RetrySession;
+                    }
+                    AuthRequestOutcome::Failed(error) => {
+                        session.emit_json(
+                            StreamEventTag::AcpLifecycle,
+                            &AcpLifecyclePayload::AuthFailed { error },
+                        );
+                    }
+                    AuthRequestOutcome::Shutdown => return AuthOutcome::Shutdown,
+                }
             }
-            LocalAcpCommand::CancelSession { target_session_id } => {
-                let _ = connection
-                    .send_notification(CancelNotification::new(SessionId::new(target_session_id)));
-            }
-            LocalAcpCommand::SetConfigOption { config_id, value } => {
-                let req = SetSessionConfigOptionRequest::new(
-                    acp_session_id.clone(),
-                    SessionConfigId::new(config_id),
-                    SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
+            LocalAcpCommand::Cancel
+            | LocalAcpCommand::CancelSession { .. }
+            | LocalAcpCommand::SendPrompt { .. }
+            | LocalAcpCommand::SetConfigOption { .. } => {}
+        }
+    }
+}
+
+async fn establish_authenticated_session(
+    session: &ManagedAcpSession,
+    connection: &ConnectionTo<Agent>,
+    config: &SupervisorLaunchConfig,
+    init: &InitializedAgent,
+    cmd_rx: &async_channel::Receiver<LocalAcpCommand>,
+    auth_active: &AtomicBool,
+) -> Result<Option<EstablishedSession>, agent_client_protocol::Error> {
+    let mut had_auth_attempt = false;
+    loop {
+        match establish_session(connection, config, init).await {
+            Ok(established) => return Ok(Some(established)),
+            Err(EstablishSessionError::Fatal(err)) => return Err(err),
+            Err(EstablishSessionError::AuthRequired(reason)) => {
+                session.set_status(RemoteSessionStatus::NeedsAttention);
+                let methods = fallback_auth_methods(init.advertised_methods.clone());
+                let detail = auth_required_detail(&reason, had_auth_attempt);
+                session.emit_json(
+                    StreamEventTag::AcpLifecycle,
+                    &AcpLifecyclePayload::AuthRequired {
+                        agent_name: init.agent_name.clone(),
+                        methods,
+                        error: detail,
+                    },
                 );
-                match connection.send_request(req).block_task().await {
+                if matches!(
+                    wait_for_authentication(
+                        session,
+                        connection,
+                        cmd_rx,
+                        auth_active,
+                        &mut had_auth_attempt,
+                    )
+                    .await,
+                    AuthOutcome::Shutdown
+                ) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+enum PromptCompletion {
+    TurnFinished(String),
+    PromptError(String),
+    ConcurrentRejected(String),
+    Pending,
+}
+
+#[derive(Default)]
+struct PromptTracker {
+    in_flight: Vec<u64>,
+    next_gen: u64,
+    active_gen: Option<u64>,
+    completed_stop_reason: Option<String>,
+    cancel_requested: bool,
+}
+
+impl PromptTracker {
+    fn is_idle(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    fn start(&mut self) -> u64 {
+        self.cancel_requested = false;
+        self.completed_stop_reason = None;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let prompt_gen = self.next_gen;
+        self.active_gen = Some(prompt_gen);
+        self.in_flight.push(prompt_gen);
+        prompt_gen
+    }
+
+    fn mark_cancel_requested(&mut self) {
+        if !self.is_idle() {
+            self.cancel_requested = true;
+        }
+    }
+
+    fn finish(
+        &mut self,
+        prompt_gen: u64,
+        result: Result<PromptResponse, agent_client_protocol::Error>,
+    ) -> PromptCompletion {
+        self.in_flight.retain(|&g| g != prompt_gen);
+        let is_active = self.active_gen == Some(prompt_gen);
+
+        if self.in_flight.is_empty() {
+            self.active_gen = None;
+            self.cancel_requested = false;
+            if let Some(reason) = self.completed_stop_reason.take() {
+                return PromptCompletion::TurnFinished(reason);
+            }
+            return match result {
+                Ok(resp) => PromptCompletion::TurnFinished(format!("{:?}", resp.stop_reason)),
+                Err(err) => PromptCompletion::PromptError(format_acp_error(&err)),
+            };
+        }
+
+        if !is_active {
+            return PromptCompletion::Pending;
+        }
+
+        match result {
+            Ok(resp) => {
+                self.completed_stop_reason = Some(format!("{:?}", resp.stop_reason));
+                PromptCompletion::Pending
+            }
+            Err(err) => {
+                self.active_gen = self.in_flight.last().copied();
+                if self.cancel_requested {
+                    PromptCompletion::Pending
+                } else {
+                    PromptCompletion::ConcurrentRejected(format_acp_error(&err))
+                }
+            }
+        }
+    }
+}
+
+async fn run_supervised_session_loop(
+    session: &ManagedAcpSession,
+    connection: &ConnectionTo<Agent>,
+    acp_session_id: SessionId,
+    mut pending_fallback_prompt: Option<String>,
+    cmd_rx: &async_channel::Receiver<LocalAcpCommand>,
+) {
+    let mut in_flight_prompts = FuturesUnordered::new();
+    let mut in_flight_configs = FuturesUnordered::new();
+    let mut prompts = PromptTracker::default();
+
+    loop {
+        tokio::select! {
+            next_cmd = cmd_rx.recv() => {
+                match next_cmd {
+                    Err(_) | Ok(LocalAcpCommand::Shutdown) => {
+                        if !prompts.is_idle() {
+                            session.prompt_in_flight.store(false, Ordering::Release);
+                            let _ = connection.send_notification(CancelNotification::new(
+                                acp_session_id.clone(),
+                            ));
+                        }
+                        break;
+                    }
+                    Ok(LocalAcpCommand::Cancel) => {
+                        prompts.mark_cancel_requested();
+                        let _ = connection.send_notification(CancelNotification::new(
+                            acp_session_id.clone(),
+                        ));
+                    }
+                    Ok(LocalAcpCommand::CancelSession { target_session_id }) => {
+                        let _ = connection.send_notification(CancelNotification::new(
+                            SessionId::new(target_session_id),
+                        ));
+                    }
+                    Ok(LocalAcpCommand::SetConfigOption { config_id, value }) => {
+                        let req = SetSessionConfigOptionRequest::new(
+                            acp_session_id.clone(),
+                            SessionConfigId::new(config_id),
+                            SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
+                        );
+                        in_flight_configs.push(connection.send_request(req).block_task());
+                    }
+                    Ok(LocalAcpCommand::SendPrompt { blocks_json }) => {
+                        let Ok(mut blocks) = serde_json::from_str::<Vec<ContentBlock>>(&blocks_json)
+                        else {
+                            session.emit_json(
+                                StreamEventTag::AcpLifecycle,
+                                &AcpLifecyclePayload::Error {
+                                    message: "Invalid prompt ContentBlock JSON payload".to_string(),
+                                },
+                            );
+                            continue;
+                        };
+                        if let Some(prompt) = pending_fallback_prompt.take() {
+                            blocks = prepend_fallback_system_prompt(&prompt, blocks);
+                        }
+                        let prompt_gen = prompts.start();
+                        session.prompt_in_flight.store(true, Ordering::Release);
+                        if session.status() != RemoteSessionStatus::NeedsAttention {
+                            session.set_status(RemoteSessionStatus::Streaming);
+                        }
+
+                        let req = PromptRequest::new(acp_session_id.clone(), blocks);
+                        let req_fut = connection.send_request(req).block_task();
+                        in_flight_prompts.push(async move { (prompt_gen, req_fut.await) });
+                    }
+                    Ok(LocalAcpCommand::Authenticate { .. }) => {}
+                }
+            }
+            Some((prompt_gen, res)) = in_flight_prompts.next(), if !in_flight_prompts.is_empty() => {
+                match prompts.finish(prompt_gen, res) {
+                    PromptCompletion::TurnFinished(stop_reason) => {
+                        session.prompt_in_flight.store(false, Ordering::Release);
+                        session.set_status(RemoteSessionStatus::Idle);
+                        session.emit_json(
+                            StreamEventTag::AcpLifecycle,
+                            &AcpLifecyclePayload::TurnFinished { stop_reason },
+                        );
+                    }
+                    PromptCompletion::PromptError(err) => {
+                        session.prompt_in_flight.store(false, Ordering::Release);
+                        session.set_status(RemoteSessionStatus::Idle);
+                        session.emit_json(
+                            StreamEventTag::AcpLifecycle,
+                            &AcpLifecyclePayload::Error {
+                                message: format!("Prompt error: {err}"),
+                            },
+                        );
+                    }
+                    PromptCompletion::ConcurrentRejected(message) => {
+                        session.emit_json(
+                            StreamEventTag::AcpLifecycle,
+                            &AcpLifecyclePayload::ConcurrentPromptRejected { message },
+                        );
+                    }
+                    PromptCompletion::Pending => {}
+                }
+            }
+            Some(config_res) = in_flight_configs.next(), if !in_flight_configs.is_empty() => {
+                match config_res {
                     Ok(resp) => {
                         let converted = convert_acp_config_options(&resp.config_options);
                         if let Ok(mut guard) = session.config_options.lock() {
@@ -959,109 +1146,76 @@ async fn drive_supervised_connection(
                         session.emit_json(StreamEventTag::AcpConfigUpdated, &converted);
                     }
                     Err(err) => {
-                        session.emit_json(
-                            StreamEventTag::AcpLifecycle,
-                            &AcpLifecyclePayload::Error {
-                                message: format!(
-                                    "Failed to update config option: {}",
-                                    format_acp_error(&err)
-                                ),
-                            },
-                        );
-                    }
-                }
-            }
-            LocalAcpCommand::SendPrompt { blocks_json } => {
-                let Ok(mut blocks) = serde_json::from_str::<Vec<ContentBlock>>(&blocks_json) else {
-                    session.emit_json(
-                        StreamEventTag::AcpLifecycle,
-                        &AcpLifecyclePayload::Error {
-                            message: "Invalid prompt ContentBlock JSON payload".to_string(),
-                        },
-                    );
-                    continue;
-                };
-                if let Some(prompt) = pending_fallback_prompt.take() {
-                    blocks = prepend_fallback_system_prompt(&prompt, blocks);
-                }
-                session.prompt_in_flight.store(true, Ordering::Release);
-                session.set_status(RemoteSessionStatus::Streaming);
-                let req = PromptRequest::new(acp_session_id.clone(), blocks);
-                let prompt_raw = std::pin::pin!(connection.send_request(req).block_task());
-                let mut prompt_fut = prompt_raw.fuse();
-                let mut shutdown = false;
-
-                loop {
-                    let cmd_raw = std::pin::pin!(cmd_rx.recv());
-                    let mut cmd_fut = cmd_raw.fuse();
-                    futures::select! {
-                        res = prompt_fut => {
-                            session.prompt_in_flight.store(false, Ordering::Release);
-                            session.set_status(RemoteSessionStatus::Idle);
-                            match res {
-                                Ok(resp) => {
-                                    session.emit_json(
-                                        StreamEventTag::AcpLifecycle,
-                                        &AcpLifecyclePayload::TurnFinished {
-                                            stop_reason: format!("{:?}", resp.stop_reason),
-                                        },
-                                    );
-                                }
-                                Err(err) => {
-                                    session.emit_json(
-                                        StreamEventTag::AcpLifecycle,
-                                        &AcpLifecyclePayload::Error {
-                                            message: format!("Prompt error: {}", format_acp_error(&err)),
-                                        },
-                                    );
-                                }
-                            }
-                            break;
-                        }
-                        next_cmd = cmd_fut => {
-                            match next_cmd {
-                                Ok(LocalAcpCommand::Cancel) => {
-                                    let _ = connection.send_notification(
-                                        CancelNotification::new(acp_session_id.clone())
-                                    );
-                                }
-                                Ok(LocalAcpCommand::CancelSession { target_session_id }) => {
-                                    let _ = connection.send_notification(CancelNotification::new(
-                                        SessionId::new(target_session_id),
-                                    ));
-                                }
-                                Ok(LocalAcpCommand::Shutdown) | Err(_) => {
-                                    session.prompt_in_flight.store(false, Ordering::Release);
-                                    let _ = connection.send_notification(
-                                        CancelNotification::new(acp_session_id.clone())
-                                    );
-                                    shutdown = true;
-                                    break;
-                                }
-                                Ok(LocalAcpCommand::SetConfigOption { config_id, value }) => {
-                                    let req = SetSessionConfigOptionRequest::new(
-                                        acp_session_id.clone(),
-                                        SessionConfigId::new(config_id),
-                                        SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
-                                    );
-                                    let _ = connection.send_request(req).block_task().await;
-                                }
-                                Ok(
-                                    LocalAcpCommand::Authenticate { .. }
-                                    | LocalAcpCommand::SendPrompt { .. },
-                                ) => {}
-                            }
+                        // Do not tear down an active streaming turn if the agent
+                        // rejects mid-turn config updates.
+                        if prompts.is_idle() {
+                            session.emit_json(
+                                StreamEventTag::AcpLifecycle,
+                                &AcpLifecyclePayload::Error {
+                                    message: format!(
+                                        "Failed to update config option: {}",
+                                        format_acp_error(&err)
+                                    ),
+                                },
+                            );
                         }
                     }
                 }
-
-                if shutdown {
-                    break;
-                }
             }
-            LocalAcpCommand::Authenticate { .. } => {}
         }
     }
+}
+
+async fn drive_supervised_connection(
+    session: Arc<ManagedAcpSession>,
+    connection: ConnectionTo<Agent>,
+    config: SupervisorLaunchConfig,
+    cmd_rx: async_channel::Receiver<LocalAcpCommand>,
+    auth_active: Arc<AtomicBool>,
+) -> Result<(), agent_client_protocol::Error> {
+    let init = initialize_connection(&connection, config.system_prompt.as_ref()).await?;
+    if let Ok(mut guard) = session.agent_name.lock() {
+        (*guard).clone_from(&init.agent_name);
+    }
+
+    let Some(established) = establish_authenticated_session(
+        &session,
+        &connection,
+        &config,
+        &init,
+        &cmd_rx,
+        &auth_active,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    if let Ok(mut guard) = session.acp_session_id.lock() {
+        *guard = Some(established.session_id.0.to_string());
+    }
+    if let Ok(mut guard) = session.config_options.lock() {
+        guard.clone_from(&established.config_options);
+    }
+    session.set_status(RemoteSessionStatus::Idle);
+    session.emit_json(
+        StreamEventTag::AcpLifecycle,
+        &AcpLifecyclePayload::Connected {
+            acp_session_id: established.session_id.0.to_string(),
+            agent_name: init.agent_name,
+            config_options: established.config_options,
+            supports_embedded_context: init.supports_embedded_context,
+        },
+    );
+
+    run_supervised_session_loop(
+        &session,
+        &connection,
+        established.session_id,
+        established.pending_fallback_prompt,
+        &cmd_rx,
+    )
+    .await;
 
     Ok(())
 }

@@ -239,6 +239,7 @@ impl ChatSessionModel {
         self.stream_seq += 1;
         let seq = self.stream_seq;
         let mut ops = Vec::new();
+        self.finish_active_thought(&mut ops);
         self.remove_loading_placeholders(&mut ops);
         self.begin_turn(AuthorRole::User, &mut ops);
 
@@ -290,6 +291,234 @@ impl ChatSessionModel {
         let loading_idx = self.push_block(loading_item, &mut ops);
         self.loading_placeholder_idx = Some(loading_idx);
         (seq, ops)
+    }
+
+    /// Captures the active streaming cursors before an optimistic concurrent
+    /// prompt resets them, so they can be restored if the server rejects the
+    /// concurrent prompt.
+    #[must_use]
+    pub fn snapshot_streaming_cursors(&self) -> super::StreamingCursorSnapshot {
+        super::StreamingCursorSnapshot {
+            active_msg_key: self.active_msg_key.clone(),
+            active_msg_start_idx: self.active_msg_start_idx,
+            active_msg_len: self.active_msg_len,
+            active_markdown_buf: self.active_markdown_buf.clone(),
+            active_tail_is_open_code: self.active_tail_is_open_code,
+            active_code_had_trailing_nl: self.active_code_had_trailing_nl,
+            active_thought_id: self.active_thought_id.clone(),
+            active_thought_msg_key: self.active_thought_msg_key.clone(),
+            active_thought_buf: self.active_thought_buf.clone(),
+            active_thought_title_locked: self.active_thought_title_locked,
+            active_thought_group_id: self.active_thought_group_id,
+            active_plan_idx: self.active_plan_idx,
+            active_group_id: self.active_group_id,
+            active_group_header_idx: self.active_group_header_idx,
+            active_group_started_at: self.active_group_started_at,
+            active_group_counts: self.active_group_counts.clone(),
+        }
+    }
+
+    fn restore_streaming_cursors(&mut self, snap: super::StreamingCursorSnapshot) {
+        let len = self.items.len();
+        if snap
+            .active_msg_start_idx
+            .is_some_and(|start| start + snap.active_msg_len <= len)
+        {
+            self.active_msg_key = snap.active_msg_key;
+            self.active_msg_start_idx = snap.active_msg_start_idx;
+            self.active_msg_len = snap.active_msg_len;
+            self.active_markdown_buf = snap.active_markdown_buf;
+            self.active_tail_is_open_code = snap.active_tail_is_open_code;
+            self.active_code_had_trailing_nl = snap.active_code_had_trailing_nl;
+        }
+        self.active_thought_id = snap.active_thought_id;
+        self.active_thought_msg_key = snap.active_thought_msg_key;
+        self.active_thought_buf = snap.active_thought_buf;
+        self.active_thought_title_locked = snap.active_thought_title_locked;
+        self.active_thought_group_id = snap.active_thought_group_id;
+        self.active_plan_idx = snap.active_plan_idx.filter(|&ix| ix < len);
+        self.active_group_id = snap.active_group_id;
+        self.active_group_header_idx = snap.active_group_header_idx.filter(|&ix| ix < len);
+        self.active_group_started_at = snap.active_group_started_at;
+        self.active_group_counts = snap.active_group_counts;
+    }
+
+    /// Reverts an optimistic user + loading agent turn appended by a concurrent
+    /// mid-stream send when the ACP server rejects the concurrent prompt while
+    /// an earlier prompt is still running.
+    ///
+    fn rollback_loading_only_turn(
+        &mut self,
+        user_start: usize,
+        old_len: usize,
+        target_prev_turn: Option<i32>,
+        prev_cursors: Option<super::StreamingCursorSnapshot>,
+    ) -> Vec<ListOp> {
+        self.items.truncate(user_start);
+        self.loading_placeholder_idx = None;
+
+        if let Some(cursors) = prev_cursors {
+            self.restore_streaming_cursors(cursors);
+        }
+
+        if let Some(prev_turn) = target_prev_turn {
+            self.current_turn_id = prev_turn;
+            self.current_turn_role = self
+                .items
+                .iter()
+                .rev()
+                .find(|b| b.turn_id == prev_turn)
+                .map(|b| b.author)
+                .or(Some(AuthorRole::Agent));
+            // If Turn 1 had only a Loading placeholder that was removed when the
+            // optimistic concurrent turn began, restore it so `active_streaming_turn_id()`
+            // and the visual thinking indicator stay anchored to Turn 1.
+            if !self.items.iter().any(|b| b.turn_id == prev_turn) {
+                let id = self.alloc_id();
+                let loading_item =
+                    ChatBlockItem::loading(id, prev_turn).with_turn_bounds(true, true);
+                self.items.push(loading_item);
+            }
+        } else {
+            self.current_turn_id = 0;
+            self.current_turn_role = None;
+        }
+
+        let mut ops = vec![ListOp::Splice {
+            range: user_start..old_len,
+            count: self.items.len() - user_start,
+        }];
+        if !self.items.is_empty() {
+            let prev_idx = user_start.checked_sub(1);
+            let prev_before = prev_idx.map(|i| {
+                (
+                    self.items[i].is_first_in_turn,
+                    self.items[i].is_last_in_turn,
+                )
+            });
+            let bound_start = prev_idx.unwrap_or(0);
+            let bound_end = self.items.len() - 1;
+            self.recompute_turn_boundaries_around(bound_start..=bound_end);
+            if let (Some(i), Some(before)) = (prev_idx, prev_before)
+                && (
+                    self.items[i].is_first_in_turn,
+                    self.items[i].is_last_in_turn,
+                ) != before
+            {
+                ops.push(ListOp::Remeasure(i..i + 1));
+            }
+        }
+        self.rebuild_tool_and_group_indices();
+        ops
+    }
+
+    fn reparent_streamed_blocks_after_rejection(
+        &mut self,
+        user_start: usize,
+        user_end: usize,
+        agent_turn_id: i32,
+        target_prev_turn: Option<i32>,
+    ) -> Vec<ListOp> {
+        let removed = user_end - user_start;
+        self.items.drain(user_start..user_end);
+        self.shift_cached_indices_after_splice(user_start, removed, 0);
+
+        let mut ops = vec![ListOp::Splice {
+            range: user_start..user_end,
+            count: 0,
+        }];
+
+        let restored_turn = target_prev_turn.unwrap_or(agent_turn_id);
+        for item in &mut self.items[user_start..] {
+            if item.turn_id == agent_turn_id {
+                item.turn_id = restored_turn;
+                item.content_revision = item.content_revision.wrapping_add(1);
+            }
+        }
+        if self
+            .active_msg_key
+            .as_deref()
+            .and_then(|key| key.strip_prefix("turn-"))
+            .and_then(|rest| rest.parse::<i32>().ok())
+            == Some(agent_turn_id)
+        {
+            self.active_msg_key = Some(format!("turn-{restored_turn}"));
+        }
+        self.current_turn_id = restored_turn;
+        self.current_turn_role = Some(AuthorRole::Agent);
+        if !self.items.is_empty() {
+            let bound_start = user_start.saturating_sub(1);
+            let bound_end = self.items.len() - 1;
+            self.recompute_turn_boundaries_around(bound_start..=bound_end);
+            ops.push(ListOp::Remeasure(bound_start..self.items.len()));
+        }
+        self.rebuild_tool_and_group_indices();
+        ops
+    }
+
+    /// Handles both an unreplaced `Loading` placeholder and the race where Turn 1
+    /// streamed additional chunks into `agent_turn_id` before rejection arrived
+    /// (re-parenting those blocks back to `prev_turn_id` and preserving them).
+    pub fn rollback_rejected_concurrent_turn(
+        &mut self,
+        user_turn_id: i32,
+        agent_turn_id: i32,
+        prev_turn_id: Option<i32>,
+        prev_cursors: Option<super::StreamingCursorSnapshot>,
+    ) -> (bool, Vec<ListOp>) {
+        let old_len = self.items.len();
+        if old_len == 0 {
+            return (false, Vec::new());
+        }
+
+        let mut agent_start = old_len;
+        while agent_start > 0 && self.items[agent_start - 1].turn_id == agent_turn_id {
+            agent_start -= 1;
+        }
+        let user_end = agent_start;
+        let mut user_start = user_end;
+        while user_start > 0 && self.items[user_start - 1].turn_id == user_turn_id {
+            user_start -= 1;
+        }
+        if user_start == user_end
+            || self.items[..user_start]
+                .iter()
+                .any(|b| b.turn_id == user_turn_id || b.turn_id == agent_turn_id)
+        {
+            return (false, Vec::new());
+        }
+
+        let trailing_is_only_loading = self.items[agent_start..]
+            .iter()
+            .all(ChatBlockItem::is_loading);
+
+        self.turn_timestamps.remove(&user_turn_id);
+        self.turn_timestamps.remove(&agent_turn_id);
+        if self.checkpoints.remove(&user_turn_id).is_some() {
+            self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        }
+
+        let target_prev_turn = prev_turn_id.filter(|&id| id > 0).or_else(|| {
+            self.items[..user_start]
+                .last()
+                .map(|b| b.turn_id)
+                .filter(|&id| id > 0)
+        });
+
+        let ops = if trailing_is_only_loading {
+            self.rollback_loading_only_turn(user_start, old_len, target_prev_turn, prev_cursors)
+        } else {
+            self.reparent_streamed_blocks_after_rejection(
+                user_start,
+                user_end,
+                agent_turn_id,
+                target_prev_turn,
+            )
+        };
+
+        self.is_streaming = true;
+        self.status_text = "Streaming…".to_string();
+        (true, ops)
     }
 
     pub fn toggle_expanded(&mut self, idx: usize) -> Vec<ListOp> {

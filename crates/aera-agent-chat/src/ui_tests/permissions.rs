@@ -398,3 +398,267 @@ fn test_agent_session_store_forwards_attention_events(cx: &mut TestAppContext) {
         vec![(AgentAttentionReason::TurnFinished, true)]
     );
 }
+
+#[gpui::test]
+fn test_permission_card_keyboard_navigation_shortcuts_and_escape(cx: &mut TestAppContext) {
+    use crate::acp_client::{PermissionKind, PermissionOptionChoice};
+    use crate::chat_view::PendingPermission;
+    use gpui::Focusable as _;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
+
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let focus = view.read(cx).input_state.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let compact_opts = || {
+        vec![
+            PermissionOptionChoice {
+                option_id: "always".to_string(),
+                name: "Allow always".to_string(),
+                kind: PermissionKind::AllowAlways,
+            },
+            PermissionOptionChoice {
+                option_id: "once".to_string(),
+                name: "Allow once".to_string(),
+                kind: PermissionKind::AllowOnce,
+            },
+            PermissionOptionChoice {
+                option_id: "reject".to_string(),
+                name: "Reject".to_string(),
+                kind: PermissionKind::RejectOnce,
+            },
+        ]
+    };
+
+    // 1. Inline permission card: Tab from empty composer focuses permission card at primary allow option (1),
+    //    Left/Right/Tab/Shift-Tab cycle options, Enter confirms selected option and returns focus to composer.
+    let (tx1, rx1) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.queue.permission_selected_idx = None;
+            v.queue.pending_permission = Some(PendingPermission {
+                title: "Run cargo test?".to_string(),
+                tool_kind: Some("Run".to_string()),
+                detail: Some("cargo test".to_string()),
+                options: compact_opts(),
+                reply: tx1,
+            });
+            v.remeasure_composer_row();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // While typing in main composer, digits go into composer (do NOT confirm permission!).
+    cx.simulate_input("1");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.pending_permission.is_some());
+        assert_eq!(v.input_state.read(cx).value(), "1");
+    });
+    cx.simulate_keystrokes("backspace");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).input_state.read(cx).value(), "");
+    });
+
+    // Tab from empty composer focuses the permission card at primary option ("once", index 1).
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.queue.permission_focus_handle.is_focused(window),
+            "Tab from empty composer must focus pending permission card"
+        );
+        assert_eq!(v.resolved_permission_selected_index(), Some(1));
+    });
+
+    // Right -> 2 ("reject"), Right -> wraps to 0 ("always"), Shift+Tab -> wraps back to 2, Left -> 1 ("once").
+    cx.simulate_keystrokes("right");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).resolved_permission_selected_index(), Some(2));
+    });
+    cx.simulate_keystrokes("right");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).resolved_permission_selected_index(), Some(0));
+    });
+    cx.simulate_keystrokes("shift-tab");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).resolved_permission_selected_index(), Some(2));
+    });
+    cx.simulate_keystrokes("left");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).resolved_permission_selected_index(), Some(1));
+    });
+
+    // Enter confirms "once" and restores focus to main composer input!
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.pending_permission.is_none());
+        assert!(v.input_state.focus_handle(cx).is_focused(window));
+    });
+    assert_eq!(rx1.try_recv().ok(), Some(Some("once".to_string())));
+
+    // 2. Stacked permission card: Up from composer enters bottom option, Up/Down move between stacked rows,
+    //    Space confirms selected option.
+    let long_opts = vec![
+        PermissionOptionChoice {
+            option_id: "o1".to_string(),
+            name: "Commit everything in a single clean commit (without draft icons)".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o2".to_string(),
+            name: "Split changes into 2-3 logical commits".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o3".to_string(),
+            name: "Include all files including draft icons".to_string(),
+            kind: PermissionKind::AllowOnce,
+        },
+        PermissionOptionChoice {
+            option_id: "o4".to_string(),
+            name: "No, I will commit manually".to_string(),
+            kind: PermissionKind::RejectOnce,
+        },
+    ];
+    let (tx2, rx2) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.queue.permission_selected_idx = None;
+            v.queue.pending_permission = Some(PendingPermission {
+                title: "How should I commit?".to_string(),
+                tool_kind: None,
+                detail: None,
+                options: long_opts,
+                reply: tx2,
+            });
+            v.remeasure_composer_row();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    cx.simulate_keystrokes("up");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.permission_focus_handle.is_focused(window));
+        assert_eq!(v.resolved_permission_selected_index(), Some(3));
+    });
+    cx.simulate_keystrokes("up up");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).resolved_permission_selected_index(), Some(1));
+    });
+    cx.simulate_keystrokes("space");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.pending_permission.is_none());
+        assert!(v.input_state.focus_handle(cx).is_focused(window));
+    });
+    assert_eq!(rx2.try_recv().ok(), Some(Some("o2".to_string())));
+
+    // 3. Quick digit key `3` while permission card is focused triggers option 3 ("reject").
+    let (tx3, rx3) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.queue.permission_selected_idx = None;
+            v.queue.pending_permission = Some(PendingPermission {
+                title: "Delete temp file?".to_string(),
+                tool_kind: Some("Edit".to_string()),
+                detail: None,
+                options: compact_opts(),
+                reply: tx3,
+            });
+            let focus = v.queue.permission_focus_handle.clone();
+            window.focus(&focus, cx);
+            v.remeasure_composer_row();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("3");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.pending_permission.is_none());
+        assert!(v.input_state.focus_handle(cx).is_focused(window));
+    });
+    assert_eq!(rx3.try_recv().ok(), Some(Some("reject".to_string())));
+
+    // 4. Escape on focused permission card dismisses/denies (replies None) and restores focus to composer.
+    let (tx4, rx4) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.queue.permission_selected_idx = None;
+            v.queue.pending_permission = Some(PendingPermission {
+                title: "Push branch?".to_string(),
+                tool_kind: Some("Run".to_string()),
+                detail: None,
+                options: compact_opts(),
+                reply: tx4,
+            });
+            let focus = v.queue.permission_focus_handle.clone();
+            window.focus(&focus, cx);
+            v.remeasure_composer_row();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.pending_permission.is_none());
+        assert!(v.input_state.focus_handle(cx).is_focused(window));
+    });
+    assert_eq!(rx4.try_recv().ok(), Some(None));
+
+    // 5. Quick digit key `1` while ChatView is focused (and no selection) triggers option 1 ("always").
+    let (tx5, rx5) = async_channel::bounded(1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.queue.permission_selected_idx = None;
+            v.queue.pending_permission = Some(PendingPermission {
+                title: "Read config?".to_string(),
+                tool_kind: Some("Read".to_string()),
+                detail: None,
+                options: compact_opts(),
+                reply: tx5,
+            });
+            v.selection_state.selection = None;
+            window.focus(&v.focus_handle, cx);
+            v.remeasure_composer_row();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("1");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(view.read(cx).queue.pending_permission.is_none());
+    });
+    assert_eq!(rx5.try_recv().ok(), Some(Some("always".to_string())));
+}

@@ -45,6 +45,7 @@ pub(crate) struct ReplayedSubagentSnapshot {
     turn_timestamps: Vec<SavedTurnTimestamp>,
     tool_diffs: Vec<(Vec<ToolDiff>, Option<String>)>,
     user_images: Vec<SavedUserTurnImages>,
+    selection: acp::ReplaySelectionSnapshot,
 }
 
 /// Host-side registry of announced subagents owned by a root [`ChatView`].
@@ -851,6 +852,7 @@ impl ChatView {
                         let _ = prev.reply.try_send(None);
                     }
                     let at_bottom = cv.is_at_bottom();
+                    cv.queue.permission_selected_idx = None;
                     cv.queue.pending_permission = Some(PendingPermission {
                         title,
                         tool_kind,
@@ -887,6 +889,7 @@ impl ChatView {
             let _ = prev.reply.try_send(None);
         }
         let at_bottom = self.is_at_bottom();
+        self.queue.permission_selected_idx = None;
         self.queue.pending_permission = Some(PendingPermission {
             title,
             tool_kind,
@@ -1178,6 +1181,7 @@ impl ChatView {
                     let turn_timestamps = cv.model.turn_timestamps_snapshot();
                     let tool_diffs = cv.model.tool_diffs_snapshot();
                     let user_images = cv.model.user_images_snapshot();
+                    let selection = cv.snapshot_selection_for_replay();
                     cv.tool_blobs.in_flight.clear();
                     cv.tool_blobs.pending_review.clear();
                     cv.render_cache.clear_for_session_reset(&mut *cx);
@@ -1189,6 +1193,7 @@ impl ChatView {
                         turn_timestamps,
                         tool_diffs,
                         user_images,
+                        selection,
                     }
                 });
                 if let Some(rec) = self.subagents.tree.get_mut(&sid) {
@@ -1235,6 +1240,7 @@ impl ChatView {
                             .model
                             .restore_expanded_state(&snap.expanded_groups, &snap.expanded_tools);
                         cv.rehydrate_expanded_offloaded_tools(cx);
+                        cv.restore_selection_after_replay(snap.selection);
                     }
                     let count = cv.model.items.len();
                     cv.apply_ops(vec![ListOp::Reset(count)]);

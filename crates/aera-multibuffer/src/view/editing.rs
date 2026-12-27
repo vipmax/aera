@@ -211,10 +211,18 @@ impl MultiBufferView {
     pub(super) fn insert_newline(
         &mut self,
         _: &InsertNewline,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.is_editing_enabled() {
+            if self.inline_quote_enabled
+                && self.focus_handle.is_focused(window)
+                && !self.is_selecting
+                && !(self.search.open && self.search.show_bar)
+                && self.emit_inline_quote_for_selection(String::new(), cx)
+            {
+                cx.stop_propagation();
+            }
             return;
         }
         self.insert_text_at_selection(

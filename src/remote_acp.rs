@@ -970,6 +970,15 @@ async fn drive_remote_acp(
                                                 });
                                             }
                                         }
+                                        AcpLifecyclePayload::ConcurrentPromptRejected {
+                                            message,
+                                        } => {
+                                            let _ = event_tx
+                                                .send(AcpEvent::ConcurrentPromptRejected {
+                                                    message,
+                                                })
+                                                .await;
+                                        }
                                         AcpLifecyclePayload::AuthRequired {
                                             agent_name,
                                             methods,

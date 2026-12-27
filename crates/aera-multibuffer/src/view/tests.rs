@@ -137,13 +137,58 @@ fn test_inline_quote_mode_flag_and_slot_insertion(cx: &mut gpui::TestAppContext)
         window.draw(cx).clear(cx);
     });
 
-    // With flag disabled, typing over selection must NOT trigger InlineQuoteRequested.
-    cx.simulate_keystrokes("x");
+    // With flag disabled, typing or pressing Enter over selection must NOT trigger InlineQuoteRequested.
+    cx.simulate_keystrokes("x enter");
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         assert!(events.borrow().is_empty());
         view.update(cx, |v, cx| {
             v.set_inline_quote_enabled(true, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // With flag enabled, pressing Enter starts inline quote with empty initial_char.
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let evs = events.borrow();
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            MultiBufferEvent::InlineQuoteRequested {
+                start_code_offset,
+                start_col,
+                end_code_offset,
+                end_col,
+                initial_char,
+                ..
+            } => {
+                assert_eq!(*start_code_offset, 1);
+                assert_eq!(*start_col, 4);
+                assert_eq!(*end_code_offset, 2);
+                assert_eq!(*end_col, 12);
+                assert_eq!(initial_char, "");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    });
+    events.borrow_mut().clear();
+
+    // While is_selecting is true (mid-drag), Enter must NOT trigger InlineQuoteRequested.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.is_selecting = true;
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(events.borrow().is_empty());
+        view.update(cx, |v, cx| {
+            v.is_selecting = false;
+            cx.notify();
         });
         window.draw(cx).clear(cx);
     });

@@ -599,3 +599,262 @@ fn test_queued_status_and_remove_button_alignment(cx: &mut TestAppContext) {
         assert!(view.read(cx).queue.queued_prompts.is_empty());
     });
 }
+
+#[gpui::test]
+fn test_queued_prompt_send_now_while_streaming_dispatches_and_handles_busy_rejection(
+    cx: &mut TestAppContext,
+) {
+    use crate::acp_client::{AcpCommand, AcpEvent};
+    use crate::model::AuthorRole;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+    let cx = &mut cx;
+
+    // Start turn 1 and stream an agent response while the prompt stays open (background task wait).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state
+                .update(cx, |input, cx| input.set_value("watch ci", cx));
+            v.submit_input(cx);
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("sess-1"),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("Started background watch."),
+                    ))),
+                )),
+                cx,
+            );
+            v.input_state
+                .update(cx, |input, cx| input.set_value("как дела?", cx));
+            v.submit_input(cx);
+            v.input_state
+                .update(cx, |input, cx| input.set_value("второй вопрос", cx));
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.model.is_streaming);
+        assert_eq!(v.queue.queued_prompts.len(), 2);
+    });
+    assert!(matches!(cmd_rx.try_recv(), Ok(AcpCommand::SendPrompt(_))));
+
+    // The `Send` button must be visible while streaming and clicking it dispatches immediately
+    // without sending `Cancel`.
+    let send_bounds = cx
+        .debug_bounds("queued-send-0")
+        .expect("queued-send-0 must be rendered while streaming");
+    cx.simulate_mouse_down(
+        send_bounds.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        send_bounds.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.model.is_streaming);
+        assert_eq!(v.queue.queued_prompts.len(), 1);
+    });
+    match cmd_rx.try_recv().expect("concurrent SendPrompt dispatched") {
+        AcpCommand::SendPrompt(blocks) => {
+            assert!(matches!(
+                blocks.first(),
+                Some(ContentBlock::Text(t)) if t.text == "как дела?"
+            ));
+        }
+        other => panic!("expected SendPrompt without Cancel, got {other:?}"),
+    }
+
+    // Even if Turn 1 streams an extra chunk before ConcurrentPromptRejected arrives,
+    // rejection must still roll back the optimistic user turn, re-parent the streamed chunk
+    // back onto Turn 1, and return the rejected prompt to the FRONT of the queue ahead of
+    // "второй вопрос".
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("sess-1"),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(" Still watching."),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::ConcurrentPromptRejected {
+                    message: "Prompt already in progress".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.model.is_streaming,
+            "rejection must preserve active turn streaming"
+        );
+        assert_eq!(v.queue.queued_prompts.len(), 2);
+        let first_restored = v.queue.queued_prompts[0].parts(cx);
+        assert!(matches!(
+            first_restored.as_slice(),
+            [text_input::PromptPart::Text(t)] if t == "как дела?"
+        ));
+        let second_queued = v.queue.queued_prompts[1].parts(cx);
+        assert!(matches!(
+            second_queued.as_slice(),
+            [text_input::PromptPart::Text(t)] if t == "второй вопрос"
+        ));
+        let user_texts: Vec<&str> = v
+            .model
+            .items
+            .iter()
+            .filter(|b| b.author == AuthorRole::User)
+            .map(crate::model::ChatBlockItem::raw_text)
+            .collect();
+        assert_eq!(user_texts.last().copied(), Some("watch ci"));
+        assert!(!user_texts.contains(&"как дела?"));
+        let agent_texts: Vec<&str> = v
+            .model
+            .items
+            .iter()
+            .filter(|b| b.author == AuthorRole::Agent)
+            .map(crate::model::ChatBlockItem::raw_text)
+            .collect();
+        assert!(
+            agent_texts
+                .iter()
+                .any(|t| t.contains("Started background watch."))
+                && agent_texts.iter().any(|t| t.contains("Still watching.")),
+            "Turn 1 streamed text must be preserved after rollback: {agent_texts:?}"
+        );
+    });
+
+    // When turn 1 finishes, the restored front prompt auto-dispatches cleanly ahead of #2.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert_eq!(v.queue.queued_prompts.len(), 1);
+        assert!(v.model.is_streaming);
+    });
+    match cmd_rx
+        .try_recv()
+        .expect("restored queued prompt auto-dispatched")
+    {
+        AcpCommand::SendPrompt(blocks) => {
+            assert!(matches!(
+                blocks.first(),
+                Some(ContentBlock::Text(t)) if t.text == "как дела?"
+            ));
+        }
+        other => panic!("expected auto-dispatched SendPrompt, got {other:?}"),
+    }
+}
+
+#[gpui::test]
+fn test_queued_prompt_send_now_while_streaming_succeeds_on_handoff(cx: &mut TestAppContext) {
+    use crate::acp_client::{AcpCommand, AcpEvent};
+    use crate::model::AuthorRole;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state
+                .update(cx, |input, cx| input.set_value("watch ci", cx));
+            v.submit_input(cx);
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("sess-1"),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("Background task running."),
+                    ))),
+                )),
+                cx,
+            );
+            v.input_state
+                .update(cx, |input, cx| input.set_value("2+2?", cx));
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(matches!(cmd_rx.try_recv(), Ok(AcpCommand::SendPrompt(_))));
+
+    let queued_id = cx.update(|_, cx| view.read(cx).queue.queued_prompts[0].id);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.send_queued_prompt_now(queued_id, cx));
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("sess-1"),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("4"),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.model.is_streaming);
+        assert!(v.queue.queued_prompts.is_empty());
+        let timeline: Vec<(AuthorRole, &str)> = v
+            .model
+            .items
+            .iter()
+            .map(|b| (b.author, b.raw_text()))
+            .collect();
+        assert_eq!(
+            &timeline[timeline.len() - 3..],
+            &[
+                (AuthorRole::Agent, "Background task running."),
+                (AuthorRole::User, "2+2?"),
+                (AuthorRole::Agent, "4"),
+            ]
+        );
+    });
+    assert!(matches!(cmd_rx.try_recv(), Ok(AcpCommand::SendPrompt(_))));
+}

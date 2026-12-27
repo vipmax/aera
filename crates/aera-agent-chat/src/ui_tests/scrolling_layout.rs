@@ -198,7 +198,7 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
     });
 
     // A simple click + release followed by moving the mouse (without holding button)
-    // must clear the old selection and NOT drag-select on subsequent hover movement.
+    // must collapse the old selection to a caret and NOT drag-select on subsequent hover movement.
     cx.simulate_mouse_down(
         first_pt,
         gpui::MouseButton::Left,
@@ -209,14 +209,21 @@ fn test_cross_block_mouse_selection_and_copy(cx: &mut TestAppContext) {
         gpui::MouseButton::Left,
         gpui::Modifiers::default(),
     );
+    let caret_after_click = cx.update(|_, cx| view.read(cx).selection_state.selection);
+    assert!(
+        caret_after_click.is_some_and(|s| s.is_empty()),
+        "single click must place a collapsed caret"
+    );
     cx.simulate_mouse_move(second_pt, None, gpui::Modifiers::default());
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        assert!(!view.read(cx).selection_state.is_selecting);
-        assert!(
-            view.read(cx).selection_state.selection.is_none(),
-            "moving mouse without holding button must not select text"
+        let v = view.read(cx);
+        assert!(!v.selection_state.is_selecting);
+        assert_eq!(
+            v.selection_state.selection, caret_after_click,
+            "moving mouse without holding button must not drag-select text"
         );
+        assert!(!v.has_non_empty_selection());
     });
 }
 

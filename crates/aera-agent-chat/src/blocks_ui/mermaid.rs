@@ -233,7 +233,7 @@ impl ChatView {
         }
     }
 
-    fn set_mermaid_showing_code(
+    pub(crate) fn set_mermaid_showing_code(
         &mut self,
         item_id: u64,
         showing_code: bool,
@@ -500,6 +500,7 @@ impl ChatView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_mermaid_block(
         &self,
         idx: usize,
@@ -507,6 +508,7 @@ impl ChatView {
         code_blk: &CodeBlock,
         scale_pct: u32,
         resolved_sel: Option<ResolvedSelection>,
+        active_caret: Option<crate::selection::ActiveCaret>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
@@ -851,8 +853,10 @@ impl ChatView {
             }
         };
 
+        let focused_diagram = !showing_code && active_caret.is_some_and(|c| c.item_idx == idx);
         let card = div()
             .id(("chat-mermaid-card", item_id))
+            .relative()
             .w_full()
             .min_w_0()
             .rounded(px(10.))
@@ -862,7 +866,17 @@ impl ChatView {
             .flex_col()
             .gap(px(6.))
             .child(header)
-            .child(body);
+            .child(body)
+            .when(focused_diagram, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(accent),
+                )
+            });
 
         if drafts.is_empty() {
             return card.into_any_element();

@@ -259,7 +259,7 @@ impl ChatView {
         ));
     }
 
-    pub fn sync_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
+    pub fn sync_after_list_prepaint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_mermaid_cache_after_list_prepaint(cx);
         self.prune_inline_images_after_list_prepaint(cx);
         self.prune_tool_multibuffers_after_list_prepaint(cx);
@@ -366,6 +366,12 @@ impl ChatView {
                 }
             }
         }
+        {
+            let mut blocks = self.selection_state.rendered_texts.borrow_mut();
+            if !blocks.is_sorted_by_key(|b| (b.idx, b.base_offset)) {
+                blocks.sort_by_key(|b| (b.idx, b.base_offset));
+            }
+        }
         if let Some(m) = self.search.pending_reveal_match.take() {
             let retries = self.search.pending_reveal_retries;
             self.search.pending_reveal_retries = 0;
@@ -414,6 +420,46 @@ impl ChatView {
                 adjusted_reveal = true;
             }
         }
+        if let Some((anchor, retries)) = self.scroll.pending_reveal_caret.take() {
+            let vp = self.list_state.viewport_bounds();
+            if vp.size.height <= px(1.) {
+                if retries > 0 {
+                    self.scroll.pending_reveal_caret = Some((anchor, retries - 1));
+                    adjusted_reveal = true;
+                }
+            } else if let Some(rect) = self.caret_screen_rect_for(anchor) {
+                let pad = if vp.size.height > px(96.) {
+                    px(16.)
+                } else {
+                    px(4.)
+                };
+                let prev_top = self.list_state.logical_scroll_top();
+                let mut scrolled = false;
+                if rect.top() < vp.top() + pad - px(0.5) {
+                    self.list_state.scroll_by(rect.top() - (vp.top() + pad));
+                    scrolled = self.list_state.logical_scroll_top() != prev_top;
+                } else if rect.bottom() > vp.bottom() - pad + px(0.5) {
+                    let max_delta = (rect.top() - (vp.top() + pad)).max(px(0.));
+                    let needed = (rect.bottom() - (vp.bottom() - pad)).min(max_delta);
+                    if needed > px(0.5) {
+                        self.list_state.scroll_by(needed);
+                        scrolled = self.list_state.logical_scroll_top() != prev_top;
+                    }
+                }
+                if scrolled {
+                    adjusted_reveal = true;
+                    if retries > 0 {
+                        self.scroll.pending_reveal_caret = Some((anchor, retries - 1));
+                    }
+                }
+            } else if retries > 0
+                && let Some(ix) = self.model.items.iter().position(|b| b.id == anchor.item_id)
+            {
+                self.list_state.scroll_to_reveal_item(ix);
+                self.scroll.pending_reveal_caret = Some((anchor, retries - 1));
+                adjusted_reveal = true;
+            }
+        }
         if adjusted_reveal {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
@@ -429,13 +475,8 @@ impl ChatView {
         {
             self.scroll.restore_tail_on_inline_quote_dismiss = false;
         }
-        {
-            let mut blocks = self.selection_state.rendered_texts.borrow_mut();
-            if !blocks.is_sorted_by_key(|b| (b.idx, b.base_offset)) {
-                blocks.sort_by_key(|b| (b.idx, b.base_offset));
-            }
-        }
         let vp = self.list_state.viewport_bounds();
+        self.sync_caret_blink_after_prepaint(window, cx);
         if vp.size.height > px(1.) {
             let composer_ix = self.model.items.len();
             let composer_visible = self
@@ -709,6 +750,16 @@ impl ChatView {
                 self.model.evict_tool_call_body_if_persisted(target_id);
             } else if is_tool_group {
                 let child_ids = self.model.evict_tool_group_children_bodies(group_id);
+                if self.selection_state.selection.is_some_and(|sel| {
+                    child_ids.contains(&sel.focus.item_id)
+                        || child_ids.contains(&sel.anchor.item_id)
+                }) {
+                    self.selection_state.selection = Some(ChatSelection::caret(TextAnchor {
+                        item_id: target_id,
+                        offset: 0,
+                    }));
+                    self.selection_state.resolved_index_hint.set(None);
+                }
                 for child_id in &child_ids {
                     self.tool_blobs.in_flight.remove(child_id);
                     self.tool_blobs.pending_review.remove(child_id);

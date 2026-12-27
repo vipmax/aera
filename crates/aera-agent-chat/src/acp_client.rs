@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
     ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities,
     FileSystemCapabilities, InitializeRequest, LoadSessionRequest, NewSessionRequest,
-    NoticeCapabilities, PermissionOptionKind, PromptRequest, ReadTextFileRequest,
+    NoticeCapabilities, PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
     ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption as AcpSchemaConfigOption, SessionConfigOptionCategory,
@@ -26,7 +26,7 @@ use agent_client_protocol::v1::schema::{
     WriteTextFileResponse,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ErrorCode, LineDirection};
-use futures::FutureExt as _;
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use serde::{Deserialize, Serialize};
 
 use crate::acp_registry::InstalledAgent;
@@ -457,6 +457,9 @@ pub enum AcpEvent {
     TurnFinished {
         stop_reason: String,
     },
+    ConcurrentPromptRejected {
+        message: String,
+    },
     StreamingChanged(bool),
     SeqUpdated(u64),
     Reconnecting {
@@ -511,81 +514,30 @@ pub fn convert_acp_config_options(raw: &[AcpSchemaConfigOption]) -> Vec<SessionC
         .collect()
 }
 
+struct InitializedAgent {
+    agent_name: Option<String>,
+    supports_load: bool,
+    supports_embedded_context: bool,
+    advertised_methods: Vec<AcpAuthMethod>,
+    native_system_prompt: Option<SystemPrompt>,
+    fallback_prompt: Option<String>,
+}
+
+struct EstablishedSession {
+    session_id: SessionId,
+    config_options: Vec<SessionConfigOption>,
+    pending_fallback_prompt: Option<String>,
+}
+
 enum EstablishSessionError {
     AuthRequired(String),
     Fatal(agent_client_protocol::Error),
 }
 
-async fn establish_session(
+async fn initialize_connection(
     connection: &ConnectionTo<Agent>,
-    config: &AcpLaunchConfig,
-    supports_load: bool,
-    native_system_prompt: Option<SystemPrompt>,
-    fallback_prompt: Option<String>,
-) -> Result<(SessionId, Vec<SessionConfigOption>, Option<String>), EstablishSessionError> {
-    if let Some(ref resume_id) = config.resume_session_id {
-        if !supports_load {
-            return Err(EstablishSessionError::Fatal(
-                agent_client_protocol::Error::new(
-                    ErrorCode::METHOD_NOT_FOUND,
-                    format!("Agent does not support resuming session {resume_id}"),
-                ),
-            ));
-        }
-        let mut req =
-            LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
-        if let Some(sys) = native_system_prompt {
-            req = req.system_prompt(sys);
-        }
-        return match connection.send_request(req).block_task().await {
-            Ok(resp) => Ok((
-                SessionId::new(resume_id.clone()),
-                resp.config_options
-                    .as_deref()
-                    .map_or_default(convert_acp_config_options),
-                None,
-            )),
-            Err(err) if is_auth_required_error(&err) => {
-                Err(EstablishSessionError::AuthRequired(format_acp_error(&err)))
-            }
-            Err(err) => Err(EstablishSessionError::Fatal(
-                agent_client_protocol::Error::new(
-                    err.code,
-                    format!(
-                        "Failed to resume session {resume_id}: {}",
-                        format_acp_error(&err)
-                    ),
-                ),
-            )),
-        };
-    }
-
-    let mut new_req = NewSessionRequest::new(config.cwd.clone());
-    if let Some(sys) = native_system_prompt {
-        new_req = new_req.system_prompt(sys);
-    }
-    match connection.send_request(new_req).block_task().await {
-        Ok(new_resp) => {
-            let opts = new_resp
-                .config_options
-                .as_deref()
-                .map_or_default(convert_acp_config_options);
-            Ok((new_resp.session_id, opts, fallback_prompt))
-        }
-        Err(err) if is_auth_required_error(&err) => {
-            Err(EstablishSessionError::AuthRequired(format_acp_error(&err)))
-        }
-        Err(err) => Err(EstablishSessionError::Fatal(err)),
-    }
-}
-
-pub(crate) async fn drive_acp_connection(
-    connection: ConnectionTo<Agent>,
-    config: AcpLaunchConfig,
-    cmd_rx: async_channel::Receiver<AcpCommand>,
-    conn_tx: async_channel::Sender<AcpEvent>,
-    auth_active: Arc<AtomicBool>,
-) -> Result<(), agent_client_protocol::Error> {
+    system_prompt: Option<&AgentSystemPromptConfig>,
+) -> Result<InitializedAgent, agent_client_protocol::Error> {
     let capabilities = ClientCapabilities::new()
         .fs(FileSystemCapabilities::new()
             .read_text_file(true)
@@ -611,12 +563,6 @@ pub(crate) async fn drive_acp_connection(
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(info.name)
     });
-    let supports_load = init_resp.agent_capabilities.load_session;
-    let supports_embedded_context = init_resp
-        .agent_capabilities
-        .prompt_capabilities
-        .embedded_context;
-    let advertised_methods = convert_auth_methods(&init_resp.auth_methods);
     let sys_caps = init_resp
         .agent_capabilities
         .session_capabilities
@@ -627,131 +573,359 @@ pub(crate) async fn drive_acp_connection(
         .and_then(|c| c.mode.as_ref())
         .and_then(|m| m.override_.as_ref())
         .is_some();
-    let (native_system_prompt, fallback_prompt) = resolve_acp_system_prompt(
-        config.system_prompt.as_ref(),
-        supports_system_prompt,
-        supports_override,
-    );
+    let (native_system_prompt, fallback_prompt) =
+        resolve_acp_system_prompt(system_prompt, supports_system_prompt, supports_override);
 
-    let mut had_auth_attempt = false;
-    let (session_id, config_options, mut pending_fallback_prompt) = loop {
-        match establish_session(
-            &connection,
-            &config,
-            supports_load,
-            native_system_prompt.clone(),
-            fallback_prompt.clone(),
-        )
-        .await
-        {
-            Ok(session) => break session,
-            Err(EstablishSessionError::Fatal(err)) => return Err(err),
-            Err(EstablishSessionError::AuthRequired(reason)) => {
-                let methods = fallback_auth_methods(advertised_methods.clone());
-                let detail = auth_required_detail(&reason, had_auth_attempt);
-                let _ = conn_tx
-                    .send(AcpEvent::AuthRequired {
-                        agent_name: agent_name.clone(),
-                        methods,
-                        error: detail,
-                    })
-                    .await;
+    Ok(InitializedAgent {
+        agent_name,
+        supports_load: init_resp.agent_capabilities.load_session,
+        supports_embedded_context: init_resp
+            .agent_capabilities
+            .prompt_capabilities
+            .embedded_context,
+        advertised_methods: convert_auth_methods(&init_resp.auth_methods),
+        native_system_prompt,
+        fallback_prompt,
+    })
+}
 
-                loop {
-                    let Ok(cmd) = cmd_rx.recv().await else {
-                        return Ok(());
-                    };
-                    match cmd {
-                        AcpCommand::Shutdown => return Ok(()),
-                        AcpCommand::Authenticate { method_id } => {
-                            auth_active.store(true, Ordering::Relaxed);
-                            let req = AuthenticateRequest::new(AuthMethodId::new(method_id));
-                            let auth_raw =
-                                std::pin::pin!(connection.send_request(req).block_task());
-                            let mut auth_fut = auth_raw.fuse();
-                            let mut retry_session = false;
-                            let mut shutdown = false;
+async fn establish_session(
+    connection: &ConnectionTo<Agent>,
+    config: &AcpLaunchConfig,
+    init: &InitializedAgent,
+) -> Result<EstablishedSession, EstablishSessionError> {
+    if let Some(ref resume_id) = config.resume_session_id {
+        if !init.supports_load {
+            return Err(EstablishSessionError::Fatal(
+                agent_client_protocol::Error::new(
+                    ErrorCode::METHOD_NOT_FOUND,
+                    format!("Agent does not support resuming session {resume_id}"),
+                ),
+            ));
+        }
+        let mut req =
+            LoadSessionRequest::new(SessionId::new(resume_id.clone()), config.cwd.clone());
+        if let Some(sys) = init.native_system_prompt.clone() {
+            req = req.system_prompt(sys);
+        }
+        return match connection.send_request(req).block_task().await {
+            Ok(resp) => Ok(EstablishedSession {
+                session_id: SessionId::new(resume_id.clone()),
+                config_options: resp
+                    .config_options
+                    .as_deref()
+                    .map_or_default(convert_acp_config_options),
+                pending_fallback_prompt: None,
+            }),
+            Err(err) if is_auth_required_error(&err) => {
+                Err(EstablishSessionError::AuthRequired(format_acp_error(&err)))
+            }
+            Err(err) => Err(EstablishSessionError::Fatal(
+                agent_client_protocol::Error::new(
+                    err.code,
+                    format!(
+                        "Failed to resume session {resume_id}: {}",
+                        format_acp_error(&err)
+                    ),
+                ),
+            )),
+        };
+    }
 
-                            loop {
-                                let next_cmd_raw = std::pin::pin!(cmd_rx.recv());
-                                let mut next_cmd_fut = next_cmd_raw.fuse();
-                                futures::select! {
-                                    res = auth_fut => {
-                                        auth_active.store(false, Ordering::Relaxed);
-                                        match res {
-                                            Ok(_) => {
-                                                had_auth_attempt = true;
-                                                let _ = conn_tx.send(AcpEvent::AuthSucceeded).await;
-                                                retry_session = true;
-                                            }
-                                            Err(err) => {
-                                                let _ = conn_tx
-                                                    .send(AcpEvent::AuthFailed(format_acp_error(&err)))
-                                                    .await;
-                                            }
-                                        }
-                                        break;
-                                    }
-                                    next_cmd = next_cmd_fut => {
-                                        match next_cmd {
-                                            Ok(AcpCommand::Shutdown | AcpCommand::Cancel) | Err(_) => {
-                                                auth_active.store(false, Ordering::Relaxed);
-                                                shutdown = true;
-                                                break;
-                                            }
-                                            Ok(
-                                                AcpCommand::Authenticate { .. }
-                                                | AcpCommand::CancelSession(_)
-                                                | AcpCommand::SendPrompt(_)
-                                                | AcpCommand::SetConfigOption { .. },
-                                            ) => {}
-                                        }
-                                    }
-                                }
-                            }
+    let mut new_req = NewSessionRequest::new(config.cwd.clone());
+    if let Some(sys) = init.native_system_prompt.clone() {
+        new_req = new_req.system_prompt(sys);
+    }
+    match connection.send_request(new_req).block_task().await {
+        Ok(new_resp) => Ok(EstablishedSession {
+            session_id: new_resp.session_id,
+            config_options: new_resp
+                .config_options
+                .as_deref()
+                .map_or_default(convert_acp_config_options),
+            pending_fallback_prompt: init.fallback_prompt.clone(),
+        }),
+        Err(err) if is_auth_required_error(&err) => {
+            Err(EstablishSessionError::AuthRequired(format_acp_error(&err)))
+        }
+        Err(err) => Err(EstablishSessionError::Fatal(err)),
+    }
+}
 
-                            if shutdown {
-                                return Ok(());
-                            }
-                            if retry_session {
-                                break;
-                            }
-                        }
-                        AcpCommand::Cancel
+enum AuthOutcome {
+    RetrySession,
+    Shutdown,
+}
+
+enum AuthRequestOutcome {
+    Succeeded,
+    Failed(String),
+    Shutdown,
+}
+
+async fn run_authenticate_request(
+    connection: &ConnectionTo<Agent>,
+    method_id: String,
+    cmd_rx: &async_channel::Receiver<AcpCommand>,
+    auth_active: &AtomicBool,
+) -> AuthRequestOutcome {
+    auth_active.store(true, Ordering::Relaxed);
+    let auth_fut = connection
+        .send_request(AuthenticateRequest::new(AuthMethodId::new(method_id)))
+        .block_task();
+    tokio::pin!(auth_fut);
+
+    let outcome = loop {
+        tokio::select! {
+            res = &mut auth_fut => {
+                break match res {
+                    Ok(_) => AuthRequestOutcome::Succeeded,
+                    Err(err) => AuthRequestOutcome::Failed(format_acp_error(&err)),
+                };
+            }
+            next_cmd = cmd_rx.recv() => {
+                match next_cmd {
+                    Ok(AcpCommand::Shutdown | AcpCommand::Cancel) | Err(_) => {
+                        break AuthRequestOutcome::Shutdown;
+                    }
+                    Ok(
+                        AcpCommand::Authenticate { .. }
                         | AcpCommand::CancelSession(_)
                         | AcpCommand::SendPrompt(_)
-                        | AcpCommand::SetConfigOption { .. } => {}
-                    }
+                        | AcpCommand::SetConfigOption { .. },
+                    ) => {}
                 }
             }
         }
     };
+    auth_active.store(false, Ordering::Relaxed);
+    outcome
+}
 
-    let _ = conn_tx
-        .send(AcpEvent::Connected {
-            session_id: session_id.clone(),
-            agent_name,
-            config_options,
-            supports_embedded_context,
-        })
-        .await;
-
-    while let Ok(cmd) = cmd_rx.recv().await {
+async fn wait_for_authentication(
+    connection: &ConnectionTo<Agent>,
+    cmd_rx: &async_channel::Receiver<AcpCommand>,
+    conn_tx: &async_channel::Sender<AcpEvent>,
+    auth_active: &AtomicBool,
+    had_auth_attempt: &mut bool,
+) -> AuthOutcome {
+    loop {
+        let Ok(cmd) = cmd_rx.recv().await else {
+            return AuthOutcome::Shutdown;
+        };
         match cmd {
-            AcpCommand::Shutdown => break,
-            AcpCommand::Cancel => {
-                let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
+            AcpCommand::Shutdown => return AuthOutcome::Shutdown,
+            AcpCommand::Authenticate { method_id } => {
+                match run_authenticate_request(connection, method_id, cmd_rx, auth_active).await {
+                    AuthRequestOutcome::Succeeded => {
+                        *had_auth_attempt = true;
+                        let _ = conn_tx.send(AcpEvent::AuthSucceeded).await;
+                        return AuthOutcome::RetrySession;
+                    }
+                    AuthRequestOutcome::Failed(err) => {
+                        let _ = conn_tx.send(AcpEvent::AuthFailed(err)).await;
+                    }
+                    AuthRequestOutcome::Shutdown => return AuthOutcome::Shutdown,
+                }
             }
-            AcpCommand::CancelSession(target_sid) => {
-                let _ = connection.send_notification(CancelNotification::new(target_sid));
+            AcpCommand::Cancel
+            | AcpCommand::CancelSession(_)
+            | AcpCommand::SendPrompt(_)
+            | AcpCommand::SetConfigOption { .. } => {}
+        }
+    }
+}
+
+async fn establish_authenticated_session(
+    connection: &ConnectionTo<Agent>,
+    config: &AcpLaunchConfig,
+    init: &InitializedAgent,
+    cmd_rx: &async_channel::Receiver<AcpCommand>,
+    conn_tx: &async_channel::Sender<AcpEvent>,
+    auth_active: &AtomicBool,
+) -> Result<Option<EstablishedSession>, agent_client_protocol::Error> {
+    let mut had_auth_attempt = false;
+    loop {
+        match establish_session(connection, config, init).await {
+            Ok(session) => return Ok(Some(session)),
+            Err(EstablishSessionError::Fatal(err)) => return Err(err),
+            Err(EstablishSessionError::AuthRequired(reason)) => {
+                let methods = fallback_auth_methods(init.advertised_methods.clone());
+                let detail = auth_required_detail(&reason, had_auth_attempt);
+                let _ = conn_tx
+                    .send(AcpEvent::AuthRequired {
+                        agent_name: init.agent_name.clone(),
+                        methods,
+                        error: detail,
+                    })
+                    .await;
+                if matches!(
+                    wait_for_authentication(
+                        connection,
+                        cmd_rx,
+                        conn_tx,
+                        auth_active,
+                        &mut had_auth_attempt,
+                    )
+                    .await,
+                    AuthOutcome::Shutdown
+                ) {
+                    return Ok(None);
+                }
             }
-            AcpCommand::SetConfigOption { config_id, value } => {
-                let req = SetSessionConfigOptionRequest::new(
-                    session_id.clone(),
-                    SessionConfigId::new(config_id),
-                    SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
-                );
-                match connection.send_request(req).block_task().await {
+        }
+    }
+}
+
+enum PromptCompletion {
+    TurnFinished(String),
+    PromptError(String),
+    ConcurrentRejected(String),
+    Pending,
+}
+
+#[derive(Default)]
+struct PromptTracker {
+    in_flight: Vec<u64>,
+    next_gen: u64,
+    active_gen: Option<u64>,
+    completed_stop_reason: Option<String>,
+    cancel_requested: bool,
+}
+
+impl PromptTracker {
+    fn is_idle(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    fn start(&mut self) -> u64 {
+        self.cancel_requested = false;
+        self.completed_stop_reason = None;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let prompt_gen = self.next_gen;
+        self.active_gen = Some(prompt_gen);
+        self.in_flight.push(prompt_gen);
+        prompt_gen
+    }
+
+    fn mark_cancel_requested(&mut self) {
+        if !self.is_idle() {
+            self.cancel_requested = true;
+        }
+    }
+
+    fn finish(
+        &mut self,
+        prompt_gen: u64,
+        result: Result<PromptResponse, agent_client_protocol::Error>,
+    ) -> PromptCompletion {
+        self.in_flight.retain(|&g| g != prompt_gen);
+        let is_active = self.active_gen == Some(prompt_gen);
+
+        if self.in_flight.is_empty() {
+            self.active_gen = None;
+            self.cancel_requested = false;
+            if let Some(reason) = self.completed_stop_reason.take() {
+                return PromptCompletion::TurnFinished(reason);
+            }
+            return match result {
+                Ok(resp) => PromptCompletion::TurnFinished(format!("{:?}", resp.stop_reason)),
+                Err(err) => PromptCompletion::PromptError(format_acp_error(&err)),
+            };
+        }
+
+        if !is_active {
+            return PromptCompletion::Pending;
+        }
+
+        match result {
+            Ok(resp) => {
+                self.completed_stop_reason = Some(format!("{:?}", resp.stop_reason));
+                PromptCompletion::Pending
+            }
+            Err(err) => {
+                self.active_gen = self.in_flight.last().copied();
+                if self.cancel_requested {
+                    PromptCompletion::Pending
+                } else {
+                    PromptCompletion::ConcurrentRejected(format_acp_error(&err))
+                }
+            }
+        }
+    }
+}
+
+async fn run_session_loop(
+    connection: &ConnectionTo<Agent>,
+    session_id: SessionId,
+    mut pending_fallback_prompt: Option<String>,
+    cmd_rx: &async_channel::Receiver<AcpCommand>,
+    conn_tx: &async_channel::Sender<AcpEvent>,
+) {
+    let mut in_flight_prompts = FuturesUnordered::new();
+    let mut in_flight_configs = FuturesUnordered::new();
+    let mut prompts = PromptTracker::default();
+
+    loop {
+        tokio::select! {
+            next_cmd = cmd_rx.recv() => {
+                match next_cmd {
+                    Err(_) | Ok(AcpCommand::Shutdown) => {
+                        if !prompts.is_idle() {
+                            let _ = connection
+                                .send_notification(CancelNotification::new(session_id.clone()));
+                        }
+                        break;
+                    }
+                    Ok(AcpCommand::Cancel) => {
+                        prompts.mark_cancel_requested();
+                        let _ = connection
+                            .send_notification(CancelNotification::new(session_id.clone()));
+                    }
+                    Ok(AcpCommand::CancelSession(target_sid)) => {
+                        let _ = connection.send_notification(CancelNotification::new(target_sid));
+                    }
+                    Ok(AcpCommand::SetConfigOption { config_id, value }) => {
+                        let req = SetSessionConfigOptionRequest::new(
+                            session_id.clone(),
+                            SessionConfigId::new(config_id),
+                            SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
+                        );
+                        in_flight_configs.push(connection.send_request(req).block_task());
+                    }
+                    Ok(AcpCommand::SendPrompt(blocks)) => {
+                        let blocks = match pending_fallback_prompt.take() {
+                            Some(prompt) => prepend_fallback_system_prompt(&prompt, blocks),
+                            None => blocks,
+                        };
+                        let prompt_gen = prompts.start();
+                        let req = PromptRequest::new(session_id.clone(), blocks);
+                        let req_fut = connection.send_request(req).block_task();
+                        in_flight_prompts.push(async move { (prompt_gen, req_fut.await) });
+                    }
+                    Ok(AcpCommand::Authenticate { .. }) => {}
+                }
+            }
+            Some((prompt_gen, res)) = in_flight_prompts.next(), if !in_flight_prompts.is_empty() => {
+                match prompts.finish(prompt_gen, res) {
+                    PromptCompletion::TurnFinished(stop_reason) => {
+                        let _ = conn_tx.send(AcpEvent::TurnFinished { stop_reason }).await;
+                    }
+                    PromptCompletion::PromptError(err) => {
+                        let _ = conn_tx
+                            .send(AcpEvent::Error(format!("Prompt error: {err}")))
+                            .await;
+                    }
+                    PromptCompletion::ConcurrentRejected(message) => {
+                        let _ = conn_tx
+                            .send(AcpEvent::ConcurrentPromptRejected { message })
+                            .await;
+                    }
+                    PromptCompletion::Pending => {}
+                }
+            }
+            Some(config_res) = in_flight_configs.next(), if !in_flight_configs.is_empty() => {
+                match config_res {
                     Ok(resp) => {
                         let converted = convert_acp_config_options(&resp.config_options);
                         let _ = conn_tx
@@ -759,88 +933,61 @@ pub(crate) async fn drive_acp_connection(
                             .await;
                     }
                     Err(err) => {
-                        let _ = conn_tx
-                            .send(AcpEvent::Error(format!(
-                                "Failed to update config option: {}",
-                                format_acp_error(&err)
-                            )))
-                            .await;
-                    }
-                }
-            }
-            AcpCommand::SendPrompt(blocks) => {
-                let blocks = match pending_fallback_prompt.take() {
-                    Some(prompt) => prepend_fallback_system_prompt(&prompt, blocks),
-                    None => blocks,
-                };
-                let req = PromptRequest::new(session_id.clone(), blocks);
-                let prompt_raw = std::pin::pin!(connection.send_request(req).block_task());
-                let mut prompt_fut = prompt_raw.fuse();
-                let mut shutdown = false;
-
-                loop {
-                    let cmd_raw = std::pin::pin!(cmd_rx.recv());
-                    let mut cmd_fut = cmd_raw.fuse();
-                    futures::select! {
-                        res = prompt_fut => {
-                            match res {
-                                Ok(resp) => {
-                                    let _ = conn_tx
-                                        .send(AcpEvent::TurnFinished {
-                                            stop_reason: format!("{:?}", resp.stop_reason),
-                                        })
-                                        .await;
-                                }
-                                Err(err) => {
-                                    let _ = conn_tx
-                                        .send(AcpEvent::Error(format!(
-                                            "Prompt error: {}",
-                                            format_acp_error(&err)
-                                        )))
-                                        .await;
-                                }
-                            }
-                            break;
-                        }
-                        next_cmd = cmd_fut => {
-                            match next_cmd {
-                                Ok(AcpCommand::Cancel) => {
-                                    let _ = connection.send_notification(
-                                        CancelNotification::new(session_id.clone())
-                                    );
-                                }
-                                Ok(AcpCommand::CancelSession(target_sid)) => {
-                                    let _ = connection
-                                        .send_notification(CancelNotification::new(target_sid));
-                                }
-                                Ok(AcpCommand::Shutdown) | Err(_) => {
-                                    let _ = connection.send_notification(
-                                        CancelNotification::new(session_id.clone())
-                                    );
-                                    shutdown = true;
-                                    break;
-                                }
-                                Ok(AcpCommand::SetConfigOption { config_id, value }) => {
-                                    let req = SetSessionConfigOptionRequest::new(
-                                        session_id.clone(),
-                                        SessionConfigId::new(config_id),
-                                        SessionConfigOptionValue::from(SessionConfigValueId::new(value)),
-                                    );
-                                    let _ = connection.send_request(req).block_task().await;
-                                }
-                                Ok(AcpCommand::Authenticate { .. } | AcpCommand::SendPrompt(_)) => {}
-                            }
+                        // Do not tear down an active streaming turn if the agent
+                        // rejects mid-turn config updates.
+                        if prompts.is_idle() {
+                            let _ = conn_tx
+                                .send(AcpEvent::Error(format!(
+                                    "Failed to update config option: {}",
+                                    format_acp_error(&err)
+                                )))
+                                .await;
                         }
                     }
                 }
-
-                if shutdown {
-                    break;
-                }
             }
-            AcpCommand::Authenticate { .. } => {}
         }
     }
+}
+
+pub(crate) async fn drive_acp_connection(
+    connection: ConnectionTo<Agent>,
+    config: AcpLaunchConfig,
+    cmd_rx: async_channel::Receiver<AcpCommand>,
+    conn_tx: async_channel::Sender<AcpEvent>,
+    auth_active: Arc<AtomicBool>,
+) -> Result<(), agent_client_protocol::Error> {
+    let init = initialize_connection(&connection, config.system_prompt.as_ref()).await?;
+    let Some(session) = establish_authenticated_session(
+        &connection,
+        &config,
+        &init,
+        &cmd_rx,
+        &conn_tx,
+        &auth_active,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    let _ = conn_tx
+        .send(AcpEvent::Connected {
+            session_id: session.session_id.clone(),
+            agent_name: init.agent_name,
+            config_options: session.config_options,
+            supports_embedded_context: init.supports_embedded_context,
+        })
+        .await;
+
+    run_session_loop(
+        &connection,
+        session.session_id,
+        session.pending_fallback_prompt,
+        &cmd_rx,
+        &conn_tx,
+    )
+    .await;
 
     Ok(())
 }
@@ -2042,6 +2189,621 @@ mod tests {
                 resp.pointer("/result/content/mode"),
                 Some(&serde_json::json!("fast"))
             );
+
+            let _ = cmd_tx.send(AcpCommand::Shutdown).await;
+            let _ = conn_task.await;
+            agent_task.abort();
+        });
+    }
+
+    #[test]
+    fn drive_acp_connection_hands_off_concurrent_prompt_without_premature_turn_finish() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (client_to_agent, agent_from_client) = tokio::io::duplex(64 * 1024);
+            let (agent_to_client, client_from_agent) = tokio::io::duplex(64 * 1024);
+
+            let (c_read, _c_write) = tokio::io::split(client_from_agent);
+            let (_a_read_unused, c_tx) = tokio::io::split(client_to_agent);
+            let (a_read, _a_write_unused) = tokio::io::split(agent_from_client);
+            let (_a_read2, a_write) = tokio::io::split(agent_to_client);
+
+            let (prompt1_seen_tx, prompt1_seen_rx) = async_channel::bounded::<()>(1);
+            let (finish_prompt2_tx, finish_prompt2_rx) = async_channel::bounded::<()>(1);
+
+            let agent_task = tokio::spawn(async move {
+                let mut reader = BufReader::new(a_read).lines();
+                let mut writer = a_write;
+                let mut pending_prompt1_id: Option<serde_json::Value> = None;
+                let mut prompt_count = 0u32;
+
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let req: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+                    let id = req.get("id").cloned();
+                    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": InitializeResponse::new(ProtocolVersion::V1)
+                                    .agent_info(Implementation::new("antigravity", "1.6.4"))
+                                    .agent_capabilities(AgentCapabilities::new())
+                            });
+                            let mut raw = serde_json::to_string(&reply).expect("serialize");
+                            raw.push('\n');
+                            writer.write_all(raw.as_bytes()).await.expect("write");
+                            writer.flush().await.expect("flush");
+                        }
+                        "session/new" => {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": NewSessionResponse::new(SessionId::new("sess-bg-1"))
+                            });
+                            let mut raw = serde_json::to_string(&reply).expect("serialize");
+                            raw.push('\n');
+                            writer.write_all(raw.as_bytes()).await.expect("write");
+                            writer.flush().await.expect("flush");
+                        }
+                        "session/prompt" => {
+                            prompt_count += 1;
+                            if prompt_count == 1 {
+                                // Hold prompt #1 open (simulating background task wait).
+                                pending_prompt1_id = id;
+                                let _ = prompt1_seen_tx.send(()).await;
+                            } else if prompt_count == 2 {
+                                // Hand off like `agy acp`: resolve #1 immediately with end_turn,
+                                // then resolve #2 only after the test signals completion.
+                                if let Some(p1_id) = pending_prompt1_id.take() {
+                                    let reply1 = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": p1_id,
+                                        "result": { "stopReason": "end_turn" }
+                                    });
+                                    let mut raw =
+                                        serde_json::to_string(&reply1).expect("serialize");
+                                    raw.push('\n');
+                                    writer.write_all(raw.as_bytes()).await.expect("write");
+                                    writer.flush().await.expect("flush");
+                                }
+                                let _ = finish_prompt2_rx.recv().await;
+                                let reply2 = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let mut raw = serde_json::to_string(&reply2).expect("serialize");
+                                raw.push('\n');
+                                writer.write_all(raw.as_bytes()).await.expect("write");
+                                writer.flush().await.expect("flush");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let (in_tx, in_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+            let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+
+            tokio::spawn(async move {
+                let mut reader = c_read;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+                    if n == 0 || in_tx.unbounded_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut writer = c_tx;
+                while let Some(chunk) = futures::StreamExt::next(&mut out_rx).await {
+                    if writer.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+            });
+
+            let stream = ChannelStream {
+                rx: in_rx,
+                tx: out_tx,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let (r, w) = stream.split();
+            let transport = ByteStreams::new(w, r);
+
+            let (cmd_tx, cmd_rx) = async_channel::unbounded();
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let auth_active = Arc::new(AtomicBool::new(false));
+            let config = AcpLaunchConfig {
+                agent_id: None,
+                agent_version: None,
+                command: "test".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: PathBuf::from("/tmp"),
+                remote_cwd: None,
+                resume_session_id: None,
+                attach_session_id: None,
+                system_prompt: None,
+                transport: AcpTransport::Local,
+            };
+
+            let conn_task = tokio::spawn(async move {
+                Client
+                    .v1()
+                    .name("aera-test")
+                    .connect_with(transport, |connection| async move {
+                        drive_acp_connection(connection, config, cmd_rx, event_tx, auth_active)
+                            .await
+                    })
+                    .await
+            });
+
+            assert!(matches!(
+                event_rx.recv().await.expect("connected"),
+                AcpEvent::Connected { .. }
+            ));
+
+            cmd_tx
+                .send(AcpCommand::SendPrompt(vec![ContentBlock::Text(
+                    TextContent::new("start bg task"),
+                )]))
+                .await
+                .expect("send prompt 1");
+            prompt1_seen_rx.recv().await.expect("agent saw prompt 1");
+
+            // Send concurrent prompt #2 while #1 is still open.
+            cmd_tx
+                .send(AcpCommand::SendPrompt(vec![ContentBlock::Text(
+                    TextContent::new("follow up"),
+                )]))
+                .await
+                .expect("send prompt 2");
+
+            // Prompt #1 resolves immediately, but no premature TurnFinished should be emitted.
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            assert!(
+                event_rx.try_recv().is_err(),
+                "superseded prompt #1 must not emit TurnFinished while #2 is active"
+            );
+
+            // Now let prompt #2 finish.
+            finish_prompt2_tx.send(()).await.expect("release prompt 2");
+            match tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
+                .await
+                .expect("TurnFinished timeout")
+                .expect("TurnFinished event")
+            {
+                AcpEvent::TurnFinished { stop_reason } => {
+                    assert!(stop_reason.eq_ignore_ascii_case("EndTurn"));
+                }
+                other => panic!("expected TurnFinished, got {other:?}"),
+            }
+
+            let _ = cmd_tx.send(AcpCommand::Shutdown).await;
+            let _ = conn_task.await;
+            agent_task.abort();
+        });
+    }
+
+    #[test]
+    fn drive_acp_connection_reports_concurrent_prompt_rejected_and_keeps_first_turn() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (client_to_agent, agent_from_client) = tokio::io::duplex(64 * 1024);
+            let (agent_to_client, client_from_agent) = tokio::io::duplex(64 * 1024);
+
+            let (c_read, _c_write) = tokio::io::split(client_from_agent);
+            let (_a_read_unused, c_tx) = tokio::io::split(client_to_agent);
+            let (a_read, _a_write_unused) = tokio::io::split(agent_from_client);
+            let (_a_read2, a_write) = tokio::io::split(agent_to_client);
+
+            let (prompt1_seen_tx, prompt1_seen_rx) = async_channel::bounded::<()>(1);
+            let (finish_prompt1_tx, finish_prompt1_rx) = async_channel::bounded::<()>(1);
+
+            let agent_task = tokio::spawn(async move {
+                let mut reader = BufReader::new(a_read).lines();
+                let mut writer = a_write;
+                let mut pending_prompt1_id: Option<serde_json::Value> = None;
+                let mut prompt_count = 0u32;
+
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let req: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+                    let id = req.get("id").cloned();
+                    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": InitializeResponse::new(ProtocolVersion::V1)
+                                    .agent_info(Implementation::new("strict-v1", "1.0.0"))
+                                    .agent_capabilities(AgentCapabilities::new())
+                            });
+                            let mut raw = serde_json::to_string(&reply).expect("serialize");
+                            raw.push('\n');
+                            writer.write_all(raw.as_bytes()).await.expect("write");
+                            writer.flush().await.expect("flush");
+                        }
+                        "session/new" => {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": NewSessionResponse::new(SessionId::new("sess-strict-1"))
+                            });
+                            let mut raw = serde_json::to_string(&reply).expect("serialize");
+                            raw.push('\n');
+                            writer.write_all(raw.as_bytes()).await.expect("write");
+                            writer.flush().await.expect("flush");
+                        }
+                        "session/prompt" => {
+                            prompt_count += 1;
+                            if prompt_count == 1 {
+                                pending_prompt1_id = id;
+                                let _ = prompt1_seen_tx.send(()).await;
+                            } else if prompt_count == 2 {
+                                // Reject concurrent prompt #2 while keeping #1 alive.
+                                let err_reply = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "Prompt already in progress"
+                                    }
+                                });
+                                let mut raw = serde_json::to_string(&err_reply).expect("serialize");
+                                raw.push('\n');
+                                writer.write_all(raw.as_bytes()).await.expect("write");
+                                writer.flush().await.expect("flush");
+
+                                let _ = finish_prompt1_rx.recv().await;
+                                if let Some(p1_id) = pending_prompt1_id.take() {
+                                    let reply1 = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": p1_id,
+                                        "result": { "stopReason": "end_turn" }
+                                    });
+                                    let mut raw =
+                                        serde_json::to_string(&reply1).expect("serialize");
+                                    raw.push('\n');
+                                    writer.write_all(raw.as_bytes()).await.expect("write");
+                                    writer.flush().await.expect("flush");
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let (in_tx, in_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+            let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+
+            tokio::spawn(async move {
+                let mut reader = c_read;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+                    if n == 0 || in_tx.unbounded_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut writer = c_tx;
+                while let Some(chunk) = futures::StreamExt::next(&mut out_rx).await {
+                    if writer.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+            });
+
+            let stream = ChannelStream {
+                rx: in_rx,
+                tx: out_tx,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let (r, w) = stream.split();
+            let transport = ByteStreams::new(w, r);
+
+            let (cmd_tx, cmd_rx) = async_channel::unbounded();
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let auth_active = Arc::new(AtomicBool::new(false));
+            let config = AcpLaunchConfig {
+                agent_id: None,
+                agent_version: None,
+                command: "test".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: PathBuf::from("/tmp"),
+                remote_cwd: None,
+                resume_session_id: None,
+                attach_session_id: None,
+                system_prompt: None,
+                transport: AcpTransport::Local,
+            };
+
+            let conn_task = tokio::spawn(async move {
+                Client
+                    .v1()
+                    .name("aera-test")
+                    .connect_with(transport, |connection| async move {
+                        drive_acp_connection(connection, config, cmd_rx, event_tx, auth_active)
+                            .await
+                    })
+                    .await
+            });
+
+            assert!(matches!(
+                event_rx.recv().await.expect("connected"),
+                AcpEvent::Connected { .. }
+            ));
+
+            cmd_tx
+                .send(AcpCommand::SendPrompt(vec![ContentBlock::Text(
+                    TextContent::new("turn 1"),
+                )]))
+                .await
+                .expect("send prompt 1");
+            prompt1_seen_rx.recv().await.expect("agent saw prompt 1");
+
+            cmd_tx
+                .send(AcpCommand::SendPrompt(vec![ContentBlock::Text(
+                    TextContent::new("turn 2 rejected"),
+                )]))
+                .await
+                .expect("send prompt 2");
+
+            match tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
+                .await
+                .expect("rejection timeout")
+                .expect("rejection event")
+            {
+                AcpEvent::ConcurrentPromptRejected { message } => {
+                    assert!(message.contains("Prompt already in progress"));
+                }
+                other => panic!("expected ConcurrentPromptRejected, got {other:?}"),
+            }
+
+            finish_prompt1_tx.send(()).await.expect("release prompt 1");
+            match tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
+                .await
+                .expect("TurnFinished timeout")
+                .expect("TurnFinished event")
+            {
+                AcpEvent::TurnFinished { stop_reason } => {
+                    assert!(stop_reason.eq_ignore_ascii_case("EndTurn"));
+                }
+                other => panic!("expected TurnFinished for prompt 1, got {other:?}"),
+            }
+
+            let _ = cmd_tx.send(AcpCommand::Shutdown).await;
+            let _ = conn_task.await;
+            agent_task.abort();
+        });
+    }
+
+    #[test]
+    fn drive_acp_connection_preserves_out_of_order_active_ok_and_ignores_mid_turn_config_err() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (client_to_agent, agent_from_client) = tokio::io::duplex(64 * 1024);
+            let (agent_to_client, client_from_agent) = tokio::io::duplex(64 * 1024);
+
+            let (c_read, _c_write) = tokio::io::split(client_from_agent);
+            let (_a_read_unused, c_tx) = tokio::io::split(client_to_agent);
+            let (a_read, _a_write_unused) = tokio::io::split(agent_from_client);
+            let (_a_read2, a_write) = tokio::io::split(agent_to_client);
+
+            let (prompt1_seen_tx, prompt1_seen_rx) = async_channel::bounded::<()>(1);
+            let (config_failed_tx, config_failed_rx) = async_channel::bounded::<()>(1);
+
+            let agent_task = tokio::spawn(async move {
+                let mut reader = BufReader::new(a_read).lines();
+                let mut writer = a_write;
+                let mut pending_prompt1_id: Option<serde_json::Value> = None;
+                let mut prompt_count = 0u32;
+
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let req: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+                    let id = req.get("id").cloned();
+                    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": InitializeResponse::new(ProtocolVersion::V1)
+                                    .agent_info(Implementation::new("ooo-agent", "1.0.0"))
+                                    .agent_capabilities(AgentCapabilities::new())
+                            });
+                            let mut raw = serde_json::to_string(&reply).expect("serialize");
+                            raw.push('\n');
+                            writer.write_all(raw.as_bytes()).await.expect("write");
+                            writer.flush().await.expect("flush");
+                        }
+                        "session/new" => {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": NewSessionResponse::new(SessionId::new("sess-ooo-1"))
+                            });
+                            let mut raw = serde_json::to_string(&reply).expect("serialize");
+                            raw.push('\n');
+                            writer.write_all(raw.as_bytes()).await.expect("write");
+                            writer.flush().await.expect("flush");
+                        }
+                        "session/set_config_option" => {
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "Cannot change model mid-turn" }
+                            });
+                            let mut raw = serde_json::to_string(&reply).expect("serialize");
+                            raw.push('\n');
+                            writer.write_all(raw.as_bytes()).await.expect("write");
+                            writer.flush().await.expect("flush");
+                            let _ = config_failed_tx.send(()).await;
+                        }
+                        "session/prompt" => {
+                            prompt_count += 1;
+                            if prompt_count == 1 {
+                                pending_prompt1_id = id;
+                                let _ = prompt1_seen_tx.send(()).await;
+                            } else if prompt_count == 2 {
+                                // Resolve Prompt #2 FIRST with EndTurn, then Prompt #1 with Cancelled.
+                                let reply2 = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let mut raw = serde_json::to_string(&reply2).expect("serialize");
+                                raw.push('\n');
+                                writer.write_all(raw.as_bytes()).await.expect("write");
+                                writer.flush().await.expect("flush");
+
+                                if let Some(p1_id) = pending_prompt1_id.take() {
+                                    let reply1 = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": p1_id,
+                                        "result": { "stopReason": "cancelled" }
+                                    });
+                                    let mut raw =
+                                        serde_json::to_string(&reply1).expect("serialize");
+                                    raw.push('\n');
+                                    writer.write_all(raw.as_bytes()).await.expect("write");
+                                    writer.flush().await.expect("flush");
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let (in_tx, in_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+            let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+
+            tokio::spawn(async move {
+                let mut reader = c_read;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+                    if n == 0 || in_tx.unbounded_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut writer = c_tx;
+                while let Some(chunk) = futures::StreamExt::next(&mut out_rx).await {
+                    if writer.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+            });
+
+            let stream = ChannelStream {
+                rx: in_rx,
+                tx: out_tx,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let (r, w) = stream.split();
+            let transport = ByteStreams::new(w, r);
+
+            let (cmd_tx, cmd_rx) = async_channel::unbounded();
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let auth_active = Arc::new(AtomicBool::new(false));
+            let config = AcpLaunchConfig {
+                agent_id: None,
+                agent_version: None,
+                command: "test".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: PathBuf::from("/tmp"),
+                remote_cwd: None,
+                resume_session_id: None,
+                attach_session_id: None,
+                system_prompt: None,
+                transport: AcpTransport::Local,
+            };
+
+            let conn_task = tokio::spawn(async move {
+                Client
+                    .v1()
+                    .name("aera-test")
+                    .connect_with(transport, |connection| async move {
+                        drive_acp_connection(connection, config, cmd_rx, event_tx, auth_active)
+                            .await
+                    })
+                    .await
+            });
+
+            assert!(matches!(
+                event_rx.recv().await.expect("connected"),
+                AcpEvent::Connected { .. }
+            ));
+
+            cmd_tx
+                .send(AcpCommand::SendPrompt(vec![ContentBlock::Text(
+                    TextContent::new("turn 1"),
+                )]))
+                .await
+                .expect("send prompt 1");
+            prompt1_seen_rx.recv().await.expect("agent saw prompt 1");
+
+            // Mid-turn SetConfigOption failure must NOT emit a fatal AcpEvent::Error.
+            cmd_tx
+                .send(AcpCommand::SetConfigOption {
+                    config_id: "model".to_string(),
+                    value: "fast".to_string(),
+                })
+                .await
+                .expect("send set_config_option");
+            config_failed_rx
+                .recv()
+                .await
+                .expect("agent rejected config option");
+
+            // Send Prompt #2 which resolves with EndTurn BEFORE Prompt #1 resolves with Cancelled.
+            cmd_tx
+                .send(AcpCommand::SendPrompt(vec![ContentBlock::Text(
+                    TextContent::new("turn 2"),
+                )]))
+                .await
+                .expect("send prompt 2");
+
+            match tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
+                .await
+                .expect("TurnFinished timeout")
+                .expect("TurnFinished event")
+            {
+                AcpEvent::TurnFinished { stop_reason } => {
+                    assert!(
+                        stop_reason.eq_ignore_ascii_case("EndTurn"),
+                        "out-of-order active EndTurn must not be overwritten by late Cancelled: {stop_reason}"
+                    );
+                }
+                other => panic!("expected TurnFinished(EndTurn), got {other:?}"),
+            }
 
             let _ = cmd_tx.send(AcpCommand::Shutdown).await;
             let _ = conn_task.await;

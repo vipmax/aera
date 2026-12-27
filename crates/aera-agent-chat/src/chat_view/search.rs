@@ -61,6 +61,31 @@ impl ChatView {
     }
 
     pub(crate) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_match = self.search.results.as_ref().and_then(|results| {
+            let m = *results.matches.get(results.current?)?;
+            let item = self.model.items.get(m.item_idx)?;
+            if let Some((plain, min_off)) = self.selectable_item_text(item) {
+                let start = clamp_char_boundary(&plain, m.start_col).clamp(min_off, plain.len());
+                let end = clamp_char_boundary(&plain, m.end_col).clamp(start, plain.len());
+                Some(ChatSelection {
+                    anchor: TextAnchor {
+                        item_id: item.id,
+                        offset: start,
+                    },
+                    focus: TextAnchor {
+                        item_id: item.id,
+                        offset: end,
+                    },
+                })
+            } else if self.is_interactive_block_nav_item(item) {
+                Some(ChatSelection::caret(TextAnchor {
+                    item_id: item.id,
+                    offset: 0,
+                }))
+            } else {
+                None
+            }
+        });
         self.search.open = false;
         self.search.results = None;
         self.search.last_query.clear();
@@ -69,6 +94,16 @@ impl ChatView {
         self.search.pending_reveal_match = None;
         self.search.pending_reveal_retries = 0;
         self.search.clear_dirty();
+        if let Some(sel) = active_match {
+            self.overlays.selection_menu = None;
+            self.selection_state.selection = Some(sel);
+            self.selection_state.is_selecting = false;
+            self.selection_state.drag_pos = None;
+            self.selection_state.goal_x = None;
+            self.selection_state.resolved_index_hint.set(None);
+            self.ensure_caret_visible(sel.focus);
+            self.reset_caret_blink();
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }

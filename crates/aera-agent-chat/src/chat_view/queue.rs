@@ -236,7 +236,106 @@ fn build_queued_preview_cache(input: &PromptInput, theme: &ChatTheme) -> QueuedP
 }
 
 impl ChatView {
+    pub(crate) fn resolved_permission_selected_index(&self) -> Option<usize> {
+        let perm = self.queue.pending_permission.as_ref()?;
+        if perm.options.is_empty() {
+            return None;
+        }
+        self.queue
+            .permission_selected_idx
+            .filter(|&i| i < perm.options.len())
+            .or_else(|| primary_allow_option_index(&perm.options))
+            .or(Some(0))
+    }
+
+    pub(crate) fn step_permission_option(
+        &mut self,
+        delta: isize,
+        wrap: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(perm) = self.queue.pending_permission.as_ref() else {
+            return false;
+        };
+        let len = perm.options.len();
+        if len == 0 {
+            return false;
+        }
+        let cur = self.resolved_permission_selected_index().unwrap_or(0);
+        let next = if delta >= 0 {
+            let step = delta.unsigned_abs();
+            if cur + step < len {
+                cur + step
+            } else if wrap {
+                (cur + step) % len
+            } else {
+                return false;
+            }
+        } else {
+            let step = delta.unsigned_abs();
+            if cur >= step {
+                cur - step
+            } else if wrap {
+                (cur + len - (step % len)) % len
+            } else {
+                return false;
+            }
+        };
+        self.queue.permission_selected_idx = Some(next);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn respond_permission_and_restore_focus(
+        &mut self,
+        option_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_card_focused = self.queue.permission_focus_handle.is_focused(window);
+        self.respond_permission(option_id, cx);
+        if was_card_focused {
+            let focus = if self.is_subagent() {
+                self.focus_handle.clone()
+            } else {
+                self.input_state.focus_handle(cx)
+            };
+            window.focus(&focus, cx);
+        }
+    }
+
+    pub(crate) fn trigger_permission_option_by_index(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(option_id) = self
+            .queue
+            .pending_permission
+            .as_ref()
+            .and_then(|perm| perm.options.get(idx))
+            .map(|opt| opt.option_id.clone())
+        else {
+            return false;
+        };
+        self.respond_permission_and_restore_focus(Some(option_id), window, cx);
+        true
+    }
+
+    pub(crate) fn confirm_selected_permission_option(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(idx) = self.resolved_permission_selected_index() else {
+            return false;
+        };
+        self.trigger_permission_option_by_index(idx, window, cx)
+    }
+
     pub fn respond_permission(&mut self, option_id: Option<String>, cx: &mut Context<Self>) {
+        self.queue.permission_selected_idx = None;
         if let Some(perm) = self.queue.pending_permission.take() {
             let _ = perm.reply.try_send(option_id);
             self.sync_input_placeholder(cx);
@@ -340,10 +439,11 @@ impl ChatView {
         let _ = self.dispatch_prompt_parts(combined_parts, true, cx);
     }
 
-    pub(super) fn enqueue_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
-        if parts.is_empty() {
-            return;
-        }
+    fn build_queued_prompt(
+        &mut self,
+        parts: Vec<PromptPart>,
+        cx: &mut Context<Self>,
+    ) -> QueuedPrompt {
         let id = self.queue.next_queued_id;
         self.queue.next_queued_id += 1;
         let input = cx.new(|cx| {
@@ -375,14 +475,44 @@ impl ChatView {
             input.read(cx),
             &self.theme,
         )));
-        let at_bottom = self.is_at_bottom();
-        self.queue.queued_prompts.push(QueuedPrompt {
+        QueuedPrompt {
             id,
             input,
             preview_cache,
             focus_subscribed: false,
             subscriptions: vec![sub_submit, sub_img, sub_obs],
-        });
+        }
+    }
+
+    pub(crate) fn enqueue_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
+        if parts.is_empty() {
+            return;
+        }
+        let queued = self.build_queued_prompt(parts, cx);
+        let at_bottom = self.is_at_bottom();
+        self.queue.queued_prompts.push(queued);
+        if at_bottom {
+            self.scroll.follow_tail_on_overflow = true;
+        }
+        self.remeasure_composer_row();
+        if at_bottom {
+            self.scroll_to_end();
+        }
+        self.sync_input_placeholder(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn enqueue_parts_at_front(
+        &mut self,
+        parts: Vec<PromptPart>,
+        cx: &mut Context<Self>,
+    ) {
+        if parts.is_empty() {
+            return;
+        }
+        let queued = self.build_queued_prompt(parts, cx);
+        let at_bottom = self.is_at_bottom();
+        self.queue.queued_prompts.insert(0, queued);
         if at_bottom {
             self.scroll.follow_tail_on_overflow = true;
         }
@@ -423,6 +553,7 @@ impl ChatView {
         }
 
         self.acp.cancel_cleanup_task = None;
+        self.acp.pending_concurrent_prompt = None;
         let (seq, ops) = self.model.begin_user_parts_and_agent_turn(&parts);
         let user_turn_id = self.model.last_user_turn_id();
         self.apply_ops(ops);
@@ -600,6 +731,7 @@ impl ChatView {
 
     fn handle_failed_prompt_send(&mut self, prev_turn: Option<i32>, cx: &mut Context<Self>) {
         self.acp.active_prompt_task = None;
+        self.acp.pending_concurrent_prompt = None;
         let closed = self
             .acp
             .cmd_tx
@@ -671,7 +803,6 @@ impl ChatView {
     pub fn send_queued_prompt_now(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.acp.is_connecting
             || self.acp.is_auth_required()
-            || self.model.is_streaming
             || self.acp.pending_replay_clear
             || self.queue.pending_permission.is_some()
             || self.queue.pending_elicitation.is_some()
@@ -697,7 +828,7 @@ impl ChatView {
             cx.notify();
             return;
         }
-        if self.turn_diff.finalizing {
+        if self.turn_diff.finalizing || self.acp.pending_concurrent_prompt.is_some() {
             if ix > 0 {
                 let item = self.queue.queued_prompts.remove(ix);
                 self.queue.queued_prompts.insert(0, item);
@@ -706,13 +837,38 @@ impl ChatView {
             }
             return;
         }
+        let was_streaming = self.model.is_streaming;
+        let prev_turn = self.model.active_streaming_turn_id();
+        let prev_cursors =
+            (was_streaming && self.acp.is_acp).then(|| self.model.snapshot_streaming_cursors());
+        let prev_turn_diff_snapshot = (was_streaming && self.acp.is_acp)
+            .then(|| self.turn_diff.active_snapshot.clone())
+            .flatten();
+        let prev_saw_fs_change = self.turn_diff.saw_fs_change_in_turn;
+        let fallback_parts = (was_streaming && self.acp.is_acp).then(|| parts.clone());
         let item = self.queue.queued_prompts.remove(ix);
         let inline_cache = Rc::clone(&self.render_cache.inline_images);
         item.input.update(cx, |state, cx| {
             state.transfer_cached_images_into(&inline_cache, cx);
         });
         let item_focus = item.input.focus_handle(cx);
+        if was_streaming {
+            self.start_aura_fade_if_needed(prev_turn, cx);
+        }
         if self.dispatch_prompt_parts(parts, true, cx) {
+            if let Some(parts) = fallback_parts
+                && self.model.is_streaming
+            {
+                self.acp.pending_concurrent_prompt = Some(PendingConcurrentPrompt {
+                    parts,
+                    user_turn_id: self.model.last_user_turn_id(),
+                    agent_turn_id: self.model.active_streaming_turn_id().unwrap_or(0),
+                    prev_turn_id: prev_turn,
+                    prev_cursors,
+                    prev_turn_diff_snapshot,
+                    prev_saw_fs_change,
+                });
+            }
             self.scroll.pending_restore_focus_from.push(item_focus);
         } else {
             self.queue.queued_prompts.insert(ix, item);
@@ -809,18 +965,288 @@ impl ChatView {
         }));
     }
 
+    fn permission_index_label(ix: usize) -> SharedString {
+        const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        if let Some(&digit) = DIGITS.get(ix) {
+            SharedString::new_static(digit)
+        } else {
+            SharedString::from(format!("{}", ix + 1))
+        }
+    }
+
+    fn render_permission_options_stacked(
+        &self,
+        perm: &PendingPermission,
+        primary_ix: Option<usize>,
+        selected_ix: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.theme;
+        let danger_bg = t.danger_bg;
+        let danger_fg = t.danger;
+        let hover_bg = t.hover;
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .children(perm.options.iter().enumerate().map(|(ix, opt)| {
+                let option_id = opt.option_id.clone();
+                let label = SharedString::from(opt.name.clone());
+                let is_primary = primary_ix == Some(ix);
+                let is_selected = selected_ix == Some(ix);
+                let is_reject = matches!(
+                    opt.kind,
+                    PermissionKind::RejectOnce | PermissionKind::RejectAlways
+                );
+                let (badge_bg, badge_fg) = if is_primary || is_selected {
+                    (t.accent_tint_bg, t.accent)
+                } else if is_reject {
+                    (t.surface, t.danger)
+                } else {
+                    (t.surface, t.muted)
+                };
+                let row_bg = if is_selected {
+                    if is_reject { danger_bg } else { hover_bg }
+                } else {
+                    t.control
+                };
+                let row_border = if is_selected {
+                    if is_reject { danger_fg } else { t.accent }
+                } else {
+                    Hsla::transparent_black()
+                };
+                div()
+                    .id(("perm-opt", ix))
+                    .debug_selector(move || format!("perm-opt-{ix}"))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(row_border)
+                    .bg(row_bg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(if is_reject { danger_bg } else { hover_bg }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.respond_permission_and_restore_focus(
+                                Some(option_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .mt(px(1.))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .flex_shrink_0()
+                            .rounded(px(5.))
+                            .bg(badge_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(aera_ui::rem_px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_fg)
+                            .child(Self::permission_index_label(ix)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(aera_ui::rem_px(12.5))
+                            .line_height(aera_ui::rem_px(17.5))
+                            .text_color(if is_reject { t.muted } else { t.text })
+                            .child(label),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    fn render_permission_options_inline(
+        &self,
+        perm: &PendingPermission,
+        primary_ix: Option<usize>,
+        selected_ix: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &self.theme;
+        let danger_bg = t.danger_bg;
+        let danger_fg = t.danger;
+        let hover_bg = t.hover;
+
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(perm.options.iter().enumerate().map(|(ix, opt)| {
+                let option_id = opt.option_id.clone();
+                let label = SharedString::from(opt.name.clone());
+                let is_primary = primary_ix == Some(ix);
+                let is_selected = selected_ix == Some(ix);
+                let is_reject = matches!(
+                    opt.kind,
+                    PermissionKind::RejectOnce | PermissionKind::RejectAlways
+                );
+                let (bg, fg, btn_hover_bg, btn_hover_fg) = if is_primary {
+                    (
+                        if is_selected {
+                            t.accent_hover
+                        } else {
+                            t.accent
+                        },
+                        t.accent_fg,
+                        t.accent_hover,
+                        t.accent_fg,
+                    )
+                } else if is_reject {
+                    (
+                        if is_selected { danger_bg } else { t.control },
+                        if is_selected { danger_fg } else { t.muted },
+                        t.danger_bg,
+                        t.danger,
+                    )
+                } else {
+                    (
+                        if is_selected { hover_bg } else { t.control },
+                        t.fg,
+                        t.hover,
+                        t.fg,
+                    )
+                };
+                let btn_border = if is_selected {
+                    if is_primary {
+                        t.fg
+                    } else if is_reject {
+                        danger_fg
+                    } else {
+                        t.accent
+                    }
+                } else {
+                    Hsla::transparent_black()
+                };
+                let key_hint_fg = if is_primary {
+                    t.accent_fg.opacity(0.72)
+                } else if is_reject && is_selected {
+                    danger_fg.opacity(0.85)
+                } else {
+                    t.dim
+                };
+                div()
+                    .id(("perm-opt", ix))
+                    .debug_selector(move || format!("perm-opt-{ix}"))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(btn_border)
+                    .bg(bg)
+                    .text_color(fg)
+                    .text_size(aera_ui::rem_px(12.))
+                    .font_weight(if is_primary || is_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(btn_hover_bg).text_color(btn_hover_fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.respond_permission_and_restore_focus(
+                                Some(option_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .when(ix < 9, |d| {
+                        d.child(
+                            div()
+                                .text_size(aera_ui::rem_px(10.5))
+                                .text_color(key_hint_fg)
+                                .child(Self::permission_index_label(ix)),
+                        )
+                    })
+                    .child(label)
+            }))
+            .into_any_element()
+    }
+
+    fn handle_permission_card_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &ev.keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt || mods.function {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "tab" => {
+                let delta = if mods.shift { -1 } else { 1 };
+                if self.step_permission_option(delta, true, cx) {
+                    cx.stop_propagation();
+                }
+            }
+            "escape" => {
+                self.respond_permission_and_restore_focus(None, window, cx);
+                cx.stop_propagation();
+            }
+            "enter" | "space" => {
+                if self.confirm_selected_permission_option(window, cx) {
+                    cx.stop_propagation();
+                }
+            }
+            _ => {
+                if !mods.shift
+                    && let Some(ch) = ev.keystroke.key_char.as_deref()
+                    && ch.len() == 1
+                    && let Some(b) = ch.bytes().next()
+                    && (b'1'..=b'9').contains(&b)
+                {
+                    let idx = usize::from(b - b'1');
+                    if self.trigger_permission_option_by_index(idx, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn render_permission_card(
         &self,
         perm: &PendingPermission,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = &self.theme;
         let danger_bg = t.danger_bg;
         let danger_fg = t.danger;
-        let hover_bg = t.hover;
         let title = SharedString::from(perm.title.clone());
         let stacked = should_stack_permission_options(&perm.options);
         let primary_ix = primary_allow_option_index(&perm.options);
+        let card_focused = self.queue.permission_focus_handle.is_focused(window);
+        let selected_ix = card_focused
+            .then(|| self.resolved_permission_selected_index())
+            .flatten();
         let has_reject_option = perm.options.iter().any(|opt| {
             matches!(
                 opt.kind,
@@ -828,127 +1254,82 @@ impl ChatView {
             )
         });
         let dismiss_label = if has_reject_option { "Dismiss" } else { "Deny" };
-
         let options_el = if stacked {
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .children(perm.options.iter().enumerate().map(|(ix, opt)| {
-                    let option_id = opt.option_id.clone();
-                    let label = SharedString::from(opt.name.clone());
-                    let is_primary = primary_ix == Some(ix);
-                    let is_reject = matches!(
-                        opt.kind,
-                        PermissionKind::RejectOnce | PermissionKind::RejectAlways
-                    );
-                    let (badge_bg, badge_fg) = if is_primary {
-                        (t.accent_tint_bg, t.accent)
-                    } else if is_reject {
-                        (t.surface, t.danger)
-                    } else {
-                        (t.surface, t.muted)
-                    };
-                    div()
-                        .id(("perm-opt", ix))
-                        .w_full()
-                        .min_w_0()
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(px(7.))
-                        .bg(t.control)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(if is_reject { danger_bg } else { hover_bg }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.respond_permission(Some(option_id.clone()), cx);
-                            }),
-                        )
-                        .flex()
-                        .items_start()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .mt(px(1.))
-                                .w(px(18.))
-                                .h(px(18.))
-                                .flex_shrink_0()
-                                .rounded(px(5.))
-                                .bg(badge_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(aera_ui::rem_px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(badge_fg)
-                                .child(format!("{}", ix + 1)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(aera_ui::rem_px(12.5))
-                                .line_height(aera_ui::rem_px(17.5))
-                                .text_color(if is_reject { t.muted } else { t.text })
-                                .child(label),
-                        )
-                }))
-                .into_any_element()
+            self.render_permission_options_stacked(perm, primary_ix, selected_ix, cx)
         } else {
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.))
-                .children(perm.options.iter().enumerate().map(|(ix, opt)| {
-                    let option_id = opt.option_id.clone();
-                    let label = SharedString::from(opt.name.clone());
-                    let is_primary = primary_ix == Some(ix);
-                    let is_reject = matches!(
-                        opt.kind,
-                        PermissionKind::RejectOnce | PermissionKind::RejectAlways
-                    );
-                    let (bg, fg, btn_hover_bg, btn_hover_fg) = if is_primary {
-                        (t.accent, t.accent_fg, t.accent_hover, t.accent_fg)
-                    } else if is_reject {
-                        (t.control, t.muted, t.danger_bg, t.danger)
-                    } else {
-                        (t.control, t.fg, t.hover, t.fg)
-                    };
-                    div()
-                        .id(("perm-opt", ix))
-                        .px(px(11.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .bg(bg)
-                        .text_color(fg)
-                        .text_size(aera_ui::rem_px(12.))
-                        .font_weight(if is_primary {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(btn_hover_bg).text_color(btn_hover_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.respond_permission(Some(option_id.clone()), cx);
-                            }),
-                        )
-                        .child(label)
-                }))
-                .into_any_element()
+            self.render_permission_options_inline(perm, primary_ix, selected_ix, cx)
         };
 
         div()
+            .id("permission-card")
+            .debug_selector(|| "permission-card".to_string())
+            .track_focus(&self.queue.permission_focus_handle)
+            .capture_action(cx.listener(|this, _: &MoveLeft, _, cx| {
+                this.step_permission_option(-1, true, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveRight, _, cx| {
+                this.step_permission_option(1, true, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
+                if stacked && this.step_permission_option(-1, false, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.step_composer_stack(
+                    crate::chat_selection::ComposerStackStop::Permission,
+                    false,
+                    false,
+                    None,
+                    window,
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
+                if stacked && this.step_permission_option(1, false, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.step_composer_stack(
+                    crate::chat_selection::ComposerStackStop::Permission,
+                    true,
+                    false,
+                    None,
+                    window,
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &QuoteSelection, window, cx| {
+                if this.confirm_selected_permission_option(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                this.respond_permission_and_restore_focus(None, window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveToPrevTurn, window, cx| {
+                this.jump_to_turn_from_composer(false, window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveToNextTurn, window, cx| {
+                this.jump_to_turn_from_composer(true, window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_key_down(cx.listener(Self::handle_permission_card_key_down))
             .w_full()
             .rounded(px(10.))
+            .border_1()
+            .border_color(if card_focused {
+                t.accent.opacity(0.65)
+            } else {
+                Hsla::transparent_black()
+            })
             .bg(t.surface)
             .px(px(12.))
             .py(px(10.))
@@ -1001,9 +1382,9 @@ impl ChatView {
                             .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.respond_permission(None, cx);
+                                    this.respond_permission_and_restore_focus(None, window, cx);
                                 }),
                             )
                             .child(dismiss_label),
@@ -1036,7 +1417,15 @@ impl ChatView {
                 )
             })
             .child(options_el)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    let focus = this.queue.permission_focus_handle.clone();
+                    window.focus(&focus, cx);
+                    cx.notify();
+                }),
+            )
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
     }
 
@@ -1068,7 +1457,12 @@ impl ChatView {
             && !self.acp.pending_replay_clear
             && self.queue.pending_permission.is_none()
             && self.queue.pending_elicitation.is_none();
-        let can_dispatch_now = is_paused
+        let can_dispatch_now = !self.turn_diff.finalizing
+            && self.acp.pending_concurrent_prompt.is_none()
+            && !self.acp.is_connecting
+            && !self.acp.pending_replay_clear
+            && self.queue.pending_permission.is_none()
+            && self.queue.pending_elicitation.is_none()
             && !self.acp.is_auth_required()
             && (!self.acp.is_acp || self.acp.cmd_tx.is_some());
         let count = self.queue.queued_prompts.len();
@@ -1393,6 +1787,62 @@ impl ChatView {
                                                     .w_full()
                                                     .min_w_0()
                                                     .capture_action(cx.listener(
+                                                        move |this,
+                                                              _: &crate::text_input::Up,
+                                                              window,
+                                                              cx| {
+                                                            if this.try_step_composer_input_up(
+                                                                crate::chat_selection::ComposerStackStop::QueuedPrompt(item_id),
+                                                                window,
+                                                                cx,
+                                                            ) {
+                                                                cx.stop_propagation();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .capture_action(cx.listener(
+                                                        move |this,
+                                                              _: &crate::text_input::Down,
+                                                              window,
+                                                              cx| {
+                                                            if this.try_step_composer_input_down(
+                                                                crate::chat_selection::ComposerStackStop::QueuedPrompt(item_id),
+                                                                window,
+                                                                cx,
+                                                            ) {
+                                                                cx.stop_propagation();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .capture_action(cx.listener(
+                                                        move |this,
+                                                              _: &crate::text_input::Left,
+                                                              window,
+                                                              cx| {
+                                                            if this.try_step_composer_input_left(
+                                                                crate::chat_selection::ComposerStackStop::QueuedPrompt(item_id),
+                                                                window,
+                                                                cx,
+                                                            ) {
+                                                                cx.stop_propagation();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .capture_action(cx.listener(
+                                                        move |this,
+                                                              _: &crate::text_input::Right,
+                                                              window,
+                                                              cx| {
+                                                            if this.try_step_composer_input_right(
+                                                                crate::chat_selection::ComposerStackStop::QueuedPrompt(item_id),
+                                                                window,
+                                                                cx,
+                                                            ) {
+                                                                cx.stop_propagation();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .capture_action(cx.listener(
                                                         |this, _: &ClearSelection, window, cx| {
                                                             let focus =
                                                                 this.input_state.focus_handle(cx);
@@ -1522,6 +1972,9 @@ impl ChatView {
                                                     d.child(
                                                         div()
                                                             .id(("queued-send", item_id))
+                                                            .debug_selector(move || {
+                                                                format!("queued-send-{ix}")
+                                                            })
                                                             .h(row_h)
                                                             .px(aera_ui::rem_px(6.))
                                                             .rounded(px(4.))

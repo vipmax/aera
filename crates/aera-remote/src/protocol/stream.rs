@@ -132,6 +132,9 @@ pub enum AcpLifecyclePayload {
     TurnFinished {
         stop_reason: String,
     },
+    ConcurrentPromptRejected {
+        message: String,
+    },
     AuthRequired {
         agent_name: Option<String>,
         methods: Vec<RemoteAuthMethod>,

@@ -53,11 +53,13 @@ impl ChatView {
         &self,
         idx: usize,
         item: &ChatBlockItem,
+        active_caret: Option<ActiveCaret>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let expanded = item.expanded;
         let is_active = self.model.is_tool_group_active(item.group_id);
         let scale = self.theme.text_scale();
+        let focused = active_caret.is_some_and(|c| c.item_idx == idx);
         let row = CompactToolRow {
             chat_view: cx.entity(),
             item_id: item.id,
@@ -65,17 +67,24 @@ impl ChatView {
             row_height: px(22. * scale),
             zoom: scale,
             font_weight: self.theme.font_weight,
+            focused,
+            focus_bg: self.theme.hover,
+            focus_accent: self.theme.accent,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
             kind: CompactToolRowKind::Group {
                 is_active,
                 expanded,
-                text_color: if is_active {
-                    self.theme.muted
+                text_color: if is_active || focused {
+                    self.theme.fg
                 } else {
                     self.theme.dim
                 },
-                chevron_color: self.theme.dim,
+                chevron_color: if focused {
+                    self.theme.fg
+                } else {
+                    self.theme.dim
+                },
             },
         };
         if is_active {
@@ -98,6 +107,7 @@ impl ChatView {
         &self,
         idx: usize,
         item: &ChatBlockItem,
+        active_caret: Option<ActiveCaret>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(tool) = item.as_tool_call() else {
@@ -105,6 +115,7 @@ impl ChatView {
         };
         let t = &self.theme;
         let expanded = item.expanded;
+        let focused = active_caret.is_some_and(|c| c.item_idx == idx);
         let (badge_bg, badge_fg) = match tool.badge {
             ToolBadge::Read => (t.success_bg, t.success),
             ToolBadge::Search => (t.info_bg, t.info),
@@ -128,6 +139,9 @@ impl ChatView {
             row_height: px(21. * scale),
             zoom: scale,
             font_weight: t.font_weight,
+            focused,
+            focus_bg: t.hover,
+            focus_accent: t.accent,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
             kind: CompactToolRowKind::ToolCall {
@@ -138,7 +152,7 @@ impl ChatView {
                     && tool.status == ToolStatus::Failed
                 {
                     t.danger
-                } else if has_diffs {
+                } else if has_diffs || focused {
                     t.fg
                 } else {
                     t.muted
@@ -177,6 +191,7 @@ impl ChatView {
         &self,
         idx: usize,
         item: &ChatBlockItem,
+        active_caret: Option<ActiveCaret>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(thought) = item.as_thought() else {
@@ -185,6 +200,7 @@ impl ChatView {
         let t = &self.theme;
         let expanded = item.expanded;
         let has_body = !thought.detail.is_empty();
+        let focused = active_caret.is_some_and(|c| c.item_idx == idx);
         let scale = t.text_scale();
         let row = CompactToolRow {
             chat_view: cx.entity(),
@@ -193,13 +209,16 @@ impl ChatView {
             row_height: px(21. * scale),
             zoom: scale,
             font_weight: t.font_weight,
+            focused,
+            focus_bg: t.hover,
+            focus_accent: t.accent,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
             badge_cache: Rc::clone(&self.render_cache.badge_labels),
             kind: CompactToolRowKind::Thought {
                 badge_bg: t.control,
                 badge_fg: t.muted,
-                title_color: t.muted,
-                chevron_color: t.dim,
+                title_color: if focused { t.fg } else { t.muted },
+                chevron_color: if focused { t.fg } else { t.dim },
                 expanded,
                 has_body,
             },
@@ -221,12 +240,21 @@ impl ChatView {
 
     pub(super) fn render_edited_files_card(
         &self,
+        idx: usize,
         item: &ChatBlockItem,
+        active_caret: Option<ActiveCaret>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(summary) = item.as_edited_files() else {
             return div().into_any_element();
         };
+        let caret_offset = active_caret.filter(|c| c.item_idx == idx).map(|c| c.offset);
+        let card_focused = caret_offset == Some(0);
+        let inner_target = caret_offset.and_then(|off| self.edited_files_focus_target(item, off));
+        let revert_focused =
+            inner_target == Some(crate::chat_selection::EditedFilesFocusTarget::Revert);
+        let review_focused =
+            inner_target == Some(crate::chat_selection::EditedFilesFocusTarget::Review);
         let t = &self.theme;
         let item_id = item.id;
         let is_live_streaming = self.model.active_streaming_turn_id() == Some(item.turn_id);
@@ -316,12 +344,27 @@ impl ChatView {
 
         let mut card = div()
             .id(("edited-files-card", item_id))
+            .relative()
             .w_full()
             .rounded(px(10.))
             .bg(card_bg)
             .overflow_hidden()
             .flex()
             .flex_col()
+            .when(card_focused || inner_target.is_some(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if card_focused {
+                            t.accent
+                        } else {
+                            t.accent.opacity(0.35)
+                        }),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -355,7 +398,13 @@ impl ChatView {
                                         .h(t.scaled_px(24.))
                                         .px(t.scaled_px(10.))
                                         .rounded(px(6.))
-                                        .bg(btn_bg)
+                                        .border_1()
+                                        .border_color(if revert_focused {
+                                            t.accent
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .bg(if revert_focused { btn_hover } else { btn_bg })
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -385,7 +434,13 @@ impl ChatView {
                                         .h(t.scaled_px(24.))
                                         .px(t.scaled_px(10.))
                                         .rounded(px(6.))
-                                        .bg(btn_bg)
+                                        .border_1()
+                                        .border_color(if review_focused {
+                                            t.accent
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .bg(if review_focused { btn_hover } else { btn_bg })
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -509,15 +564,27 @@ impl ChatView {
                         w - reserved >= 24.0
                     });
                 let row_key = item_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (file_ix as u64);
+                let row_focused = inner_target
+                    == Some(crate::chat_selection::EditedFilesFocusTarget::File(file_ix));
 
                 rows = rows.child(
                     div()
                         .id(("ef-row", row_key))
                         .w_full()
                         .overflow_hidden()
-                        .px(px(8.))
+                        .pl(px(6.))
+                        .pr(px(8.))
                         .py(px(4.))
                         .rounded(px(6.))
+                        .border_l_2()
+                        .border_color(if row_focused {
+                            t.accent
+                        } else {
+                            Hsla::transparent_black()
+                        })
+                        .when(row_focused, |d| d.bg(btn_hover))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(btn_hover))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -766,12 +833,14 @@ pub(super) fn tool_pill_icon_svg(badge: ToolBadge) -> &'static [u8] {
 }
 
 impl ChatView {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_zoomable_inline_image(
         &self,
         item_id: u64,
         image: Arc<gpui::Image>,
         size: (u32, u32),
         raw_zoom: f32,
+        focused: bool,
         on_open: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -813,6 +882,15 @@ impl ChatView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(on_open),
             )
+            .when(focused, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_2()
+                        .border_color(self.theme.accent),
+                )
+            })
             .when(disp_w >= 84.0, |d| {
                 d.child(render_inline_image_zoom_pill(
                     "chat-img-zoom-pill",
@@ -899,15 +977,18 @@ impl ChatView {
 
     pub(super) fn render_image_block(
         &self,
+        idx: usize,
         item: &ChatBlockItem,
+        active_caret: Option<ActiveCaret>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(img_blk) = item.as_image() else {
             return div().into_any_element();
         };
+        let focused = active_caret.is_some_and(|c| c.item_idx == idx);
         let Some(image) = &img_blk.image else {
             if img_blk.source_uri.is_some() {
-                return self.render_uri_image_block(item, img_blk, cx);
+                return self.render_uri_image_block(item, img_blk, focused, cx);
             }
             return div().into_any_element();
         };
@@ -919,6 +1000,7 @@ impl ChatView {
             image.clone(),
             size,
             zoom,
+            focused,
             cx.listener(move |this, _, window, cx| {
                 this.open_chat_image_viewer(item_id, Some(window), cx);
             }),
@@ -1336,13 +1418,71 @@ impl ChatView {
             320.0
         };
 
+        let item_id = item.id;
         div()
-            .id(("tc-mb", item.id))
+            .id(("tc-mb", item_id))
             .w_full()
             .h(px(height))
             .bg(self.theme.bg)
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_action(
+                cx.listener(move |this, _: &aera_multibuffer::MoveUp, window, cx| {
+                    if this.try_exit_tool_multibuffer_up(item_id, false, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(
+                cx.listener(move |this, _: &aera_multibuffer::MoveLeft, window, cx| {
+                    if this.try_exit_tool_multibuffer_up(item_id, true, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(
+                cx.listener(move |this, _: &aera_multibuffer::MoveDown, window, cx| {
+                    if this.try_exit_tool_multibuffer_down(item_id, false, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(cx.listener(
+                move |this, _: &aera_multibuffer::MoveRight, window, cx| {
+                    if this.try_exit_tool_multibuffer_down(item_id, true, window, cx) {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .capture_action(cx.listener(
+                move |this, _: &aera_multibuffer::MoveToDocEnd, window, cx| {
+                    if this.try_exit_tool_multibuffer_doc_end(item_id, window, cx) {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .capture_action(cx.listener(
+                move |this, _: &aera_multibuffer::ClearSelection, window, cx| {
+                    if this.try_exit_tool_multibuffer_escape(item_id, window, cx) {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .capture_action(cx.listener(
+                move |this, _: &crate::chat_view::ActivateFocused, window, cx| {
+                    if this
+                        .focused_tool_multibuffer_entity(item_id, window, cx)
+                        .is_some()
+                        && this
+                            .model
+                            .find_tool_call_by_id(item_id)
+                            .is_some_and(|(_, _, tc)| !tc.diffs.is_empty())
+                    {
+                        this.request_review_diffs_for_item(item_id, cx);
+                        cx.stop_propagation();
+                    }
+                },
+            ))
             .child(view)
             .into_any_element()
     }

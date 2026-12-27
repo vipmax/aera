@@ -91,9 +91,9 @@ impl ChatView {
         };
 
         let hover_bg = t.hover;
-        let owner_for_action = draft.owner_chat.clone();
-        let owner_for_esc = draft.owner_chat.clone();
-        let owner_for_close = draft.owner_chat.clone();
+        let target_for_action = draft.owner_chat.clone().unwrap_or_else(|| cx.weak_entity());
+        let target_for_esc = target_for_action.clone();
+        let target_for_close = target_for_action.clone();
 
         let card = div()
             .id(("inline-quote-card", draft_id))
@@ -126,34 +126,40 @@ impl ChatView {
                     });
                 })
             })
-            .capture_action(cx.listener(move |this, _: &ClearSelection, window, cx| {
-                if let Some(ref owner) = owner_for_action {
-                    if let Some(root) = owner.upgrade() {
-                        root.update(cx, |root_view, cx| {
-                            root_view.dismiss_inline_quote(draft_id, Some(window), cx);
-                        });
-                    }
-                } else {
-                    this.dismiss_inline_quote(draft_id, Some(window), cx);
+            .capture_action(move |_: &ClearSelection, window, cx| {
+                if let Some(target) = target_for_action.upgrade() {
+                    target.update(cx, |view, cx| {
+                        view.dismiss_inline_quote(draft_id, Some(window), cx);
+                    });
                 }
                 cx.stop_propagation();
-            }))
-            .capture_key_down(
-                cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                    if ev.keystroke.key == "escape" {
-                        if let Some(ref owner) = owner_for_esc {
-                            if let Some(root) = owner.upgrade() {
-                                root.update(cx, |root_view, cx| {
-                                    root_view.dismiss_inline_quote(draft_id, Some(window), cx);
-                                });
-                            }
-                        } else {
-                            this.dismiss_inline_quote(draft_id, Some(window), cx);
-                        }
+            })
+            .capture_key_down(move |ev: &gpui::KeyDownEvent, window, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if ev.keystroke.key == "escape" {
+                    if let Some(target) = target_for_esc.upgrade() {
+                        target.update(cx, |view, cx| {
+                            view.dismiss_inline_quote(draft_id, Some(window), cx);
+                        });
+                    }
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "tab"
+                    && !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && !mods.function
+                {
+                    let forward = !mods.shift;
+                    let cycled = target_for_esc.upgrade().is_some_and(|target| {
+                        target.update(cx, |view, cx| {
+                            view.cycle_inline_quote_draft(draft_id, forward, false, window, cx)
+                        })
+                    });
+                    if cycled {
                         cx.stop_propagation();
                     }
-                }),
-            )
+                }
+            })
             .child(render_inline_quote_user_avatar(
                 self.avatars.user_avatar.as_ref(),
                 quote_av,
@@ -216,29 +222,18 @@ impl ChatView {
                                     .tooltip(|_, cx| {
                                         crate::agent_panel::HeaderTooltip::new("Remove quote", cx)
                                     })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(ref owner) = owner_for_close {
-                                                if let Some(root) = owner.upgrade() {
-                                                    root.update(cx, |root_view, cx| {
-                                                        root_view.dismiss_inline_quote(
-                                                            draft_id,
-                                                            Some(window),
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            } else {
-                                                this.dismiss_inline_quote(
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(target) = target_for_close.upgrade() {
+                                            target.update(cx, |view, cx| {
+                                                view.dismiss_inline_quote(
                                                     draft_id,
                                                     Some(window),
                                                     cx,
                                                 );
-                                            }
-                                        }),
-                                    )
+                                            });
+                                        }
+                                    })
                                     .child(
                                         svg()
                                             .data(crate::theme::CLOSE_SVG)
@@ -258,6 +253,215 @@ impl ChatView {
         .into_any_element()
     }
 
+    fn render_composer_inline_quote_block(
+        &self,
+        draft: &InlineQuoteDraft,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let draft_id = draft.id;
+        let composer_input = draft.composer_input.clone();
+        let stop = crate::chat_selection::ComposerStackStop::ComposerInlineQuote(draft_id);
+
+        div()
+            .mx(px(6.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .bg(self.theme.surface)
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.render_composer_quote_badge(draft, cx))
+            .child(
+                div()
+                    .id(("composer-iq-input", draft_id))
+                    .debug_selector(move || format!("composer-iq-input-{draft_id}"))
+                    .w_full()
+                    .min_w_0()
+                    .on_drop({
+                        let input = composer_input.clone();
+                        cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
+                            cx.stop_propagation();
+                            input.update(cx, |inp, cx| {
+                                inp.insert_external_paths(paths, window, cx);
+                            });
+                        })
+                    })
+                    .on_drop({
+                        let input = composer_input.clone();
+                        cx.listener(move |_, dragged: &aera_ui::DraggedFileEntry, window, cx| {
+                            cx.stop_propagation();
+                            input.update(cx, |inp, cx| {
+                                inp.insert_dragged_file(dragged, window, cx);
+                            });
+                        })
+                    })
+                    .capture_action(cx.listener(
+                        move |this, _: &crate::text_input::Up, window, cx| {
+                            if this.try_step_composer_input_up(stop, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        move |this, _: &crate::text_input::Down, window, cx| {
+                            if this.try_step_composer_input_down(stop, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        move |this, _: &crate::text_input::Left, window, cx| {
+                            if this.try_step_composer_input_left(stop, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        move |this, _: &crate::text_input::Right, window, cx| {
+                            if this.try_step_composer_input_right(stop, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(move |this, _: &ClearSelection, window, cx| {
+                        this.dismiss_inline_quote(draft_id, Some(window), cx);
+                        cx.stop_propagation();
+                    }))
+                    .capture_key_down(cx.listener(
+                        move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                            let mods = &ev.keystroke.modifiers;
+                            if ev.keystroke.key == "escape" {
+                                this.dismiss_inline_quote(draft_id, Some(window), cx);
+                                cx.stop_propagation();
+                            } else if ev.keystroke.key == "tab"
+                                && !mods.platform
+                                && !mods.control
+                                && !mods.alt
+                                && !mods.function
+                                && this.cycle_inline_quote_draft(
+                                    draft_id,
+                                    !mods.shift,
+                                    true,
+                                    window,
+                                    cx,
+                                )
+                            {
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(composer_input),
+            )
+            .into_any_element()
+    }
+
+    fn render_composer_main_input_block(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .debug_selector(|| "composer-main-input".to_string())
+            .w_full()
+            .min_w_0()
+            .capture_action(cx.listener(|this, _: &crate::text_input::Up, window, cx| {
+                if this.try_step_composer_input_up(
+                    crate::chat_selection::ComposerStackStop::MainInput,
+                    window,
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(
+                cx.listener(|this, _: &crate::text_input::Left, window, cx| {
+                    if this.try_step_composer_input_left(
+                        crate::chat_selection::ComposerStackStop::MainInput,
+                        window,
+                        cx,
+                    ) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if ev.keystroke.key != "tab"
+                    || mods.platform
+                    || mods.control
+                    || mods.alt
+                    || mods.function
+                    || !this.input_state.read(cx).value().is_empty()
+                {
+                    return;
+                }
+                if !this.queue.inline_quote_drafts.is_empty() {
+                    let ordered_ids: Vec<u64> = this
+                        .ordered_inline_quote_drafts()
+                        .into_iter()
+                        .map(|d| d.id)
+                        .collect();
+                    if let Some(&target_id) = if mods.shift {
+                        ordered_ids.last()
+                    } else {
+                        ordered_ids.first()
+                    } && this.focus_composer_stack_stop(
+                        crate::chat_selection::ComposerStackStop::ComposerInlineQuote(target_id),
+                        !mods.shift,
+                        None,
+                        window,
+                        cx,
+                    ) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if this.queue.pending_permission.is_some()
+                    && this.focus_composer_stack_stop(
+                        crate::chat_selection::ComposerStackStop::Permission,
+                        true,
+                        None,
+                        window,
+                        cx,
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(crate::chat_view::MarkComposerMounted::new(
+                self.scroll.composer_mounted.clone(),
+                self.input_state.clone().into_any_element(),
+            ))
+            .into_any_element()
+    }
+
+    fn render_mirrored_subagent_approval(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.queue.pending_permission.is_some() || self.queue.pending_elicitation.is_some() {
+            return None;
+        }
+        if let Some((cid, child_order, ctitle, child_chat)) =
+            self.first_pending_subagent_permission(cx)
+        {
+            let weak_self = cx.weak_entity();
+            return child_chat
+                .read(cx)
+                .queue
+                .pending_permission
+                .as_ref()
+                .map(|perm| {
+                    self.render_mirrored_subagent_permission_card(
+                        cid,
+                        child_order,
+                        &ctitle,
+                        child_chat.clone(),
+                        perm,
+                        weak_self,
+                    )
+                });
+        }
+        let (cid, ctitle, message, child_chat) = self.first_pending_subagent_elicitation(cx)?;
+        Some(self.render_mirrored_subagent_elicitation_card(cid, &ctitle, message, child_chat, cx))
+    }
+
     pub fn render_composer_row(
         &self,
         window: &mut gpui::Window,
@@ -265,7 +469,7 @@ impl ChatView {
     ) -> AnyElement {
         let row_idx = self.model.items.len();
         if let Some(ref role) = self.subagent_role {
-            let footer = self.render_subagent_readonly_footer(role, cx);
+            let footer = self.render_subagent_readonly_footer(role, window, cx);
             return TrackRowBounds::new(
                 u64::MAX,
                 row_idx,
@@ -281,120 +485,25 @@ impl ChatView {
         let composer_pt = (text_top - 6.0).max(0.0);
         let text_max_width = self.layout_widths.text_max_width;
 
-        let ordered_drafts = self.ordered_inline_quote_drafts();
-        let has_inline_drafts = !ordered_drafts.is_empty();
-        let t = &self.theme;
-
-        let mut composer_blocks: Vec<AnyElement> = Vec::new();
-        for draft in ordered_drafts {
-            let draft_id = draft.id;
-            let composer_input = draft.composer_input.clone();
-            composer_blocks.push(
-                div()
-                    .mx(px(6.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(t.surface)
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.render_composer_quote_badge(draft, cx))
-                    .child(
-                        div()
-                            .id(("composer-iq-input", draft_id))
-                            .debug_selector(move || format!("composer-iq-input-{draft_id}"))
-                            .w_full()
-                            .min_w_0()
-                            .on_drop({
-                                let input = composer_input.clone();
-                                cx.listener(move |_, paths: &gpui::ExternalPaths, window, cx| {
-                                    cx.stop_propagation();
-                                    input.update(cx, |inp, cx| {
-                                        inp.insert_external_paths(paths, window, cx);
-                                    });
-                                })
-                            })
-                            .on_drop({
-                                let input = composer_input.clone();
-                                cx.listener(
-                                    move |_, dragged: &aera_ui::DraggedFileEntry, window, cx| {
-                                        cx.stop_propagation();
-                                        input.update(cx, |inp, cx| {
-                                            inp.insert_dragged_file(dragged, window, cx);
-                                        });
-                                    },
-                                )
-                            })
-                            .capture_action(cx.listener(
-                                move |this, _: &ClearSelection, window, cx| {
-                                    this.dismiss_inline_quote(draft_id, Some(window), cx);
-                                    cx.stop_propagation();
-                                },
-                            ))
-                            .capture_key_down(cx.listener(
-                                move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                                    if ev.keystroke.key == "escape" {
-                                        this.dismiss_inline_quote(draft_id, Some(window), cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
-                            .child(composer_input),
-                    )
-                    .into_any_element(),
-            );
-        }
-        composer_blocks.push(
-            div()
-                .debug_selector(|| "composer-main-input".to_string())
-                .w_full()
-                .min_w_0()
-                .child(self.input_state.clone())
-                .into_any_element(),
-        );
-
-        let mirrored_subagent_approval: Option<AnyElement> = if self
-            .queue
-            .pending_permission
-            .is_none()
-            && self.queue.pending_elicitation.is_none()
-        {
-            if let Some((cid, child_order, ctitle, child_chat)) =
-                self.first_pending_subagent_permission(cx)
-            {
-                let weak_self = cx.weak_entity();
-                child_chat
-                    .read(cx)
-                    .queue
-                    .pending_permission
-                    .as_ref()
-                    .map(|perm| {
-                        self.render_mirrored_subagent_permission_card(
-                            cid,
-                            child_order,
-                            &ctitle,
-                            child_chat.clone(),
-                            perm,
-                            weak_self,
-                        )
-                    })
-            } else if let Some((cid, ctitle, message, child_chat)) =
-                self.first_pending_subagent_elicitation(cx)
-            {
-                Some(self.render_mirrored_subagent_elicitation_card(
-                    cid, &ctitle, message, child_chat, cx,
-                ))
-            } else {
-                None
-            }
+        let has_inline_drafts = !self.queue.inline_quote_drafts.is_empty();
+        let ordered_drafts = if has_inline_drafts {
+            self.ordered_inline_quote_drafts()
         } else {
-            None
+            Vec::new()
         };
+
+        let mirrored_subagent_approval = self.render_mirrored_subagent_approval(cx);
         let running_subagents_strip = self.render_running_subagents_strip(cx);
         let session_notices_strip = self.render_session_notices_strip(cx);
+        let wrap_slot = |child: AnyElement, pb: f32| {
+            div().w_full().pl(px(text_pl)).pr(px(12.)).pb(px(pb)).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when_some(text_max_width, |d, w| d.max_w(px(w)))
+                    .child(child),
+            )
+        };
 
         let composer_div = div()
             .id("composer-row")
@@ -405,91 +514,38 @@ impl ChatView {
             .flex()
             .flex_col()
             .when_some(session_notices_strip, |d, notices| {
-                d.child(
-                    div()
-                        .w_full()
-                        .pl(px(text_pl))
-                        .pr(px(12.))
-                        .pb(px(10.))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                                .child(notices),
-                        ),
-                )
+                d.child(wrap_slot(notices, 10.))
             })
             .when_some(self.queue.pending_permission.as_ref(), |d, perm| {
-                d.child(
-                    div()
-                        .w_full()
-                        .pl(px(text_pl))
-                        .pr(px(12.))
-                        .pb(
-                            if self.queue.queued_prompts.is_empty()
-                                && self.queue.pending_elicitation.is_none()
-                            {
-                                px(14.)
-                            } else {
-                                px(10.)
-                            },
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                                .child(self.render_permission_card(perm, cx)),
-                        ),
-                )
+                let pb = if self.queue.queued_prompts.is_empty()
+                    && self.queue.pending_elicitation.is_none()
+                {
+                    14.
+                } else {
+                    10.
+                };
+                d.child(wrap_slot(
+                    self.render_permission_card(perm, window, cx)
+                        .into_any_element(),
+                    pb,
+                ))
             })
             .when_some(self.queue.pending_elicitation.as_ref(), |d, elicit| {
-                d.child(
-                    div()
-                        .w_full()
-                        .pl(px(text_pl))
-                        .pr(px(12.))
-                        .pb(if self.queue.queued_prompts.is_empty() {
-                            px(14.)
-                        } else {
-                            px(10.)
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                                .child(self.render_elicitation_card(elicit, cx)),
-                        ),
-                )
+                let pb = if self.queue.queued_prompts.is_empty() {
+                    14.
+                } else {
+                    10.
+                };
+                d.child(wrap_slot(
+                    self.render_elicitation_card(elicit, cx).into_any_element(),
+                    pb,
+                ))
             })
             .when_some(mirrored_subagent_approval, |d, card| {
-                d.child(
-                    div()
-                        .w_full()
-                        .pl(px(text_pl))
-                        .pr(px(12.))
-                        .pb(px(10.))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                                .child(card),
-                        ),
-                )
+                d.child(wrap_slot(card, 10.))
             })
             .when_some(running_subagents_strip, |d, strip| {
-                d.child(
-                    div().w_full().pl(px(text_pl)).pr(px(12.)).pb(px(8.)).child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                            .child(strip),
-                    ),
-                )
+                d.child(wrap_slot(strip, 8.))
             })
             .when(!self.queue.queued_prompts.is_empty(), |d| {
                 d.child(
@@ -546,7 +602,10 @@ impl ChatView {
                                             .flex()
                                             .flex_col()
                                             .gap(px(if has_inline_drafts { 8. } else { 4. }))
-                                            .children(composer_blocks),
+                                            .children(ordered_drafts.into_iter().map(|draft| {
+                                                self.render_composer_inline_quote_block(draft, cx)
+                                            }))
+                                            .child(self.render_composer_main_input_block(cx)),
                                     ),
                             ),
                     ),

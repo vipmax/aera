@@ -564,3 +564,52 @@ fn build_review_display_map_splits_distant_edits_and_collapses_gap() {
     assert!(dm.excerpt_locations[0].has_bottom_gap);
     assert!(dm.excerpt_locations[0].bottom_hidden > 30);
 }
+
+#[test]
+fn incremental_code_highlighting_matches_full_pass_across_multiline_comments_and_streaming() {
+    use super::{highlight_code_block, highlight_code_lines};
+    use crate::theme::ChatTheme;
+
+    let theme = ChatTheme::default();
+    let sample = concat!(
+        "fn demo(x: usize) -> usize {\n",
+        "    /* multi-line\n",
+        "       comment with fn keyword\n",
+        "       still inside */\n",
+        "    let s = \"hello world\";\r\n",
+        "\n",
+        "    x + s.len()\n",
+        "}\n",
+    );
+    let lang = aera_syntax::normalize_code_language("rust");
+
+    let mut stable_bytes = 0usize;
+    let mut stable_runs_len = 0usize;
+    let mut stable_state = aera_syntax::LexerState::Normal;
+    let mut runs = Vec::new();
+
+    for end in 1..=sample.len() {
+        if !sample.is_char_boundary(end) {
+            continue;
+        }
+        let prefix = &sample[..end];
+        runs.truncate(stable_runs_len);
+        let (next_bytes, next_runs_len, next_state) = highlight_code_lines(
+            &prefix[stable_bytes..],
+            stable_bytes,
+            lang,
+            stable_state,
+            &theme,
+            &mut runs,
+        );
+        stable_bytes = next_bytes;
+        stable_runs_len = next_runs_len;
+        stable_state = next_state;
+
+        let expected = highlight_code_block(prefix, "rust", &theme);
+        assert_eq!(
+            runs, expected,
+            "incremental highlight diverged from full pass at prefix len {end}"
+        );
+    }
+}

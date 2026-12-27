@@ -1,6 +1,198 @@
 use super::*;
 
+#[derive(Clone, Debug)]
+pub(super) struct ReplayItemKey {
+    kind: BlockKind,
+    author: AuthorRole,
+    raw_text: String,
+    tool_id: String,
+    tool_title: String,
+    occurrence: usize,
+}
+
+impl ReplayItemKey {
+    pub(super) fn capture(items: &[crate::model::ChatBlockItem], item_id: u64) -> Option<Self> {
+        let idx = items.iter().position(|b| b.id == item_id)?;
+        let item = &items[idx];
+        let occurrence = items[..idx]
+            .iter()
+            .filter(|b| {
+                b.kind() == item.kind()
+                    && b.author == item.author
+                    && b.raw_text() == item.raw_text()
+                    && b.tool_id() == item.tool_id()
+                    && b.tool_title() == item.tool_title()
+            })
+            .count();
+        Some(Self {
+            kind: item.kind(),
+            author: item.author,
+            raw_text: item.raw_text().to_string(),
+            tool_id: item.tool_id().to_string(),
+            tool_title: item.tool_title().to_string(),
+            occurrence,
+        })
+    }
+
+    pub(super) fn resolve<'a>(
+        &self,
+        items: &'a [crate::model::ChatBlockItem],
+    ) -> Option<&'a crate::model::ChatBlockItem> {
+        if !self.tool_id.is_empty()
+            && let Some(item) = items
+                .iter()
+                .find(|b| b.kind() == self.kind && b.tool_id() == self.tool_id)
+        {
+            return Some(item);
+        }
+        let mut matches = items.iter().filter(|b| {
+            b.kind() == self.kind
+                && b.author == self.author
+                && b.raw_text() == self.raw_text
+                && b.tool_title() == self.tool_title
+        });
+        matches
+            .clone()
+            .nth(self.occurrence)
+            .or_else(|| matches.next())
+    }
+}
+
+pub(super) struct ReplayAnchorSnapshot {
+    key: ReplayItemKey,
+    offset: usize,
+}
+
+impl ReplayAnchorSnapshot {
+    fn capture(items: &[crate::model::ChatBlockItem], anchor: TextAnchor) -> Option<Self> {
+        Some(Self {
+            key: ReplayItemKey::capture(items, anchor.item_id)?,
+            offset: anchor.offset,
+        })
+    }
+
+    fn resolve(&self, items: &[crate::model::ChatBlockItem]) -> Option<TextAnchor> {
+        let item = self.key.resolve(items)?;
+        let offset = match plain_text_for_item(item) {
+            Some(plain) => clamp_char_boundary(&plain, self.offset),
+            None => self.offset,
+        };
+        Some(TextAnchor {
+            item_id: item.id,
+            offset,
+        })
+    }
+}
+
+pub(super) enum ReplaySelectionModeSnapshot {
+    Char,
+    Word {
+        base_start: Option<ReplayAnchorSnapshot>,
+        base_end: Option<ReplayAnchorSnapshot>,
+    },
+    Block {
+        base_item: Option<ReplayItemKey>,
+    },
+}
+
+pub(super) struct ReplaySelectionSnapshot {
+    had_selection: bool,
+    selection: Option<(ReplayAnchorSnapshot, ReplayAnchorSnapshot)>,
+    mode: ReplaySelectionModeSnapshot,
+    pending_reveal_caret: Option<(ReplayAnchorSnapshot, u8)>,
+}
+
 impl ChatView {
+    pub(super) fn snapshot_selection_for_replay(&self) -> ReplaySelectionSnapshot {
+        let items = &self.model.items;
+        let had_selection = self.selection_state.selection.is_some();
+        let selection = self.selection_state.selection.and_then(|sel| {
+            Some((
+                ReplayAnchorSnapshot::capture(items, sel.anchor)?,
+                ReplayAnchorSnapshot::capture(items, sel.focus)?,
+            ))
+        });
+        let mode = match self.selection_state.mode {
+            SelectionMode::Char => ReplaySelectionModeSnapshot::Char,
+            SelectionMode::Word {
+                base_start,
+                base_end,
+            } => ReplaySelectionModeSnapshot::Word {
+                base_start: ReplayAnchorSnapshot::capture(items, base_start),
+                base_end: ReplayAnchorSnapshot::capture(items, base_end),
+            },
+            SelectionMode::Block { base_item_id } => ReplaySelectionModeSnapshot::Block {
+                base_item: ReplayItemKey::capture(items, base_item_id),
+            },
+        };
+        let pending_reveal_caret =
+            self.scroll
+                .pending_reveal_caret
+                .and_then(|(anchor, retries)| {
+                    Some((ReplayAnchorSnapshot::capture(items, anchor)?, retries))
+                });
+        ReplaySelectionSnapshot {
+            had_selection,
+            selection,
+            mode,
+            pending_reveal_caret,
+        }
+    }
+
+    pub(super) fn restore_selection_after_replay(&mut self, snap: ReplaySelectionSnapshot) {
+        self.selection_state.resolved_index_hint.set(None);
+        if snap.had_selection {
+            let remapped = snap.selection.and_then(|(anchor_snap, focus_snap)| {
+                let anchor = anchor_snap.resolve(&self.model.items)?;
+                let focus = focus_snap.resolve(&self.model.items)?;
+                Some(ChatSelection { anchor, focus })
+            });
+            if let Some(sel) = remapped {
+                self.selection_state.selection = Some(sel);
+            } else {
+                self.selection_state.clear();
+                self.selection_state.mode = SelectionMode::Char;
+                self.overlays.selection_menu = None;
+                self.scroll.pending_reveal_caret = None;
+                return;
+            }
+        }
+        self.selection_state.mode = match snap.mode {
+            ReplaySelectionModeSnapshot::Char => SelectionMode::Char,
+            ReplaySelectionModeSnapshot::Word {
+                base_start,
+                base_end,
+            } => {
+                if let (Some(base_start), Some(base_end)) = (
+                    base_start.and_then(|s| s.resolve(&self.model.items)),
+                    base_end.and_then(|e| e.resolve(&self.model.items)),
+                ) {
+                    SelectionMode::Word {
+                        base_start,
+                        base_end,
+                    }
+                } else {
+                    self.selection_state.is_selecting = false;
+                    SelectionMode::Char
+                }
+            }
+            ReplaySelectionModeSnapshot::Block { base_item } => {
+                if let Some(item) = base_item.and_then(|k| k.resolve(&self.model.items)) {
+                    SelectionMode::Block {
+                        base_item_id: item.id,
+                    }
+                } else {
+                    self.selection_state.is_selecting = false;
+                    SelectionMode::Char
+                }
+            }
+        };
+        self.scroll.pending_reveal_caret =
+            snap.pending_reveal_caret
+                .and_then(|(anchor_snap, retries)| {
+                    Some((anchor_snap.resolve(&self.model.items)?, retries))
+                });
+    }
     pub fn new_acp(config: AcpLaunchConfig, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut model = ChatSessionModel::default();
         model.status_text = "Connecting…".to_string();
@@ -36,6 +228,7 @@ impl ChatView {
                     awaiting_attach_replay: is_attaching,
                     replay_buffer: Vec::new(),
                     active_prompt_task: None,
+                    pending_concurrent_prompt: None,
                     #[cfg(debug_assertions)]
                     mock_stream_task: None,
                     cancel_cleanup_seq: 0,
@@ -60,6 +253,7 @@ impl ChatView {
 
         self.acp.cmd_tx = Some(cmd_tx);
         self.acp.disconnect_error = None;
+        self.acp.pending_concurrent_prompt = None;
         self.acp.is_connecting = true;
         self.acp.supports_embedded_context = false;
         self.acp.connecting_tick = 0;
@@ -82,10 +276,11 @@ impl ChatView {
             let mut active = true;
             while let Ok(first) = event_rx.recv().await {
                 let updated = this.update(cx, |view, cx| {
-                    view.handle_acp_event(first, cx);
-                    while let Ok(ev) = event_rx.try_recv() {
-                        view.handle_acp_event(ev, cx);
-                    }
+                    view.handle_acp_event_batch(
+                        first,
+                        std::iter::from_fn(|| event_rx.try_recv().ok()),
+                        cx,
+                    );
                 });
                 if updated.is_err() {
                     active = false;
@@ -242,10 +437,13 @@ impl ChatView {
         self.overlays.config_menu = None;
         self.acp.cancel_cleanup_task = None;
         self.acp.active_prompt_task = None;
+        self.acp.pending_concurrent_prompt = None;
         self.acp.disconnect_error = None;
         let _ = self.cancel_pending_prompts();
         self.clear_session_notices();
         self.selection_state.clear();
+        self.selection_state.mode = SelectionMode::Char;
+        self.scroll.pending_reveal_caret = None;
         self.turn_diff.reset();
         self.shutdown_subagents(cx);
         self.subagents.tree.clear();
@@ -377,6 +575,57 @@ impl ChatView {
     }
 
     pub(crate) fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
+        if self.handle_acp_event_inner(event, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_acp_event_batch(
+        &mut self,
+        first: AcpEvent,
+        rest: impl IntoIterator<Item = AcpEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut needs_notify = false;
+        let mut pending_notif: Option<agent_client_protocol::v1::schema::SessionNotification> =
+            None;
+
+        for event in std::iter::once(first).chain(rest) {
+            match event {
+                AcpEvent::SeqUpdated(seq) => {
+                    self.acp.last_seq = self.acp.last_seq.max(seq);
+                }
+                AcpEvent::Notification(notif) => {
+                    if let Some(ref mut pending) = pending_notif {
+                        if try_coalesce_text_notification(pending, &notif) {
+                            continue;
+                        }
+                        if let Some(prev) = pending_notif.replace(notif) {
+                            needs_notify |=
+                                self.handle_acp_event_inner(AcpEvent::Notification(prev), cx);
+                        }
+                    } else {
+                        pending_notif = Some(notif);
+                    }
+                }
+                other => {
+                    if let Some(prev) = pending_notif.take() {
+                        needs_notify |=
+                            self.handle_acp_event_inner(AcpEvent::Notification(prev), cx);
+                    }
+                    needs_notify |= self.handle_acp_event_inner(other, cx);
+                }
+            }
+        }
+        if let Some(prev) = pending_notif.take() {
+            needs_notify |= self.handle_acp_event_inner(AcpEvent::Notification(prev), cx);
+        }
+        if needs_notify {
+            cx.notify();
+        }
+    }
+
+    fn handle_acp_event_inner(&mut self, event: AcpEvent, cx: &mut Context<Self>) -> bool {
         match event {
             AcpEvent::AuthRequired {
                 agent_name,
@@ -451,6 +700,7 @@ impl ChatView {
                 self.acp.disconnect_error = None;
                 self.acp.pending_replay_clear = false;
                 self.acp.awaiting_attach_replay = false;
+                self.acp.pending_concurrent_prompt = None;
                 if let Some(cfg) = self.acp.launch_config.as_mut() {
                     cfg.resume_session_id = Some(session_id.0.to_string());
                 }
@@ -526,42 +776,14 @@ impl ChatView {
                         let saved_user_images = self.model.user_images_snapshot();
                         let saved_checkpoints = self.model.user_checkpoints_snapshot();
                         let saved_edited_files = self.model.edited_files_snapshot();
-                        let saved_draft_keys: Vec<(
-                            u64,
-                            BlockKind,
-                            AuthorRole,
-                            String,
-                            String,
-                            String,
-                            usize,
-                        )> = self
+                        let saved_selection = self.snapshot_selection_for_replay();
+                        let saved_draft_keys: Vec<(u64, ReplayItemKey)> = self
                             .queue
                             .inline_quote_drafts
                             .iter()
                             .filter(|d| d.item_id != u64::MAX)
                             .filter_map(|d| {
-                                let idx =
-                                    self.model.items.iter().position(|b| b.id == d.item_id)?;
-                                let item = &self.model.items[idx];
-                                let occ = self.model.items[..idx]
-                                    .iter()
-                                    .filter(|b| {
-                                        b.kind() == item.kind()
-                                            && b.author == item.author
-                                            && b.raw_text() == item.raw_text()
-                                            && b.tool_id() == item.tool_id()
-                                            && b.tool_title() == item.tool_title()
-                                    })
-                                    .count();
-                                Some((
-                                    d.id,
-                                    item.kind(),
-                                    item.author,
-                                    item.raw_text().to_string(),
-                                    item.tool_id().to_string(),
-                                    item.tool_title().to_string(),
-                                    occ,
-                                ))
+                                Some((d.id, ReplayItemKey::capture(&self.model.items, d.item_id)?))
                             })
                             .collect();
                         self.tool_blobs.in_flight.clear();
@@ -620,6 +842,7 @@ impl ChatView {
                         self.model.restore_tool_group_elapsed(&saved_group_elapsed);
                         let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
                         self.rehydrate_expanded_offloaded_tools(cx);
+                        self.restore_selection_after_replay(saved_selection);
                         if !saved_draft_keys.is_empty()
                             || self
                                 .queue
@@ -628,27 +851,8 @@ impl ChatView {
                                 .any(|d| d.item_id != u64::MAX)
                         {
                             let mut remapped_ids: HashMap<u64, u64> = HashMap::new();
-                            for (draft_id, kind, author, raw_text, tool_id, tool_title, occ) in
-                                saved_draft_keys
-                            {
-                                let matched = if tool_id.is_empty() {
-                                    None
-                                } else {
-                                    self.model
-                                        .items
-                                        .iter()
-                                        .find(|b| b.kind() == kind && b.tool_id() == tool_id)
-                                }
-                                .or_else(|| {
-                                    let mut matches = self.model.items.iter().filter(|b| {
-                                        b.kind() == kind
-                                            && b.author == author
-                                            && b.raw_text() == raw_text
-                                            && b.tool_title() == tool_title
-                                    });
-                                    matches.clone().nth(occ).or_else(|| matches.next())
-                                });
-                                if let Some(item) = matched {
+                            for (draft_id, key) in saved_draft_keys {
+                                if let Some(item) = key.resolve(&self.model.items) {
                                     remapped_ids.insert(draft_id, item.id);
                                 }
                             }
@@ -765,7 +969,7 @@ impl ChatView {
                 self.acp.reconnecting_attempt = None;
                 if self.acp.pending_replay_clear {
                     self.acp.replay_buffer.push(notif);
-                    return;
+                    return false;
                 }
                 self.route_acp_notification(notif, false, cx);
             }
@@ -810,6 +1014,7 @@ impl ChatView {
             }
             AcpEvent::TurnFinished { stop_reason } => {
                 self.acp.cancel_cleanup_task = None;
+                self.acp.pending_concurrent_prompt = None;
                 let prev_turn = self.model.active_streaming_turn_id();
                 let is_cancelled = stop_reason.eq_ignore_ascii_case("cancelled");
                 let notify_on_idle = !is_cancelled;
@@ -818,6 +1023,40 @@ impl ChatView {
                 self.apply_ops(ops);
                 self.start_aura_fade_if_needed(prev_turn, cx);
                 self.finalize_turn_diff_with_attention(prev_turn, drain_queue, notify_on_idle, cx);
+                self.sync_input_placeholder(cx);
+            }
+            AcpEvent::ConcurrentPromptRejected { message } => {
+                if self.acp.awaiting_attach_replay || self.acp.pending_replay_clear {
+                    return false;
+                }
+                let pending = self.acp.pending_concurrent_prompt.take();
+                let mut re_enqueued = false;
+                if let Some(pending) = pending
+                    && let Some(user_turn_id) = pending.user_turn_id
+                {
+                    let (rolled_back, ops) = self.model.rollback_rejected_concurrent_turn(
+                        user_turn_id,
+                        pending.agent_turn_id,
+                        pending.prev_turn_id,
+                        pending.prev_cursors,
+                    );
+                    if rolled_back {
+                        self.acp.active_prompt_task = None;
+                        self.turn_diff.generation = self.turn_diff.generation.wrapping_add(1);
+                        self.turn_diff.active_snapshot = pending.prev_turn_diff_snapshot;
+                        self.turn_diff.saw_fs_change_in_turn = pending.prev_saw_fs_change;
+                        self.turn_diff.live_in_flight = false;
+                        self.turn_diff.live_pending = false;
+                        self.apply_ops(ops);
+                        self.enqueue_parts_at_front(pending.parts, cx);
+                        re_enqueued = true;
+                    }
+                }
+                if re_enqueued {
+                    self.show_toast("Agent is busy — kept in queue", cx);
+                } else {
+                    self.show_toast(format!("Agent is busy: {message}"), cx);
+                }
                 self.sync_input_placeholder(cx);
             }
             AcpEvent::StreamingChanged(streaming) => {
@@ -829,7 +1068,7 @@ impl ChatView {
             }
             AcpEvent::SeqUpdated(seq) => {
                 self.acp.last_seq = self.acp.last_seq.max(seq);
-                return;
+                return false;
             }
             AcpEvent::Reconnecting { attempt } => {
                 self.acp.reconnecting_attempt = Some(attempt);
@@ -849,12 +1088,12 @@ impl ChatView {
                     auth.error = Some(err);
                     self.model.status_text = "Authentication error".to_string();
                     self.sync_input_placeholder(cx);
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 let prev_turn = self.model.active_streaming_turn_id();
                 self.acp.is_connecting = false;
                 self.acp.active_prompt_task = None;
+                self.acp.pending_concurrent_prompt = None;
                 self.acp.cancel_cleanup_task = None;
                 if was_resuming_saved {
                     self.acp.disconnect_error = Some(err);
@@ -902,10 +1141,10 @@ impl ChatView {
                         self.model.status_text = "Disconnected".to_string();
                     }
                     self.sync_input_placeholder(cx);
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 self.acp.active_prompt_task = None;
+                self.acp.pending_concurrent_prompt = None;
                 self.acp.cancel_cleanup_task = None;
                 let prev_turn = self.model.active_streaming_turn_id();
                 let ops = self.model.finish_acp_turn("Disconnected");
@@ -922,7 +1161,7 @@ impl ChatView {
                 }
             }
         }
-        cx.notify();
+        true
     }
 
     pub fn cancel_turn(&mut self, cx: &mut Context<Self>) {
@@ -942,6 +1181,7 @@ impl ChatView {
         #[cfg(not(debug_assertions))]
         let was_mock = false;
         self.acp.active_prompt_task.take();
+        self.acp.pending_concurrent_prompt = None;
         self.acp.cancel_cleanup_task = None;
         let was_streaming = self.model.is_streaming;
         let mut cleared_loading = false;
@@ -990,6 +1230,7 @@ impl ChatView {
             self.acp.mock_stream_task = None;
         }
         self.acp.active_prompt_task = None;
+        self.acp.pending_concurrent_prompt = None;
         self.acp.cancel_cleanup_task = None;
         self.turn_diff.reset();
         self.queue.pending_permission = None;
@@ -1029,6 +1270,46 @@ impl ChatView {
     }
 }
 
+pub(super) fn try_coalesce_text_notification(
+    target: &mut agent_client_protocol::v1::schema::SessionNotification,
+    next: &agent_client_protocol::v1::schema::SessionNotification,
+) -> bool {
+    use agent_client_protocol::v1::schema::ContentBlock;
+
+    if target.session_id != next.session_id {
+        return false;
+    }
+    let ((
+        SessionUpdate::AgentMessageChunk(dst_chunk),
+        SessionUpdate::AgentMessageChunk(src_chunk),
+    )
+    | (
+        SessionUpdate::AgentThoughtChunk(dst_chunk),
+        SessionUpdate::AgentThoughtChunk(src_chunk),
+    )) = (&mut target.update, &next.update)
+    else {
+        return false;
+    };
+    if dst_chunk.message_id != src_chunk.message_id {
+        return false;
+    }
+    let (ContentBlock::Text(dst_text), ContentBlock::Text(src_text)) =
+        (&mut dst_chunk.content, &src_chunk.content)
+    else {
+        return false;
+    };
+    if dst_text.annotations.is_some()
+        || src_text.annotations.is_some()
+        || dst_text.meta.is_some()
+        || src_text.meta.is_some()
+        || !dst_text.text.chars().any(|c| !c.is_whitespace())
+    {
+        return false;
+    }
+    dst_text.text.push_str(&src_text.text);
+    true
+}
+
 pub(super) fn is_streaming_session_update(update: &SessionUpdate) -> bool {
     match update {
         SessionUpdate::AgentMessageChunk(_)
@@ -1050,5 +1331,228 @@ pub(super) fn is_streaming_session_update(update: &SessionUpdate) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, MessageId, SessionId, SessionNotification, SessionUpdate,
+        TextContent,
+    };
+    use gpui::TestAppContext;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    fn make_text_chunk(sid: &str, msg_id: Option<&str>, text: &str) -> SessionNotification {
+        let mut chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+        if let Some(id) = msg_id {
+            chunk = chunk.message_id(MessageId::new(id));
+        }
+        SessionNotification::new(SessionId::new(sid), SessionUpdate::AgentMessageChunk(chunk))
+    }
+
+    #[test]
+    fn coalesces_compatible_text_chunks_and_respects_boundaries() {
+        let mut base = make_text_chunk("s1", Some("m1"), "Hello");
+        assert!(try_coalesce_text_notification(
+            &mut base,
+            &make_text_chunk("s1", Some("m1"), " world")
+        ));
+        assert!(!try_coalesce_text_notification(
+            &mut base,
+            &make_text_chunk("s2", Some("m1"), "!")
+        ));
+        assert!(!try_coalesce_text_notification(
+            &mut base,
+            &make_text_chunk("s1", Some("m2"), "!")
+        ));
+
+        let mut ws_only = make_text_chunk("s1", Some("m1"), "    ");
+        assert!(
+            !try_coalesce_text_notification(
+                &mut ws_only,
+                &make_text_chunk("s1", Some("m1"), "code")
+            ),
+            "must not coalesce into whitespace-only leading chunk"
+        );
+    }
+
+    #[gpui::test]
+    fn batch_coalescing_reduces_notifications_and_matches_per_chunk_output(
+        cx: &mut TestAppContext,
+    ) {
+        let tokens: Vec<String> = (0..60)
+            .map(|i| match i % 10 {
+                0 => "\n\n**Section** ".to_string(),
+                5 => "`code_ident` ".to_string(),
+                _ => format!("word{i} "),
+            })
+            .collect();
+
+        let run = |cx: &mut TestAppContext, use_batch: bool| -> (String, usize, u64) {
+            let notifies = Rc::new(Cell::new(0usize));
+            let notifies_obs = Rc::clone(&notifies);
+            let (view, mut cx) = cx.add_window_view(ChatView::new_empty);
+            let _sub = cx.update(|_, cx| {
+                cx.observe(&view, move |_, _| {
+                    notifies_obs.set(notifies_obs.get() + 1);
+                })
+            });
+
+            let mut events = Vec::with_capacity(tokens.len() * 2);
+            for (i, tok) in tokens.iter().enumerate() {
+                events.push(AcpEvent::SeqUpdated((i + 1) as u64));
+                events.push(AcpEvent::Notification(make_text_chunk(
+                    "s1",
+                    Some("m1"),
+                    tok,
+                )));
+            }
+
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    if use_batch {
+                        let mut iter = events.into_iter();
+                        if let Some(first) = iter.next() {
+                            v.handle_acp_event_batch(first, iter, cx);
+                        }
+                    } else {
+                        for ev in events {
+                            v.handle_acp_event(ev, cx);
+                        }
+                    }
+                });
+            });
+
+            let (joined, seq) = cx.update(|_, cx| {
+                let v = view.read(cx);
+                let text = v
+                    .model
+                    .items
+                    .iter()
+                    .map(|b| b.raw_text().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n---\n");
+                (text, v.acp.last_seq)
+            });
+            (joined, notifies.get(), seq)
+        };
+
+        let (text_single, notifies_single, seq_single) = run(cx, false);
+        let (text_batch, notifies_batch, seq_batch) = run(cx, true);
+        assert_eq!(text_batch, text_single);
+        assert_eq!(seq_batch, seq_single);
+        assert_eq!(notifies_single, 1);
+        assert_eq!(notifies_batch, 1);
+    }
+
+    #[gpui::test]
+    #[ignore = "benchmark comparing per-chunk vs coalesced batch processing"]
+    fn bench_acp_batch_coalescing(cx: &mut TestAppContext) {
+        let make_prose_burst = |n: usize| -> Vec<AcpEvent> {
+            let mut out = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let tok = match i % 12 {
+                    0 => "Here is a **streaming** ".to_string(),
+                    6 => "`inline_code` and [link](https://example.com) ".to_string(),
+                    11 => "end.\n\n".to_string(),
+                    _ => format!("token{i} "),
+                };
+                out.push(AcpEvent::SeqUpdated((i + 1) as u64));
+                out.push(AcpEvent::Notification(make_text_chunk(
+                    "s1",
+                    Some("m1"),
+                    &tok,
+                )));
+            }
+            out
+        };
+
+        for burst_size in [10usize, 30, 100] {
+            let rounds = 40usize;
+            for (label, use_batch) in [("single", false), ("batch ", true)] {
+                let (view, mut cx) = cx.add_window_view(ChatView::new_empty);
+                let mut total_process = std::time::Duration::ZERO;
+                let mut total_draw = std::time::Duration::ZERO;
+
+                for _ in 0..rounds {
+                    let events = make_prose_burst(burst_size);
+                    let t0 = Instant::now();
+                    cx.update(|_, cx| {
+                        view.update(cx, |v, cx| {
+                            if use_batch {
+                                let mut iter = events.into_iter();
+                                if let Some(first) = iter.next() {
+                                    v.handle_acp_event_batch(first, iter, cx);
+                                }
+                            } else {
+                                for ev in events {
+                                    v.handle_acp_event(ev, cx);
+                                }
+                            }
+                        });
+                    });
+                    total_process += t0.elapsed();
+
+                    let t1 = Instant::now();
+                    cx.update(|window, cx| {
+                        window.draw(cx).clear(cx);
+                    });
+                    total_draw += t1.elapsed();
+                }
+
+                eprintln!(
+                    "prose burst={burst_size:3} {label}: process={:?} ({:.1} us/burst)  draw={:?} ({:.1} us/frame)",
+                    total_process,
+                    total_process.as_secs_f64() * 1e6 / rounds as f64,
+                    total_draw,
+                    total_draw.as_secs_f64() * 1e6 / rounds as f64,
+                );
+            }
+        }
+
+        // Also benchmark streaming a 120-line Rust code block token by token (1 token/frame vs 10 tokens/frame)
+        let code_lines: Vec<String> = std::iter::once("```rust\n".to_string())
+            .chain((0..120).map(|i| {
+                format!("fn compute_step_{i}(input: &[u64]) -> u64 {{ input.iter().sum::<u64>() + {i} }}\n")
+            }))
+            .collect();
+        for lines_per_frame in [1usize, 4, 12] {
+            let (view, mut cx) = cx.add_window_view(ChatView::new_empty);
+            let mut total_process = std::time::Duration::ZERO;
+            let mut total_draw = std::time::Duration::ZERO;
+            let mut frames = 0usize;
+            for chunk in code_lines.chunks(lines_per_frame) {
+                let events: Vec<AcpEvent> = chunk
+                    .iter()
+                    .map(|line| AcpEvent::Notification(make_text_chunk("s1", Some("c1"), line)))
+                    .collect();
+                let t0 = Instant::now();
+                cx.update(|_, cx| {
+                    view.update(cx, |v, cx| {
+                        let mut iter = events.into_iter();
+                        if let Some(first) = iter.next() {
+                            v.handle_acp_event_batch(first, iter, cx);
+                        }
+                    });
+                });
+                total_process += t0.elapsed();
+                let t1 = Instant::now();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+                total_draw += t1.elapsed();
+                frames += 1;
+            }
+            eprintln!(
+                "code 120L ({lines_per_frame:2}L/frame, {frames:3} frames): process={:?}  draw={:?} ({:.1} us/frame)",
+                total_process,
+                total_draw,
+                total_draw.as_secs_f64() * 1e6 / frames as f64,
+            );
+        }
     }
 }

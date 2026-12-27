@@ -1534,6 +1534,26 @@ impl EditSnapshotSlot {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct StreamingCursorSnapshot {
+    pub(super) active_msg_key: Option<String>,
+    pub(super) active_msg_start_idx: Option<usize>,
+    pub(super) active_msg_len: usize,
+    pub(super) active_markdown_buf: String,
+    pub(super) active_tail_is_open_code: bool,
+    pub(super) active_code_had_trailing_nl: bool,
+    pub(super) active_thought_id: Option<String>,
+    pub(super) active_thought_msg_key: Option<String>,
+    pub(super) active_thought_buf: String,
+    pub(super) active_thought_title_locked: bool,
+    pub(super) active_thought_group_id: Option<i32>,
+    pub(super) active_plan_idx: Option<usize>,
+    pub(super) active_group_id: Option<i32>,
+    pub(super) active_group_header_idx: Option<usize>,
+    pub(super) active_group_started_at: Option<std::time::Instant>,
+    pub(super) active_group_counts: Vec<(String, usize)>,
+}
+
 #[derive(Debug)]
 pub struct ChatSessionModel {
     pub items: Vec<ChatBlockItem>,

@@ -14,7 +14,7 @@ use crate::chat_list::ChatListItemMetrics;
 use crate::chat_search::ChatSearchResults;
 use crate::chat_view::{ChatView, StickyAvatarState};
 use crate::model::{AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ToolStatus};
-use crate::selection::{RenderedTextBlock, ResolvedSelection};
+use crate::selection::{ActiveCaret, RenderedTextBlock, ResolvedSelection};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -488,7 +488,10 @@ fn row_selection_key(
     idx: usize,
 ) -> Option<RowSelectionKey> {
     let sel = resolved_sel?;
-    if idx < sel.start_ix || idx > sel.end_ix {
+    if (sel.start_ix == sel.end_ix && sel.start_offset == sel.end_offset)
+        || idx < sel.start_ix
+        || idx > sel.end_ix
+    {
         return None;
     }
     Some(RowSelectionKey {
@@ -507,31 +510,58 @@ fn row_selection_key(
     })
 }
 
+const ROW_FLAG_PREV_THEMATIC_BREAK: u16 = 1 << 0;
+const ROW_FLAG_ALLOW_INLINE_AVATAR: u16 = 1 << 1;
+const ROW_FLAG_HIDE_INLINE_AVATAR: u16 = 1 << 2;
+const ROW_FLAG_NEXT_SAME_TURN: u16 = 1 << 3;
+const ROW_FLAG_NEXT_IS_TOOL: u16 = 1 << 4;
+const ROW_FLAG_FOLLOWED_BY_PERMISSION: u16 = 1 << 5;
+const ROW_FLAG_HAS_TURN_DIFF_BACKEND: u16 = 1 << 6;
+const ROW_FLAG_HAS_USER_CHECKPOINT: u16 = 1 << 7;
+const ROW_FLAG_IS_LIVE_STREAMING: u16 = 1 << 8;
+const ROW_FLAG_IS_REVERTING: u16 = 1 << 9;
+const ROW_FLAG_ALLOW_INCOMPLETE_LINKS: u16 = 1 << 10;
+const ROW_FLAG_HOVERED_REVIEW: u16 = 1 << 11;
+
+const ROW_LAYOUT_FLAGS_MASK: u16 = ROW_FLAG_PREV_THEMATIC_BREAK
+    | ROW_FLAG_NEXT_SAME_TURN
+    | ROW_FLAG_NEXT_IS_TOOL
+    | ROW_FLAG_FOLLOWED_BY_PERMISSION
+    | ROW_FLAG_HAS_TURN_DIFF_BACKEND
+    | ROW_FLAG_HAS_USER_CHECKPOINT
+    | ROW_FLAG_IS_REVERTING
+    | ROW_FLAG_ALLOW_INCOMPLETE_LINKS;
+
+const NO_INTERACTIVE_CARET: u32 = u32::MAX;
+
+#[inline]
+fn row_interactive_caret_offset(active_caret: Option<ActiveCaret>, idx: usize) -> u32 {
+    active_caret
+        .filter(|caret| caret.item_idx == idx)
+        .map_or(NO_INTERACTIVE_CARET, |caret| {
+            caret.offset.min((NO_INTERACTIVE_CARET - 1) as usize) as u32
+        })
+}
+
 /// Captures every non-geometric dependency of a row's rendered subtree.
 /// Width, height, and origin are checked by GPUI's `ViewElementCacheKey::bounds`.
+/// Fields are ordered by descending alignment and boolean flags are bit-packed
+/// to minimize padding and speed up per-frame equality checks in `RowSlotMap`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CachedRowContentKey {
     idx: usize,
     style_epoch: u64,
-    avatar_size_bits: u32,
     avatar_ptr: usize,
     item_fp: u64,
-    prev_is_thematic_break: bool,
-    allow_inline_avatar: bool,
-    hide_inline_avatar: bool,
-    next_is_same_turn: bool,
-    next_is_tool: bool,
-    followed_by_permission: bool,
-    has_turn_diff_backend: bool,
-    has_user_checkpoint: bool,
-    is_live_streaming: bool,
-    is_reverting: bool,
-    allow_incomplete_links: bool,
-    selection: Option<RowSelectionKey>,
     search_fp: u64,
-    hovered_review: bool,
+    selection: Option<RowSelectionKey>,
+    avatar_size_bits: u32,
+    interactive_caret_offset: u32,
+    flags: u16,
     edited_files_width_bucket: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<CachedRowContentKey>() <= 80);
 
 impl CachedRowContentKey {
     fn affects_layout(&self, other: &Self) -> bool {
@@ -539,14 +569,7 @@ impl CachedRowContentKey {
             || self.style_epoch != other.style_epoch
             || self.avatar_size_bits != other.avatar_size_bits
             || self.item_fp != other.item_fp
-            || self.prev_is_thematic_break != other.prev_is_thematic_break
-            || self.next_is_same_turn != other.next_is_same_turn
-            || self.next_is_tool != other.next_is_tool
-            || self.followed_by_permission != other.followed_by_permission
-            || self.has_turn_diff_backend != other.has_turn_diff_backend
-            || self.has_user_checkpoint != other.has_user_checkpoint
-            || self.is_reverting != other.is_reverting
-            || self.allow_incomplete_links != other.allow_incomplete_links
+            || ((self.flags ^ other.flags) & ROW_LAYOUT_FLAGS_MASK) != 0
             || self.edited_files_width_bucket != other.edited_files_width_bucket
     }
 }
@@ -557,6 +580,7 @@ struct CachedRowSnapshot {
     item_id: u64,
     sticky: StickyAvatarState,
     resolved_sel: Option<ResolvedSelection>,
+    active_caret: Option<ActiveCaret>,
     allow_inline_avatar: bool,
     local_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
     #[cfg(test)]
@@ -721,6 +745,7 @@ impl Render for CachedChatRowView {
                 item,
                 &snap.sticky,
                 snap.resolved_sel,
+                snap.active_caret,
                 snap.allow_inline_avatar,
                 &snap.local_texts,
                 chat_cx,
@@ -924,6 +949,7 @@ impl ChatView {
         item: &ChatBlockItem,
         sticky: &StickyAvatarState,
         resolved_sel: Option<ResolvedSelection>,
+        active_caret: Option<ActiveCaret>,
         has_live_inline_aura: bool,
         aura_state: AuraState,
         cx: &mut Context<Self>,
@@ -934,13 +960,14 @@ impl ChatView {
                 item,
                 sticky,
                 resolved_sel,
+                active_caret,
                 false,
                 &self.selection_state.rendered_texts,
                 cx,
             );
             self.wrap_row_with_live_aura(idx, item, aura_state, body, cx)
         } else {
-            self.render_row(idx, item, sticky, resolved_sel, cx)
+            self.render_row(idx, item, sticky, resolved_sel, active_caret, cx)
         }
     }
 
@@ -949,6 +976,7 @@ impl ChatView {
         metrics: ChatListItemMetrics,
         sticky: &StickyAvatarState,
         resolved_sel: Option<ResolvedSelection>,
+        active_caret: Option<ActiveCaret>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -982,6 +1010,7 @@ impl ChatView {
                 item,
                 sticky,
                 resolved_sel,
+                active_caret,
                 has_live_inline_aura,
                 aura_state,
                 cx,
@@ -994,6 +1023,7 @@ impl ChatView {
                 item,
                 sticky,
                 resolved_sel,
+                active_caret,
                 has_live_inline_aura,
                 aura_state,
                 cx,
@@ -1047,26 +1077,53 @@ impl ChatView {
         } else {
             0
         };
+        let mut flags = 0u16;
+        if prev_is_thematic_break {
+            flags |= ROW_FLAG_PREV_THEMATIC_BREAK;
+        }
+        if allow_inline_avatar {
+            flags |= ROW_FLAG_ALLOW_INLINE_AVATAR;
+        }
+        if hide_inline_avatar {
+            flags |= ROW_FLAG_HIDE_INLINE_AVATAR;
+        }
+        if next_is_same_turn {
+            flags |= ROW_FLAG_NEXT_SAME_TURN;
+        }
+        if next_is_tool {
+            flags |= ROW_FLAG_NEXT_IS_TOOL;
+        }
+        if followed_by_permission {
+            flags |= ROW_FLAG_FOLLOWED_BY_PERMISSION;
+        }
+        if has_turn_diff_backend {
+            flags |= ROW_FLAG_HAS_TURN_DIFF_BACKEND;
+        }
+        if has_user_checkpoint {
+            flags |= ROW_FLAG_HAS_USER_CHECKPOINT;
+        }
+        if active_turn == Some(item.turn_id) {
+            flags |= ROW_FLAG_IS_LIVE_STREAMING;
+        }
+        if self.turn_diff.reverting_item_ids.contains(&item.id) {
+            flags |= ROW_FLAG_IS_REVERTING;
+        }
+        if self.model.is_streaming && idx + 1 == self.model.items.len() {
+            flags |= ROW_FLAG_ALLOW_INCOMPLETE_LINKS;
+        }
+        if self.render_cache.hovered_review_item.get() == Some(item.id) {
+            flags |= ROW_FLAG_HOVERED_REVIEW;
+        }
         let new_key = CachedRowContentKey {
             idx,
             style_epoch: self.render_cache.row_cache.style_epoch.get(),
-            avatar_size_bits: self.effective_avatar_size().to_bits(),
             avatar_ptr,
             item_fp: item_render_fingerprint(item),
-            prev_is_thematic_break,
-            allow_inline_avatar,
-            hide_inline_avatar,
-            next_is_same_turn,
-            next_is_tool,
-            followed_by_permission,
-            has_turn_diff_backend,
-            has_user_checkpoint,
-            is_live_streaming: active_turn == Some(item.turn_id),
-            is_reverting: self.turn_diff.reverting_item_ids.contains(&item.id),
-            allow_incomplete_links: self.model.is_streaming && idx + 1 == self.model.items.len(),
-            selection: row_selection_key(resolved_sel, idx),
             search_fp,
-            hovered_review: self.render_cache.hovered_review_item.get() == Some(item.id),
+            selection: row_selection_key(resolved_sel, idx),
+            avatar_size_bits: self.effective_avatar_size().to_bits(),
+            interactive_caret_offset: row_interactive_caret_offset(active_caret, idx),
+            flags,
             edited_files_width_bucket,
         };
 
@@ -1087,6 +1144,7 @@ impl ChatView {
                 item,
                 sticky,
                 resolved_sel,
+                active_caret,
                 has_live_inline_aura,
                 aura_state,
                 cx,
@@ -1113,6 +1171,7 @@ impl ChatView {
                 item,
                 sticky,
                 resolved_sel,
+                active_caret,
                 has_live_inline_aura,
                 aura_state,
                 cx,
@@ -1130,6 +1189,7 @@ impl ChatView {
                 item_id,
                 sticky: sticky.clone(),
                 resolved_sel,
+                active_caret,
                 allow_inline_avatar,
                 local_texts: Rc::clone(&local_texts),
                 #[cfg(test)]

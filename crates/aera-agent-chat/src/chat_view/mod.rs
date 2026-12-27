@@ -56,8 +56,8 @@ use crate::quote::{
     format_terminal_quote_prompt, terminal_source_label,
 };
 use crate::selection::{
-    ChatSelection, HighlightRun, RenderedTextBlock, ShapedTextCache, SharedHighlights, SharedLinks,
-    clamp_char_boundary, plain_text_for_item,
+    ActiveCaret, ChatSelection, HighlightRun, RenderedTextBlock, ShapedTextCache, SharedHighlights,
+    SharedLinks, TextAnchor, clamp_char_boundary, plain_text_for_item,
 };
 use crate::text_input::{
     Down, Newline, OpenImageRequested, PromptInput, PromptPart, Submit, SubmitPrompt, Up,
@@ -65,27 +65,145 @@ use crate::text_input::{
 use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme, SEARCH_ICON_SVG};
 use crate::turn_diff::{EditedFilesSummary, TurnCheckpoint, TurnDiffBackend, TurnDiffSnapshot};
 pub(crate) use tracking::{
-    PostListSync, PrepaintReset, QuoteBoundsRegistry, TrackQuoteBounds, TrackRowBounds,
+    ChatCaretOverlay, MarkComposerMounted, OffscreenComposerBridge, PostListSync, PrepaintReset,
+    QuoteBoundsRegistry, TrackQuoteBounds, TrackRowBounds,
 };
 
 actions!(
     chat_view,
-    [CopySelection, ClearSelection, Find, FindNext, FindPrev]
+    [
+        CopySelection,
+        ClearSelection,
+        SelectAll,
+        MoveLeft,
+        MoveRight,
+        MoveUp,
+        MoveDown,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        MoveToPrevWord,
+        MoveToNextWord,
+        SelectToPrevWord,
+        SelectToNextWord,
+        MoveToLineStart,
+        MoveToLineEnd,
+        SelectToLineStart,
+        SelectToLineEnd,
+        MoveToDocStart,
+        MoveToDocEnd,
+        SelectToDocStart,
+        SelectToDocEnd,
+        PageUp,
+        PageDown,
+        SelectPageUp,
+        SelectPageDown,
+        MoveToPrevTurn,
+        MoveToNextTurn,
+        QuoteSelection,
+        ActivateFocused,
+        ActivateFocusedSecondary,
+        RevertEditedFiles,
+        OpenConfigMenu,
+        OpenCheckpointMenu,
+        Find,
+        FindNext,
+        FindPrev,
+    ]
 );
 
 pub fn bind_chat_keys(cx: &mut App) {
     cx.bind_keys([
         aera_ui::key_binding(cx, "escape", ClearSelection, Some("ChatView")),
+        aera_ui::key_binding(cx, "enter", QuoteSelection, Some("ChatView")),
+        aera_ui::key_binding(cx, "secondary-enter", ActivateFocused, Some("ChatView")),
+        aera_ui::key_binding(
+            cx,
+            "secondary-shift-enter",
+            ActivateFocusedSecondary,
+            Some("ChatView"),
+        ),
+        gpui::KeyBinding::new("shift-enter", ActivateFocusedSecondary, Some("ChatView")),
+        aera_ui::key_binding(cx, "secondary-z", RevertEditedFiles, Some("ChatView")),
+        aera_ui::key_binding(
+            cx,
+            "secondary-backspace",
+            RevertEditedFiles,
+            Some("ChatView"),
+        ),
+        aera_ui::key_binding(cx, "secondary-.", OpenConfigMenu, Some("ChatView")),
+        aera_ui::key_binding(cx, "secondary-shift-m", OpenConfigMenu, Some("ChatView")),
+        aera_ui::key_binding(
+            cx,
+            "secondary-shift-k",
+            OpenCheckpointMenu,
+            Some("ChatView"),
+        ),
+        gpui::KeyBinding::new("alt-enter", OpenCheckpointMenu, Some("ChatView")),
         aera_ui::key_binding(cx, "secondary-c", CopySelection, Some("ChatView")),
+        aera_ui::key_binding(cx, "secondary-a", SelectAll, Some("ChatView")),
         aera_ui::key_binding(cx, "secondary-f", Find, Some("ChatView")),
         aera_ui::key_binding(cx, "secondary-g", FindNext, Some("ChatView")),
         aera_ui::key_binding(cx, "secondary-shift-g", FindPrev, Some("ChatView")),
+        gpui::KeyBinding::new("left", MoveLeft, Some("ChatView")),
+        gpui::KeyBinding::new("right", MoveRight, Some("ChatView")),
+        gpui::KeyBinding::new("up", MoveUp, Some("ChatView")),
+        gpui::KeyBinding::new("down", MoveDown, Some("ChatView")),
+        gpui::KeyBinding::new("shift-left", SelectLeft, Some("ChatView")),
+        gpui::KeyBinding::new("shift-right", SelectRight, Some("ChatView")),
+        gpui::KeyBinding::new("shift-up", SelectUp, Some("ChatView")),
+        gpui::KeyBinding::new("shift-down", SelectDown, Some("ChatView")),
+        gpui::KeyBinding::new("home", MoveToLineStart, Some("ChatView")),
+        gpui::KeyBinding::new("end", MoveToLineEnd, Some("ChatView")),
+        gpui::KeyBinding::new("shift-home", SelectToLineStart, Some("ChatView")),
+        gpui::KeyBinding::new("shift-end", SelectToLineEnd, Some("ChatView")),
+        gpui::KeyBinding::new("pageup", PageUp, Some("ChatView")),
+        gpui::KeyBinding::new("pagedown", PageDown, Some("ChatView")),
+        gpui::KeyBinding::new("shift-pageup", SelectPageUp, Some("ChatView")),
+        gpui::KeyBinding::new("shift-pagedown", SelectPageDown, Some("ChatView")),
+        gpui::KeyBinding::new("alt-up", MoveToPrevTurn, Some("ChatView")),
+        gpui::KeyBinding::new("alt-down", MoveToNextTurn, Some("ChatView")),
+    ]);
+
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        gpui::KeyBinding::new("cmd-alt-up", MoveToPrevTurn, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-alt-down", MoveToNextTurn, Some("ChatView")),
+        gpui::KeyBinding::new("alt-left", MoveToPrevWord, Some("ChatView")),
+        gpui::KeyBinding::new("alt-right", MoveToNextWord, Some("ChatView")),
+        gpui::KeyBinding::new("alt-shift-left", SelectToPrevWord, Some("ChatView")),
+        gpui::KeyBinding::new("alt-shift-right", SelectToNextWord, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-left", MoveToLineStart, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-right", MoveToLineEnd, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-shift-left", SelectToLineStart, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-shift-right", SelectToLineEnd, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-up", MoveToDocStart, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-down", MoveToDocEnd, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-shift-up", SelectToDocStart, Some("ChatView")),
+        gpui::KeyBinding::new("cmd-shift-down", SelectToDocEnd, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-a", MoveToLineStart, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-e", MoveToLineEnd, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-b", MoveLeft, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-f", MoveRight, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-p", MoveUp, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-n", MoveDown, Some("ChatView")),
     ]);
 
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
+        gpui::KeyBinding::new("ctrl-alt-up", MoveToPrevTurn, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-alt-down", MoveToNextTurn, Some("ChatView")),
         aera_ui::key_binding(cx, "f3", FindNext, Some("ChatView")),
         aera_ui::key_binding(cx, "shift-f3", FindPrev, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-left", MoveToPrevWord, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-right", MoveToNextWord, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-shift-left", SelectToPrevWord, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-shift-right", SelectToNextWord, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-home", MoveToDocStart, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-end", MoveToDocEnd, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-shift-home", SelectToDocStart, Some("ChatView")),
+        gpui::KeyBinding::new("ctrl-shift-end", SelectToDocEnd, Some("ChatView")),
     ]);
 }
 
@@ -103,6 +221,8 @@ pub(crate) struct ConfigMenuState {
     pub active_option_id: Option<String>,
     pub scroll_handle: ScrollHandle,
     pub search_open: bool,
+    pub selected_idx: usize,
+    pub previous_focus: Option<FocusHandle>,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +340,8 @@ pub(crate) struct CheckpointMenuState {
     pub turn_id: Option<i32>,
     pub role: AuthorRole,
     pub anchor: Point<Pixels>,
+    pub selected_idx: usize,
+    pub previous_focus: Option<FocusHandle>,
 }
 
 pub type RenderedRowBounds = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
@@ -285,6 +407,9 @@ pub(crate) struct CachedCodeBlock {
     pub(crate) code_lang: String,
     pub(crate) lang_upper: SharedString,
     pub(crate) highlights: SharedHighlights,
+    pub(crate) stable_bytes: usize,
+    pub(crate) stable_runs_len: usize,
+    pub(crate) stable_lexer_state: aera_syntax::LexerState,
 }
 
 pub(crate) struct CachedTableCell {
@@ -504,6 +629,8 @@ pub(crate) struct ChatScrollState {
     pub(crate) pending_focus_handle: Option<FocusHandle>,
     pub(crate) pending_reveal_inline_quote: Option<(u64, u64)>,
     pub(crate) pending_reveal_composer: bool,
+    pub(crate) pending_reveal_caret: Option<(TextAnchor, u8)>,
+    pub(crate) composer_mounted: Rc<Cell<bool>>,
     pub(crate) restore_tail_on_inline_quote_dismiss: bool,
 }
 
@@ -514,6 +641,14 @@ pub(crate) struct ChatSelectionState {
     pub(crate) is_selecting: bool,
     pub(crate) drag_pos: Option<Point<Pixels>>,
     pub(crate) hovered_link: Option<String>,
+    pub(crate) goal_x: Option<Pixels>,
+    pub(crate) caret_visible: bool,
+    pub(crate) caret_activity_epoch: u64,
+    pub(crate) caret_last_blink_epoch: u64,
+    pub(crate) caret_blink_task: Option<gpui::Task<()>>,
+    pub(crate) caret_blink_window: Option<gpui::WindowId>,
+    pub(crate) caret_blink_subs: Vec<Subscription>,
+    pub(crate) caret_in_viewport: Cell<bool>,
     pub(crate) rendered_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
     pub(crate) rendered_row_bounds: RenderedRowBounds,
     pub(crate) rendered_inline_quote_bounds: QuoteBoundsRegistry,
@@ -526,6 +661,10 @@ impl ChatSelectionState {
         self.is_selecting = false;
         self.drag_pos = None;
         self.hovered_link = None;
+        self.goal_x = None;
+        self.caret_blink_task = None;
+        self.caret_visible = true;
+        self.caret_in_viewport.set(false);
     }
 }
 
@@ -553,8 +692,10 @@ pub(crate) struct ChatUiOverlays {
     pub(crate) fading_aura_turn: Option<i32>,
     pub(crate) fading_aura_seq: usize,
     pub(crate) config_menu: Option<ConfigMenuState>,
+    pub(crate) config_menu_focus: FocusHandle,
     pub(crate) config_menu_filter: Entity<aera_ui::TextInput>,
     pub(crate) checkpoint_menu: Option<CheckpointMenuState>,
+    pub(crate) checkpoint_menu_focus: FocusHandle,
     pub(crate) selection_menu: Option<Point<Pixels>>,
     pub(crate) saved_config_options: BTreeMap<String, String>,
 }
@@ -706,6 +847,16 @@ pub(crate) struct AcpAuthState {
     pub(crate) pending_method_id: Option<String>,
 }
 
+pub(crate) struct PendingConcurrentPrompt {
+    pub(crate) parts: Vec<PromptPart>,
+    pub(crate) user_turn_id: Option<i32>,
+    pub(crate) agent_turn_id: i32,
+    pub(crate) prev_turn_id: Option<i32>,
+    pub(crate) prev_cursors: Option<crate::model::StreamingCursorSnapshot>,
+    pub(crate) prev_turn_diff_snapshot: Option<(i32, PathBuf, TurnDiffSnapshot)>,
+    pub(crate) prev_saw_fs_change: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct AcpRuntimeState {
     pub(crate) cmd_tx: Option<async_channel::Sender<AcpCommand>>,
@@ -722,6 +873,7 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) awaiting_attach_replay: bool,
     pub(crate) replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
     pub(crate) active_prompt_task: Option<gpui::Task<()>>,
+    pub(crate) pending_concurrent_prompt: Option<PendingConcurrentPrompt>,
     #[cfg(debug_assertions)]
     pub(crate) mock_stream_task: Option<gpui::Task<()>>,
     pub(crate) cancel_cleanup_seq: u64,
@@ -751,6 +903,8 @@ pub(crate) const MAX_SESSION_NOTICES: usize = 16;
 
 pub(crate) struct ComposerQueueState {
     pub(crate) pending_permission: Option<PendingPermission>,
+    pub(crate) permission_focus_handle: FocusHandle,
+    pub(crate) permission_selected_idx: Option<usize>,
     pub(crate) pending_elicitation: Option<PendingElicitation>,
     pub(crate) session_notices: Vec<crate::model::SessionNoticeEntry>,
     pub(crate) next_notice_id: u64,
@@ -1659,17 +1813,25 @@ impl ChatView {
         });
         let mut last_input_layout_rev = input_state.read(cx).layout_revision();
         let mut last_input_draft_rev = input_state.read(cx).draft_revision();
+        let mut last_input_user_rev = input_state.read(cx).user_input_revision();
         let sub_input = cx.observe(&input_state, move |this, ent, cx| {
             let input = ent.read(cx);
             let layout_rev = input.layout_revision();
             let draft_rev = input.draft_revision();
+            let user_rev = input.user_input_revision();
             let layout_changed = layout_rev != last_input_layout_rev;
             let draft_changed = draft_rev != last_input_draft_rev;
-            if layout_changed || draft_changed {
+            let user_input_changed = user_rev != last_input_user_rev;
+            if layout_changed || draft_changed || user_input_changed {
                 last_input_layout_rev = layout_rev;
                 last_input_draft_rev = draft_rev;
+                last_input_user_rev = user_rev;
                 if layout_changed {
                     this.remeasure_composer_row();
+                }
+                if user_input_changed && !this.is_composer_visible_in_viewport() {
+                    this.scroll_to_end();
+                    this.scroll.pending_reveal_composer = true;
                 }
                 cx.notify();
             }
@@ -1684,6 +1846,7 @@ impl ChatView {
                 if let Some(menu) = &mut this.overlays.config_menu
                     && menu.search_open
                 {
+                    menu.selected_idx = 0;
                     menu.scroll_handle.set_offset(Point::new(px(0.), px(0.)));
                     cx.notify();
                 }
@@ -1692,7 +1855,7 @@ impl ChatView {
         let sub_config_filter_submit = cx.subscribe(
             &config_menu_filter,
             |this, _, _: &aera_ui::SubmitPrompt, cx| {
-                this.select_first_matching_config_option(cx);
+                this.select_highlighted_config_option(cx);
             },
         );
 
@@ -1734,6 +1897,8 @@ impl ChatView {
                 pending_focus_handle: None,
                 pending_reveal_inline_quote: None,
                 pending_reveal_composer: false,
+                pending_reveal_caret: None,
+                composer_mounted: Rc::new(Cell::new(false)),
                 restore_tail_on_inline_quote_dismiss: false,
             },
             selection_state: ChatSelectionState {
@@ -1743,6 +1908,14 @@ impl ChatView {
                 is_selecting: false,
                 drag_pos: None,
                 hovered_link: None,
+                goal_x: None,
+                caret_visible: true,
+                caret_activity_epoch: 0,
+                caret_last_blink_epoch: 0,
+                caret_blink_task: None,
+                caret_blink_window: None,
+                caret_blink_subs: Vec::new(),
+                caret_in_viewport: Cell::new(false),
                 rendered_texts: Rc::new(RefCell::new(Vec::new())),
                 rendered_row_bounds: Rc::new(RefCell::new(Vec::new())),
                 rendered_inline_quote_bounds: Rc::new(RefCell::new(Vec::new())),
@@ -1770,8 +1943,10 @@ impl ChatView {
                 fading_aura_turn: None,
                 fading_aura_seq: 0,
                 config_menu: None,
+                config_menu_focus: cx.focus_handle(),
                 config_menu_filter,
                 checkpoint_menu: None,
+                checkpoint_menu_focus: cx.focus_handle(),
                 selection_menu: None,
                 saved_config_options: BTreeMap::new(),
             },
@@ -1828,6 +2003,8 @@ impl ChatView {
             acp: init.acp,
             queue: ComposerQueueState {
                 pending_permission: None,
+                permission_focus_handle: cx.focus_handle(),
+                permission_selected_idx: None,
                 pending_elicitation: None,
                 session_notices: Vec::new(),
                 next_notice_id: 1,
@@ -1880,6 +2057,16 @@ impl ChatView {
                 .find(|(row_ix, _)| *row_ix == ix)
                 .map(|(_, bounds)| *bounds)
         })
+    }
+
+    pub(crate) fn is_composer_visible_in_viewport(&self) -> bool {
+        let vp = self.list_state.viewport_bounds();
+        if vp.size.height <= px(1.) {
+            return true;
+        }
+        let composer_ix = self.model.items.len();
+        self.row_bounds(composer_ix)
+            .is_some_and(|r| r.bottom() > vp.top() + px(1.) && r.top() < vp.bottom() - px(1.))
     }
 }
 
@@ -1946,9 +2133,11 @@ impl Render for ChatView {
         }
         let sticky = self.compute_sticky_avatar();
         let scrolled_up = !self.is_at_bottom();
+        self.ensure_caret_blink_subscriptions(window, cx);
         self.sync_mermaid_state_on_render();
+        let chat_focused = self.focus_handle.is_focused(window);
         if self.overlays.selection_menu.is_some()
-            && (!self.focus_handle.is_focused(window) || !self.has_non_empty_selection())
+            && (!chat_focused || !self.has_non_empty_selection())
         {
             self.overlays.selection_menu = None;
         }
@@ -1960,6 +2149,37 @@ impl Render for ChatView {
             self.selection_state.resolved_index_hint.set(Some(hint));
             Some(resolved)
         });
+        let active_caret = if chat_focused {
+            resolved_sel.map(|sel| ActiveCaret {
+                item_idx: sel.caret_ix,
+                offset: sel.caret_offset,
+            })
+        } else {
+            None
+        };
+        let caret_on_interactive = active_caret.is_some_and(|c| {
+            self.model
+                .items
+                .get(c.item_idx)
+                .is_some_and(|item| self.is_interactive_block_nav_item(item))
+        });
+        let interactive_caret = caret_on_interactive.then_some(active_caret).flatten();
+        let text_caret_overlay = (!caret_on_interactive && self.selection_state.caret_visible)
+            .then(|| {
+                active_caret
+                    .zip(self.selection_state.selection)
+                    .map(|(c, sel)| {
+                        ChatCaretOverlay::new(
+                            self.selection_state.rendered_texts.clone(),
+                            self.selection_state.rendered_row_bounds.clone(),
+                            self.list_state.clone(),
+                            c.item_idx,
+                            sel.focus,
+                            self.theme.accent,
+                        )
+                    })
+            })
+            .flatten();
         self.scroll.last_render_sticky = sticky.clone();
         self.scroll.last_render_scrolled_up = scrolled_up;
 
@@ -1972,6 +2192,7 @@ impl Render for ChatView {
                         metrics,
                         &sticky_for_list,
                         resolved_sel,
+                        interactive_caret,
                         window,
                         cx,
                     )
@@ -2072,6 +2293,7 @@ impl Render for ChatView {
                         self.selection_state.rendered_texts.clone(),
                         self.selection_state.rendered_row_bounds.clone(),
                         self.selection_state.rendered_inline_quote_bounds.clone(),
+                        self.scroll.composer_mounted.clone(),
                         move |ev, window, cx| {
                             let _ = weak_move.update(cx, |this, cx| {
                                 this.handle_global_mouse_move(ev, window, cx);
@@ -2090,13 +2312,24 @@ impl Render for ChatView {
                     )
                 })
                 .child(chat_list)
+                .when_some(text_caret_overlay, gpui::ParentElement::child)
+                .when(
+                    !self.is_subagent() && self.input_state.focus_handle(cx).is_focused(window),
+                    |d| {
+                        d.child(OffscreenComposerBridge::new(
+                            self.scroll.composer_mounted.clone(),
+                            self.input_state.clone(),
+                        ))
+                    },
+                )
                 .child({
                     let weak_sync = cx.weak_entity();
                     let weak_down = cx.weak_entity();
                     let weak_tool_up = cx.weak_entity();
                     PostListSync::new(
-                        move |_, cx| {
-                            let _ = weak_sync.update(cx, ChatView::sync_after_list_prepaint);
+                        move |window, cx| {
+                            let _ = weak_sync
+                                .update(cx, |this, cx| this.sync_after_list_prepaint(window, cx));
                         },
                         move |ev, window, cx| {
                             let _ = weak_down.update(cx, |this, cx| {
@@ -2246,6 +2479,39 @@ impl Render for ChatView {
                 .track_focus(&self.focus_handle)
                 .on_action(cx.listener(Self::copy_selection))
                 .on_action(cx.listener(Self::clear_selection))
+                .on_action(cx.listener(Self::select_all))
+                .on_action(cx.listener(Self::move_left))
+                .on_action(cx.listener(Self::move_right))
+                .on_action(cx.listener(Self::move_up))
+                .on_action(cx.listener(Self::move_down))
+                .on_action(cx.listener(Self::select_left))
+                .on_action(cx.listener(Self::select_right))
+                .on_action(cx.listener(Self::select_up))
+                .on_action(cx.listener(Self::select_down))
+                .on_action(cx.listener(Self::move_to_prev_word))
+                .on_action(cx.listener(Self::move_to_next_word))
+                .on_action(cx.listener(Self::select_to_prev_word))
+                .on_action(cx.listener(Self::select_to_next_word))
+                .on_action(cx.listener(Self::move_to_line_start))
+                .on_action(cx.listener(Self::move_to_line_end))
+                .on_action(cx.listener(Self::select_to_line_start))
+                .on_action(cx.listener(Self::select_to_line_end))
+                .on_action(cx.listener(Self::move_to_doc_start))
+                .on_action(cx.listener(Self::move_to_doc_end))
+                .on_action(cx.listener(Self::select_to_doc_start))
+                .on_action(cx.listener(Self::select_to_doc_end))
+                .on_action(cx.listener(Self::page_up))
+                .on_action(cx.listener(Self::page_down))
+                .on_action(cx.listener(Self::select_page_up))
+                .on_action(cx.listener(Self::select_page_down))
+                .on_action(cx.listener(Self::move_to_prev_turn))
+                .on_action(cx.listener(Self::move_to_next_turn))
+                .on_action(cx.listener(Self::quote_selection))
+                .on_action(cx.listener(Self::activate_focused))
+                .on_action(cx.listener(Self::activate_focused_secondary))
+                .on_action(cx.listener(Self::revert_edited_files_action))
+                .on_action(cx.listener(Self::open_config_menu_action))
+                .on_action(cx.listener(Self::open_checkpoint_menu_action))
                 .on_action(cx.listener(Self::find))
                 .on_action(cx.listener(Self::find_next))
                 .on_action(cx.listener(Self::find_prev))

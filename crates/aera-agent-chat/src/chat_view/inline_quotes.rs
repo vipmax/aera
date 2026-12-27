@@ -362,6 +362,7 @@ impl ChatView {
             || self.overlays.config_menu.is_some()
             || self.overlays.checkpoint_menu.is_some()
             || self.overlays.selection_menu.is_some()
+            || self.overlays.image_viewer.is_some()
             || self.avatars.popover.is_some()
         {
             return;
@@ -370,16 +371,81 @@ impl ChatView {
         if mods.platform || mods.control || mods.function {
             return;
         }
+        if !mods.alt && ev.keystroke.key == "tab" {
+            if self.step_edited_files_focus_tab(!mods.shift, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if !self.queue.inline_quote_drafts.is_empty() {
+                let ordered_ids: Vec<u64> = self
+                    .ordered_inline_quote_drafts()
+                    .into_iter()
+                    .map(|d| d.id)
+                    .collect();
+                if let Some(&target_id) = if mods.shift {
+                    ordered_ids.last()
+                } else {
+                    ordered_ids.first()
+                } {
+                    self.jump_to_inline_quote_origin(target_id, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            if self.queue.pending_permission.is_some()
+                && self.focus_composer_stack_stop(
+                    crate::chat_selection::ComposerStackStop::Permission,
+                    true,
+                    None,
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+                return;
+            }
+        }
         let Some(ch) = ev.keystroke.key_char.as_deref() else {
             return;
         };
+        if ch == " "
+            && let Some(sel) = self
+                .selection_state
+                .selection
+                .filter(ChatSelection::is_empty)
+            && self.activate_interactive_at_anchor(sel.focus, true, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if ch.eq_ignore_ascii_case("u")
+            && !mods.alt
+            && self
+                .selection_state
+                .selection
+                .as_ref()
+                .is_some_and(ChatSelection::is_empty)
+            && self.try_revert_focused_edited_files(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if ch.is_empty() || ch.chars().any(char::is_control) || ch.trim().is_empty() {
             return;
         }
-        let Some(sel) = self.selection_state.selection.filter(|s| !s.is_empty()) else {
-            return;
-        };
-        if sel.extract_text(&self.model.items).trim().is_empty() {
+        if self.selection_state.selection.is_none() {
+            if !mods.alt
+                && !mods.shift
+                && self.queue.pending_permission.is_some()
+                && ch.len() == 1
+                && let Some(b) = ch.bytes().next()
+                && (b'1'..=b'9').contains(&b)
+            {
+                let idx = usize::from(b - b'1');
+                if self.trigger_permission_option_by_index(idx, window, cx) {
+                    cx.stop_propagation();
+                }
+            }
             return;
         }
         let Some(input) = self.open_inline_quote_from_selection_inner(window, cx) else {
@@ -391,7 +457,7 @@ impl ChatView {
         cx.stop_propagation();
     }
 
-    pub(super) fn open_inline_quote_from_selection_inner(
+    pub(crate) fn open_inline_quote_from_selection_inner(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -401,9 +467,27 @@ impl ChatView {
 
         let (target_ix, selected_range, selected_text, context_text) = if start_ix == end_ix {
             let item = &self.model.items[start_ix];
+            if self.is_interactive_block_nav_item(item) {
+                return None;
+            }
             let plain = plain_text_for_item(item)?;
-            let s = clamp_char_boundary(&plain, start.offset);
-            let e = clamp_char_boundary(&plain, end.offset);
+            let (s, e) = if sel.is_empty() {
+                let off = clamp_char_boundary(&plain, start.offset);
+                let line_start = plain[..off].rfind('\n').map_or(0, |i| i + 1);
+                let line_end = plain[off..].find('\n').map_or(plain.len(), |rel| off + rel);
+                let adjusted_start = if item.kind() == BlockKind::ListItem && line_start == 0 {
+                    crate::markdown::split_list_marker_prefix(&plain)
+                        .map_or(0, |(_, body_off)| body_off.min(line_end))
+                } else {
+                    line_start
+                };
+                (adjusted_start, line_end)
+            } else {
+                (
+                    clamp_char_boundary(&plain, start.offset),
+                    clamp_char_boundary(&plain, end.offset),
+                )
+            };
             if s >= e {
                 return None;
             }
@@ -411,7 +495,11 @@ impl ChatView {
             if selected.is_empty() {
                 return None;
             }
-            let context = extract_context_for_selection(&plain, s..e);
+            let context = if sel.is_empty() {
+                selected.clone()
+            } else {
+                extract_context_for_selection(&plain, s..e)
+            };
             (start_ix, s..e, selected, context)
         } else {
             let full_selected = sel.extract_text(&self.model.items);
@@ -442,6 +530,8 @@ impl ChatView {
         self.selection_state.selection = None;
         self.selection_state.is_selecting = false;
         self.selection_state.drag_pos = None;
+        self.selection_state.goal_x = None;
+        self.pause_caret_blink_if_active();
 
         if let Some(role) = self.subagent_role.clone() {
             let root = role.root_chat.upgrade()?;
@@ -1755,14 +1845,20 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(draft) = self
+        let _ = self.jump_to_inline_quote_origin_focus_input(draft_id, window, cx);
+    }
+
+    fn jump_to_inline_quote_origin_focus_input(
+        &mut self,
+        draft_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PromptInput>> {
+        let draft = self
             .queue
             .inline_quote_drafts
             .iter()
-            .find(|d| d.id == draft_id)
-        else {
-            return;
-        };
+            .find(|d| d.id == draft_id)?;
 
         let inline_input = draft.input.clone();
         let composer_input = draft.composer_input.clone();
@@ -1776,7 +1872,7 @@ impl ChatView {
             if mb.detached {
                 let focus = composer_input.focus_handle(cx);
                 window.focus(&focus, cx);
-                return;
+                return Some(composer_input);
             }
             if let Some(chat_item_id) = mb.item_id {
                 self.scroll.pending_reveal_inline_quote = Some((chat_item_id, draft_id));
@@ -1796,29 +1892,31 @@ impl ChatView {
             let focus = inline_input.focus_handle(cx);
             window.focus(&focus, cx);
             cx.notify();
-            return;
+            return Some(inline_input);
         }
 
         if let Some(detached) = term_detached {
-            let focus = if detached {
-                composer_input.focus_handle(cx)
+            let target_input = if detached {
+                composer_input
             } else {
-                inline_input.focus_handle(cx)
+                inline_input
             };
+            let focus = target_input.focus_handle(cx);
             window.focus(&focus, cx);
             cx.notify();
-            return;
+            return Some(target_input);
         }
 
         if let Some(detached) = md_detached {
-            let focus = if detached {
-                composer_input.focus_handle(cx)
+            let target_input = if detached {
+                composer_input
             } else {
-                inline_input.focus_handle(cx)
+                inline_input
             };
+            let focus = target_input.focus_handle(cx);
             window.focus(&focus, cx);
             cx.notify();
-            return;
+            return Some(target_input);
         }
 
         if let Some(sub) = sub_target {
@@ -1840,11 +1938,11 @@ impl ChatView {
                 let focus = inline_input.focus_handle(cx);
                 window.focus(&focus, cx);
                 cx.notify();
-                return;
+                return Some(inline_input);
             }
             let focus = composer_input.focus_handle(cx);
             window.focus(&focus, cx);
-            return;
+            return Some(composer_input);
         }
 
         if let Some(ix) = self.model.items.iter().position(|b| b.id == item_id) {
@@ -1859,9 +1957,59 @@ impl ChatView {
             let focus = inline_input.focus_handle(cx);
             window.focus(&focus, cx);
             cx.notify();
+            Some(inline_input)
         } else {
             let focus = composer_input.focus_handle(cx);
             window.focus(&focus, cx);
+            Some(composer_input)
         }
+    }
+
+    pub(crate) fn cycle_inline_quote_draft(
+        &mut self,
+        current_draft_id: u64,
+        forward: bool,
+        in_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ordered_ids: Vec<u64> = self
+            .ordered_inline_quote_drafts()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        if ordered_ids.len() <= 1 {
+            return false;
+        }
+        let Some(pos) = ordered_ids.iter().position(|&id| id == current_draft_id) else {
+            return false;
+        };
+        let next_pos = if forward {
+            (pos + 1) % ordered_ids.len()
+        } else {
+            (pos + ordered_ids.len() - 1) % ordered_ids.len()
+        };
+        let next_id = ordered_ids[next_pos];
+        if in_composer {
+            let Some(input) = self
+                .queue
+                .inline_quote_drafts
+                .iter()
+                .find(|d| d.id == next_id)
+                .map(|d| d.composer_input.clone())
+            else {
+                return false;
+            };
+            input.update(cx, PromptInput::move_to_end);
+            let focus = input.focus_handle(cx);
+            window.focus(&focus, cx);
+            self.scroll.pending_reveal_composer = true;
+            cx.notify();
+            return true;
+        }
+        if let Some(input) = self.jump_to_inline_quote_origin_focus_input(next_id, window, cx) {
+            input.update(cx, PromptInput::move_to_end);
+        }
+        true
     }
 }

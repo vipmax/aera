@@ -27,7 +27,7 @@ use aera_ui::text_input::{
     normalize_line_endings, resume_caret_blink, sync_caret_blink,
 };
 use gpui::{
-    Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle,
+    Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Entity,
     EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString,
@@ -133,6 +133,7 @@ pub struct PromptInput {
     next_attachment_id: u64,
     layout_revision: u64,
     zoom_revision: u64,
+    user_input_revision: u64,
     /// Inner text-column width captured during prepaint (`0.0` until first prepaint).
     pub(super) content_width: f32,
     /// `NaN` represents `None` (default 20px line height).
@@ -181,6 +182,7 @@ impl PromptInput {
             next_attachment_id: 1,
             layout_revision: 0,
             zoom_revision: 0,
+            user_input_revision: 0,
             content_width: 0.0,
             inline_line_height: f32::NAN,
             top_padding: f32::NAN,
@@ -237,6 +239,82 @@ impl PromptInput {
     #[inline]
     pub fn zoom_revision(&self) -> u64 {
         self.zoom_revision
+    }
+
+    #[inline]
+    pub(crate) fn user_input_revision(&self) -> u64 {
+        self.user_input_revision
+    }
+
+    #[inline]
+    fn mark_user_input(&mut self) {
+        self.user_input_revision = self.user_input_revision.wrapping_add(1);
+    }
+
+    /// Lightweight zero-size focus/action proxy mounted only while a focused `PromptInput`
+    /// is unmounted by a virtualized outer list so keyboard actions keep routing to it
+    /// without altering `segment_layouts` or restarting caret blink.
+    pub(crate) fn render_offscreen_focus_proxy(entity: &Entity<Self>, cx: &App) -> AnyElement {
+        let focus_handle = entity.focus_handle(cx);
+        macro_rules! fwd {
+            ($el:expr, $( $action:ty => $method:ident ),+ $(,)?) => {{
+                let mut el = $el;
+                $(
+                    let ent = entity.clone();
+                    el = el.on_action(move |action: &$action, window, cx| {
+                        ent.update(cx, |this, cx| this.$method(action, window, cx));
+                    });
+                )+
+                el
+            }};
+        }
+        let base = div()
+            .id("prompt-input-offscreen-proxy")
+            .w(px(0.))
+            .h(px(0.))
+            .key_context("PromptInput")
+            .track_focus(&focus_handle);
+        fwd!(
+            base,
+            Backspace => backspace,
+            Delete => delete,
+            DeleteToPrevWord => delete_to_prev_word,
+            DeleteToNextWord => delete_to_next_word,
+            DeleteToLineStart => delete_to_line_start,
+            DeleteToLineEnd => delete_to_line_end,
+            Left => left,
+            Right => right,
+            MoveToPrevWord => move_to_prev_word,
+            MoveToNextWord => move_to_next_word,
+            MoveToLineStart => move_to_line_start,
+            MoveToLineEnd => move_to_line_end,
+            MoveToDocStart => move_to_doc_start,
+            MoveToDocEnd => move_to_doc_end,
+            Up => up,
+            Down => down,
+            SelectLeft => select_left,
+            SelectRight => select_right,
+            SelectUp => select_up,
+            SelectDown => select_down,
+            SelectToPrevWord => select_to_prev_word,
+            SelectToNextWord => select_to_next_word,
+            SelectToLineStart => select_to_line_start,
+            SelectToLineEnd => select_to_line_end,
+            SelectToDocStart => select_to_doc_start,
+            SelectToDocEnd => select_to_doc_end,
+            SelectAll => select_all,
+            Home => home,
+            End => end,
+            Paste => paste,
+            PastePlainText => paste_plain_text,
+            Cut => cut,
+            Copy => copy,
+            Undo => undo,
+            Redo => redo,
+            Submit => submit,
+            Newline => newline,
+        )
+        .into_any_element()
     }
 
     #[inline]
@@ -1353,6 +1431,7 @@ impl PromptInput {
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         if self.core.selected_range.is_empty() {
             let prev = self.core.prev_boundary(self.core.cursor_offset());
             self.move_to(prev, cx);
@@ -1362,6 +1441,7 @@ impl PromptInput {
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         if self.core.selected_range.is_empty() {
             let next = self.core.next_boundary(self.core.cursor_offset());
             self.move_to(next, cx);
@@ -1371,6 +1451,7 @@ impl PromptInput {
     }
 
     fn move_to_prev_word(&mut self, _: &MoveToPrevWord, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let base = if self.core.selected_range.is_empty() {
             self.core.cursor_offset()
         } else {
@@ -1383,6 +1464,7 @@ impl PromptInput {
     }
 
     fn move_to_next_word(&mut self, _: &MoveToNextWord, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let base = if self.core.selected_range.is_empty() {
             self.core.cursor_offset()
         } else {
@@ -1395,6 +1477,7 @@ impl PromptInput {
     }
 
     fn move_to_line_start(&mut self, _: &MoveToLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let start = self
             .core
             .line_bounds_at_with_stop(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER))
@@ -1403,6 +1486,7 @@ impl PromptInput {
     }
 
     fn move_to_line_end(&mut self, _: &MoveToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let end = self
             .core
             .line_bounds_at_with_stop(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER))
@@ -1411,10 +1495,12 @@ impl PromptInput {
     }
 
     fn move_to_doc_start(&mut self, _: &MoveToDocStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.move_to(0, cx);
     }
 
     fn move_to_doc_end(&mut self, _: &MoveToDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.move_to(self.core.content.len(), cx);
     }
 
@@ -1494,31 +1580,164 @@ impl PromptInput {
     }
 
     fn up(&mut self, _: &Up, _window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let next = self.up_target();
         self.move_to(next, cx);
     }
 
     fn down(&mut self, _: &Down, _window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let next = self.down_target();
         self.move_to(next, cx);
     }
 
+    pub(crate) fn is_caret_on_first_visual_line(&self) -> bool {
+        if !self.core.selected_range.is_empty() || self.core.marked_range.is_some() {
+            return false;
+        }
+        if self.core.content.is_empty() {
+            return true;
+        }
+        let cur = self.core.cursor_offset();
+        let line_height = self.effective_line_height();
+        if let Some((_, cur_y)) =
+            cursor_screen_pos_in_segments(&self.segment_layouts, cur, line_height)
+            && let Some(first) = self.segment_layouts.first()
+        {
+            return first.range.start == 0 && cur_y - line_height * 0.5 < first.bounds.top();
+        }
+        !self.core.content[..cur].contains('\n')
+            && !self.core.content[..cur].contains(INLINE_IMAGE_MARKER)
+    }
+
+    pub(crate) fn is_caret_on_last_visual_line(&self) -> bool {
+        if !self.core.selected_range.is_empty() || self.core.marked_range.is_some() {
+            return false;
+        }
+        if self.core.content.is_empty() {
+            return true;
+        }
+        let cur = self.core.cursor_offset();
+        let line_height = self.effective_line_height();
+        if let Some((_, cur_y)) =
+            cursor_screen_pos_in_segments(&self.segment_layouts, cur, line_height)
+            && let Some(last) = self.segment_layouts.last()
+        {
+            return last.range.end >= self.core.content.len()
+                && cur_y + line_height * 1.5 > last.bounds.bottom();
+        }
+        !self.core.content[cur..].contains('\n')
+            && !self.core.content[cur..].contains(INLINE_IMAGE_MARKER)
+    }
+
+    pub(crate) fn is_caret_at_start(&self) -> bool {
+        self.core.selected_range.is_empty()
+            && self.core.marked_range.is_none()
+            && self.core.cursor_offset() == 0
+    }
+
+    pub(crate) fn is_caret_at_end(&self) -> bool {
+        self.core.selected_range.is_empty()
+            && self.core.marked_range.is_none()
+            && self.core.cursor_offset() >= self.core.content.len()
+    }
+
+    pub(crate) fn caret_screen_x(&self) -> Option<Pixels> {
+        if self.core.content.is_empty() {
+            return self
+                .segment_layouts
+                .first()
+                .filter(|seg| seg.bounds.size.width > px(0.))
+                .map(|seg| seg.bounds.left());
+        }
+        let line_height = self.effective_line_height();
+        cursor_screen_pos_in_segments(
+            &self.segment_layouts,
+            self.core.cursor_offset(),
+            line_height,
+        )
+        .map(|(x, _)| x)
+    }
+
+    pub(crate) fn move_to_first_line_at_x(
+        &mut self,
+        target_x: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = if let Some(x) = target_x
+            && !self.core.content.is_empty()
+            && let Some(first_seg) = self.segment_layouts.first()
+            && first_seg.range.start == 0
+            && first_seg.bounds.size.width > px(0.)
+            && first_seg.bounds.size.height > px(0.)
+        {
+            let lh = self.effective_line_height();
+            let y = (first_seg.bounds.top() + lh * 0.5).min(first_seg.bounds.bottom());
+            index_for_segment_mouse_position(
+                &self.core.content,
+                &self.segment_layouts,
+                point(x, y),
+                lh,
+            )
+        } else {
+            0
+        };
+        self.move_to(target, cx);
+    }
+
+    pub(crate) fn move_to_last_line_at_x(
+        &mut self,
+        target_x: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = if let Some(x) = target_x
+            && !self.core.content.is_empty()
+            && let Some(last_seg) = self.segment_layouts.last()
+            && last_seg.range.end >= self.core.content.len()
+            && last_seg.bounds.size.width > px(0.)
+            && last_seg.bounds.size.height > px(0.)
+        {
+            let lh = self.effective_line_height();
+            let y = (last_seg.bounds.bottom() - lh * 0.5)
+                .clamp(last_seg.bounds.top(), last_seg.bounds.bottom());
+            index_for_segment_mouse_position(
+                &self.core.content,
+                &self.segment_layouts,
+                point(x, y),
+                lh,
+            )
+        } else if target_x.is_some() {
+            self.core.content.rfind('\n').map_or(0, |idx| idx + 1)
+        } else {
+            self.core.content.len()
+        };
+        self.move_to(target, cx);
+    }
+
+    pub(crate) fn move_to_end(&mut self, cx: &mut Context<Self>) {
+        self.move_to(self.core.content.len(), cx);
+    }
+
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let prev = self.core.prev_boundary(self.core.cursor_offset());
         self.select_to(prev, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let next = self.core.next_boundary(self.core.cursor_offset());
         self.select_to(next, cx);
     }
 
     fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let next = self.up_target();
         self.select_to(next, cx);
     }
 
     fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let next = self.down_target();
         self.select_to(next, cx);
     }
@@ -1529,6 +1748,7 @@ impl PromptInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         let prev = self
             .core
             .prev_word_boundary(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER));
@@ -1541,6 +1761,7 @@ impl PromptInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         let next = self
             .core
             .next_word_boundary(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER));
@@ -1553,6 +1774,7 @@ impl PromptInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         let start = self
             .core
             .line_bounds_at_with_stop(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER))
@@ -1561,6 +1783,7 @@ impl PromptInput {
     }
 
     fn select_to_line_end(&mut self, _: &SelectToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         let end = self
             .core
             .line_bounds_at_with_stop(self.core.cursor_offset(), Some(INLINE_IMAGE_MARKER))
@@ -1574,10 +1797,12 @@ impl PromptInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         self.select_to(0, cx);
     }
 
     fn select_to_doc_end(&mut self, _: &SelectToDocEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.select_to(self.core.content.len(), cx);
     }
 
@@ -1587,20 +1812,25 @@ impl PromptInput {
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.select_all_text(cx);
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.move_to(0, cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.move_to(self.core.content.len(), cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         if self.core.selected_range.is_empty() {
             if self.core.cursor_offset() == 0 {
+                cx.notify();
                 return;
             }
             let prev = self.core.prev_boundary(self.core.cursor_offset());
@@ -1610,8 +1840,10 @@ impl PromptInput {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         if self.core.selected_range.is_empty() {
             if self.core.cursor_offset() >= self.core.content.len() {
+                cx.notify();
                 return;
             }
             let next = self.core.next_boundary(self.core.cursor_offset());
@@ -1626,8 +1858,10 @@ impl PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         if self.core.selected_range.is_empty() {
             if self.core.cursor_offset() == 0 {
+                cx.notify();
                 return;
             }
             let prev = self
@@ -1644,8 +1878,10 @@ impl PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         if self.core.selected_range.is_empty() {
             if self.core.cursor_offset() >= self.core.content.len() {
+                cx.notify();
                 return;
             }
             let next = self
@@ -1662,9 +1898,11 @@ impl PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         if self.core.selected_range.is_empty() {
             let cursor = self.core.cursor_offset();
             if cursor == 0 {
+                cx.notify();
                 return;
             }
             let line_start = self
@@ -1687,9 +1925,11 @@ impl PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         if self.core.selected_range.is_empty() {
             let cursor = self.core.cursor_offset();
             if cursor >= self.core.content.len() {
+                cx.notify();
                 return;
             }
             let line_end = self
@@ -1732,6 +1972,7 @@ impl PromptInput {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         if let Some(attachments) = self.core.undo(self.attachments.clone()) {
             self.restore_attachments_from_history(attachments, cx);
             cx.notify();
@@ -1739,6 +1980,7 @@ impl PromptInput {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         if let Some(attachments) = self.core.redo(self.attachments.clone()) {
             self.restore_attachments_from_history(attachments, cx);
             cx.notify();
@@ -1797,6 +2039,7 @@ impl PromptInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.paste_from_clipboard(window, cx);
     }
 
@@ -1821,6 +2064,7 @@ impl PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_user_input();
         self.paste_plain_text_from_clipboard(window, cx);
     }
 
@@ -1879,15 +2123,18 @@ impl PromptInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.cut_selection(window, cx);
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.context_menu = None;
         cx.emit(SubmitPrompt);
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_user_input();
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
@@ -2285,6 +2532,7 @@ impl EntityInputHandler for PromptInput {
         self.core.apply_replace(range, &clean);
         self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
+        self.mark_user_input();
         cx.notify();
     }
 
@@ -2311,6 +2559,7 @@ impl EntityInputHandler for PromptInput {
             .apply_replace_and_mark(range, &clean, new_selected_range_utf16);
         self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
+        self.mark_user_input();
         cx.notify();
     }
 

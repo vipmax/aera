@@ -82,11 +82,13 @@ impl TextShapeStyleKey {
 }
 
 pub struct ShapedTextData {
-    pub lines: SmallVec<[WrappedLine; 1]>,
+    pub lines: SmallVec<[Rc<WrappedLine>; 1]>,
     pub len: usize,
     pub line_height: Pixels,
     pub wrap_width: Option<Pixels>,
     pub size: Size<Pixels>,
+    /// Cumulative size of `lines[..lines.len().saturating_sub(1)]` for O(1) incremental line append.
+    prefix_size: Size<Pixels>,
 }
 
 impl std::fmt::Debug for ShapedTextData {
@@ -97,14 +99,48 @@ impl std::fmt::Debug for ShapedTextData {
             .field("line_height", &self.line_height)
             .field("wrap_width", &self.wrap_width)
             .field("size", &self.size)
+            .field("prefix_size", &self.prefix_size)
             .finish()
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VisualLineInfo {
+    pub byte_range: Range<usize>,
+    /// Unclamped visual-line end offset for selection extension (`Shift+End`/`Cmd+Shift+Right`).
+    pub selection_end: usize,
+    pub caret_x: Pixels,
+    pub y_top: Pixels,
+    pub line_height: Pixels,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VisualSubLine<'a> {
+    line: &'a WrappedLine,
+    line_start_ix: usize,
+    vis_start: usize,
+    vis_end: usize,
+    is_last_vis: bool,
+    y_top: Pixels,
+    aligned_left: Pixels,
+    vis_start_x: Pixels,
+}
+
+#[derive(Clone)]
 pub struct ChatTextLayout {
     shaped: Option<Rc<ShapedTextData>>,
     bounds: Bounds<Pixels>,
+    text_align: TextAlign,
+}
+
+impl Default for ChatTextLayout {
+    fn default() -> Self {
+        Self {
+            shaped: None,
+            bounds: Bounds::default(),
+            text_align: TextAlign::Left,
+        }
+    }
 }
 
 impl std::fmt::Debug for ChatTextLayout {
@@ -112,13 +148,14 @@ impl std::fmt::Debug for ChatTextLayout {
         f.debug_struct("ChatTextLayout")
             .field("shaped", &self.shaped)
             .field("bounds", &self.bounds)
+            .field("text_align", &self.text_align)
             .finish()
     }
 }
 
 impl ChatTextLayout {
     #[inline]
-    pub fn line_layouts(&self) -> &[WrappedLine] {
+    pub fn line_layouts(&self) -> &[Rc<WrappedLine>] {
         self.shaped.as_deref().map_or(&[], |s| s.lines.as_slice())
     }
 
@@ -130,6 +167,289 @@ impl ChatTextLayout {
     #[inline]
     pub fn len(&self) -> usize {
         self.shaped.as_deref().map_or(0, |s| s.len)
+    }
+
+    fn wrap_boundary_byte_index(line: &WrappedLine, wrap_ix: usize) -> usize {
+        let line_len = line.len();
+        line.wrap_boundaries
+            .get(wrap_ix)
+            .and_then(|wb| {
+                line.unwrapped_layout
+                    .runs
+                    .get(wb.run_ix)
+                    .and_then(|run| run.glyphs.get(wb.glyph_ix))
+                    .map(|glyph| glyph.index.min(line_len))
+            })
+            .unwrap_or(line_len)
+    }
+
+    fn sub_line_at<'a>(
+        &'a self,
+        line: &'a WrappedLine,
+        line_start_ix: usize,
+        line_top_y: Pixels,
+        line_height: Pixels,
+        wrap_k: usize,
+    ) -> VisualSubLine<'a> {
+        let line_len = line.len();
+        let wrap_count = line.wrap_boundaries.len();
+        let k = wrap_k.min(wrap_count);
+        let is_last_vis = k == wrap_count;
+        let vis_start = if k == 0 {
+            0
+        } else {
+            Self::wrap_boundary_byte_index(line, k - 1)
+        };
+        let next_wb = line.wrap_boundaries.get(k);
+        let vis_end = if next_wb.is_some() {
+            Self::wrap_boundary_byte_index(line, k).clamp(vis_start, line_len)
+        } else {
+            line_len
+        };
+        let vis_start_x = line.unwrapped_layout.x_for_index(vis_start);
+        let aligned_left = aligned_origin_x(
+            self.bounds.origin,
+            self.bounds.size.width,
+            vis_start_x,
+            self.text_align,
+            &line.unwrapped_layout,
+            next_wb,
+        );
+        VisualSubLine {
+            line,
+            line_start_ix,
+            vis_start,
+            vis_end,
+            is_last_vis,
+            y_top: line_top_y + line_height * (k as f32),
+            aligned_left,
+            vis_start_x,
+        }
+    }
+
+    fn find_sub_line_for_index<'a>(
+        &'a self,
+        shaped: &'a ShapedTextData,
+        index: usize,
+    ) -> Option<(usize, usize, Pixels, VisualSubLine<'a>)> {
+        if shaped.lines.is_empty() {
+            return None;
+        }
+        let line_height = shaped.line_height;
+        let mut cur_y = self.bounds.top();
+        let mut line_start_ix = 0usize;
+
+        for (line_ix, line) in shaped.lines.iter().enumerate() {
+            let line_len = line.len();
+            let line_end_ix = line_start_ix + line_len;
+            let is_last_line = line_ix + 1 == shaped.lines.len();
+            if index <= line_end_ix || is_last_line {
+                let local_ix = index.saturating_sub(line_start_ix).min(line_len);
+                let wrap_count = line.wrap_boundaries.len();
+                let mut vis_start = 0usize;
+                let mut matched_k = wrap_count;
+                for k in 0..=wrap_count {
+                    let is_last_vis = k == wrap_count;
+                    let vis_end = if is_last_vis {
+                        line_len
+                    } else {
+                        Self::wrap_boundary_byte_index(line, k).clamp(vis_start, line_len)
+                    };
+                    if is_last_vis || (local_ix >= vis_start && local_ix < vis_end) {
+                        matched_k = k;
+                        break;
+                    }
+                    vis_start = vis_end;
+                }
+                let sub =
+                    self.sub_line_at(line.as_ref(), line_start_ix, cur_y, line_height, matched_k);
+                return Some((line_ix, matched_k, cur_y, sub));
+            }
+            cur_y += line.size(line_height).height;
+            line_start_ix += line_len + 1;
+        }
+        None
+    }
+
+    fn max_caret_offset_on_sub_line(sub: &VisualSubLine<'_>, plain: &str) -> usize {
+        let start = clamp_char_boundary(plain, sub.line_start_ix + sub.vis_start);
+        let end = clamp_char_boundary(plain, sub.line_start_ix + sub.vis_end);
+        if sub.is_last_vis || end <= start {
+            end
+        } else {
+            aera_text::prev_char_boundary(plain, end).max(start)
+        }
+    }
+
+    fn offset_for_x_on_sub_line(sub: &VisualSubLine<'_>, plain: &str, target_x: Pixels) -> usize {
+        let global_start = clamp_char_boundary(plain, sub.line_start_ix + sub.vis_start);
+        let global_max = Self::max_caret_offset_on_sub_line(sub, plain);
+        let rel_x = sub.vis_start_x + (target_x - sub.aligned_left);
+        let local_ix = sub.line.unwrapped_layout.closest_index_for_x(rel_x);
+        let raw_global = (sub.line_start_ix + local_ix).clamp(global_start, global_max);
+        clamp_char_boundary(plain, raw_global).clamp(global_start, global_max)
+    }
+
+    /// Computes the exact screen-space caret quad for local byte `index` within this layout.
+    pub(crate) fn caret_rect_for_index(&self, index: usize) -> Option<Bounds<Pixels>> {
+        let shaped = self.shaped.as_deref()?;
+        let line_height = if shaped.line_height > px(0.) {
+            shaped.line_height
+        } else {
+            self.bounds.size.height.max(px(14.))
+        };
+        let caret_h = (line_height - px(2.)).max(px(1.));
+        let clamped_ix = index.min(shaped.len);
+        let Some((_, _, _, sub)) = self.find_sub_line_for_index(shaped, clamped_ix) else {
+            return Some(Bounds::new(
+                point(self.bounds.left(), self.bounds.top() + px(1.)),
+                size(px(2.), caret_h),
+            ));
+        };
+        let local_ix = clamped_ix
+            .saturating_sub(sub.line_start_ix)
+            .clamp(sub.vis_start, sub.vis_end);
+        let x =
+            sub.aligned_left + (sub.line.unwrapped_layout.x_for_index(local_ix) - sub.vis_start_x);
+        Some(Bounds::new(
+            point(x, sub.y_top + px(1.)),
+            size(px(2.), caret_h),
+        ))
+    }
+
+    /// Returns the visual-line byte range (with wrapped non-last end clamped to stay on the line)
+    /// and caret screen coordinates for local byte `index`.
+    pub(crate) fn visual_line_for_index(
+        &self,
+        plain: &str,
+        index: usize,
+    ) -> Option<VisualLineInfo> {
+        let shaped = self.shaped.as_deref()?;
+        let line_height = if shaped.line_height > px(0.) {
+            shaped.line_height
+        } else {
+            self.bounds.size.height.max(px(14.))
+        };
+        let clamped_ix = clamp_char_boundary(plain, index);
+        let Some((_, _, _, sub)) = self.find_sub_line_for_index(shaped, clamped_ix) else {
+            return Some(VisualLineInfo {
+                byte_range: 0..0,
+                selection_end: 0,
+                caret_x: self.bounds.left(),
+                y_top: self.bounds.top(),
+                line_height,
+            });
+        };
+        let start = clamp_char_boundary(plain, sub.line_start_ix + sub.vis_start);
+        let selection_end = clamp_char_boundary(plain, sub.line_start_ix + sub.vis_end).max(start);
+        let end = Self::max_caret_offset_on_sub_line(&sub, plain);
+        let local_ix = clamped_ix
+            .saturating_sub(sub.line_start_ix)
+            .clamp(sub.vis_start, sub.vis_end);
+        let caret_x =
+            sub.aligned_left + (sub.line.unwrapped_layout.x_for_index(local_ix) - sub.vis_start_x);
+        Some(VisualLineInfo {
+            byte_range: start..end,
+            selection_end,
+            caret_x,
+            y_top: sub.y_top,
+            line_height,
+        })
+    }
+
+    /// Moves one visual line up or down inside this layout toward `target_x`.
+    /// Returns `None` if `index` is already on the first (for up) or last (for down) visual line.
+    pub(crate) fn index_on_adjacent_visual_line(
+        &self,
+        plain: &str,
+        index: usize,
+        down: bool,
+        target_x: Pixels,
+    ) -> Option<usize> {
+        let shaped = self.shaped.as_deref()?;
+        let line_height = shaped.line_height;
+        let (line_ix, wrap_k, line_top_y, cur_sub) =
+            self.find_sub_line_for_index(shaped, clamp_char_boundary(plain, index))?;
+        let cur_line = shaped.lines[line_ix].as_ref();
+        let target_sub = if down {
+            if wrap_k < cur_line.wrap_boundaries.len() {
+                self.sub_line_at(
+                    cur_line,
+                    cur_sub.line_start_ix,
+                    line_top_y,
+                    line_height,
+                    wrap_k + 1,
+                )
+            } else {
+                let next_line = shaped.lines.get(line_ix + 1)?.as_ref();
+                let next_start_ix = cur_sub.line_start_ix + cur_line.len() + 1;
+                let next_top_y = line_top_y + cur_line.size(line_height).height;
+                self.sub_line_at(next_line, next_start_ix, next_top_y, line_height, 0)
+            }
+        } else if wrap_k > 0 {
+            self.sub_line_at(
+                cur_line,
+                cur_sub.line_start_ix,
+                line_top_y,
+                line_height,
+                wrap_k - 1,
+            )
+        } else {
+            let prev_line_ix = line_ix.checked_sub(1)?;
+            let prev_line = shaped.lines[prev_line_ix].as_ref();
+            let prev_start_ix = cur_sub.line_start_ix.saturating_sub(prev_line.len() + 1);
+            let prev_top_y = line_top_y - prev_line.size(line_height).height;
+            self.sub_line_at(
+                prev_line,
+                prev_start_ix,
+                prev_top_y,
+                line_height,
+                prev_line.wrap_boundaries.len(),
+            )
+        };
+        Some(Self::offset_for_x_on_sub_line(&target_sub, plain, target_x))
+    }
+
+    /// Maps `target_x` onto the first (`top_line = true`) or last (`top_line = false`) visual line
+    /// of this layout.
+    pub(crate) fn index_on_edge_visual_line(
+        &self,
+        plain: &str,
+        top_line: bool,
+        target_x: Pixels,
+    ) -> usize {
+        let Some(shaped) = self.shaped.as_deref() else {
+            return if top_line { 0 } else { plain.len() };
+        };
+        if shaped.lines.is_empty() {
+            return if top_line { 0 } else { plain.len() };
+        }
+        let line_height = shaped.line_height;
+        let sub = if top_line {
+            self.sub_line_at(
+                shaped.lines[0].as_ref(),
+                0,
+                self.bounds.top(),
+                line_height,
+                0,
+            )
+        } else {
+            let mut cur_y = self.bounds.top();
+            let mut line_start_ix = 0usize;
+            for line in &shaped.lines[..shaped.lines.len() - 1] {
+                cur_y += line.size(line_height).height;
+                line_start_ix += line.len() + 1;
+            }
+            let last = shaped.lines[shaped.lines.len() - 1].as_ref();
+            self.sub_line_at(
+                last,
+                line_start_ix,
+                cur_y,
+                line_height,
+                last.wrap_boundaries.len(),
+            )
+        };
+        Self::offset_for_x_on_sub_line(&sub, plain, target_x)
     }
 
     pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
@@ -274,6 +594,9 @@ impl ShapedTextCache {
         let key = (item_id, subkey);
         let tick = self.tick();
 
+        let mut incremental_prev: Option<(SharedString, SharedHighlights, Rc<ShapedTextData>)> =
+            None;
+
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = tick;
             if shared_str_eq(&entry.plain, plain)
@@ -295,6 +618,22 @@ impl ShapedTextCache {
                     }
                 }
             } else {
+                if &entry.style == style_key && text_style.line_clamp.is_none() {
+                    let prev_shaped = match wrap_width {
+                        None => entry.unwrapped.clone(),
+                        Some(w) => entry
+                            .wrapped
+                            .as_ref()
+                            .and_then(|(cw, s)| (*cw == w).then(|| Rc::clone(s))),
+                    };
+                    if let Some(prev_shaped) = prev_shaped {
+                        incremental_prev = Some((
+                            entry.plain.clone(),
+                            Rc::clone(&entry.highlights),
+                            prev_shaped,
+                        ));
+                    }
+                }
                 entry.plain = plain.clone();
                 entry.highlights = Rc::clone(highlights);
                 entry.style = style_key.clone();
@@ -303,16 +642,36 @@ impl ShapedTextCache {
             }
         }
 
-        let shaped = Rc::new(shape_text_uncached(
-            plain,
-            highlights.as_ref(),
-            text_style,
-            style_key.font_size,
-            style_key.line_height,
-            wrap_width,
-            None,
-            window,
-        ));
+        let shaped = incremental_prev
+            .and_then(|(old_plain, old_highlights, old_shaped)| {
+                try_shape_text_incremental(
+                    &old_plain,
+                    old_highlights.as_ref(),
+                    &old_shaped,
+                    plain,
+                    highlights.as_ref(),
+                    text_style,
+                    style_key.font_size,
+                    style_key.line_height,
+                    wrap_width,
+                    window,
+                )
+            })
+            .map_or_else(
+                || {
+                    Rc::new(shape_text_uncached(
+                        plain,
+                        highlights.as_ref(),
+                        text_style,
+                        style_key.font_size,
+                        style_key.line_height,
+                        wrap_width,
+                        None,
+                        window,
+                    ))
+                },
+                Rc::new,
+            );
 
         self.evict_coldest_if_full(key);
         let entry = self
@@ -345,6 +704,12 @@ pub struct TextAnchor {
 pub struct ChatSelection {
     pub anchor: TextAnchor,
     pub focus: TextAnchor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveCaret {
+    pub item_idx: usize,
+    pub offset: usize,
 }
 
 #[derive(Clone)]
@@ -562,19 +927,133 @@ fn shape_text_uncached(
         .map_or_default(|lines| (lines, len));
 
     let mut out_size: Size<Pixels> = Size::default();
-    for line in &lines {
+    let mut prefix_size: Size<Pixels> = Size::default();
+    let line_count = lines.len();
+    let mut rc_lines: SmallVec<[Rc<WrappedLine>; 1]> = SmallVec::with_capacity(line_count);
+    for (ix, line) in lines.into_iter().enumerate() {
         let line_size = line.size(line_height);
         out_size.height += line_size.height;
         out_size.width = out_size.width.max(line_size.width).ceil();
+        if ix + 1 < line_count {
+            prefix_size = out_size;
+        }
+        rc_lines.push(Rc::new(line));
     }
 
     ShapedTextData {
-        lines,
+        lines: rc_lines,
         len,
         line_height,
         wrap_width,
         size: out_size,
+        prefix_size,
     }
+}
+
+/// Checks whether all highlight runs overlapping `[0..split_at)` are identical between `old` and
+/// `new`, returning the index in `new` where suffix runs starting at `>= split_at` begin.
+fn highlights_prefix_equal(
+    old: &[HighlightRun],
+    new: &[HighlightRun],
+    split_at: usize,
+) -> Option<usize> {
+    let mut i = 0;
+    loop {
+        let old_in = old.get(i).is_some_and(|(r, _)| r.start < split_at);
+        let new_in = new.get(i).is_some_and(|(r, _)| r.start < split_at);
+        if !old_in && !new_in {
+            break;
+        }
+        if !old_in || !new_in {
+            return None;
+        }
+        if old[i] != new[i] || old[i].0.end > split_at {
+            return None;
+        }
+        i += 1;
+    }
+    if old[i..].iter().any(|(r, _)| r.start < split_at)
+        || new[i..].iter().any(|(r, _)| r.start < split_at)
+    {
+        return None;
+    }
+    Some(i)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_shape_text_incremental(
+    old_plain: &SharedString,
+    old_highlights: &[HighlightRun],
+    old_shaped: &ShapedTextData,
+    new_plain: &SharedString,
+    new_highlights: &[HighlightRun],
+    text_style: &TextStyle,
+    font_size: Pixels,
+    line_height: Pixels,
+    wrap_width: Option<Pixels>,
+    window: &Window,
+) -> Option<ShapedTextData> {
+    if text_style.line_clamp.is_some()
+        || old_shaped.lines.len() < 2
+        || old_shaped.len != old_plain.len()
+        || old_shaped.line_height != line_height
+        || old_shaped.wrap_width != wrap_width
+    {
+        return None;
+    }
+    let split_at = old_plain.rfind('\n')? + 1;
+    if new_plain.len() < split_at
+        || new_plain.as_bytes()[..split_at] != old_plain.as_bytes()[..split_at]
+    {
+        return None;
+    }
+    let tail_hl_start = highlights_prefix_equal(old_highlights, new_highlights, split_at)?;
+
+    let tail_plain: SharedString = new_plain[split_at..].to_owned().into();
+    let tail_highlights: Vec<HighlightRun> = new_highlights[tail_hl_start..]
+        .iter()
+        .map(|(r, style)| ((r.start - split_at)..(r.end - split_at), *style))
+        .collect();
+    let tail_shaped = shape_text_uncached(
+        &tail_plain,
+        &tail_highlights,
+        text_style,
+        font_size,
+        line_height,
+        wrap_width,
+        None,
+        window,
+    );
+    if tail_shaped.lines.is_empty() {
+        return None;
+    }
+
+    let stable_line_count = old_shaped.lines.len() - 1;
+    let mut lines: SmallVec<[Rc<WrappedLine>; 1]> =
+        SmallVec::with_capacity(stable_line_count + tail_shaped.lines.len());
+    lines.extend(old_shaped.lines[..stable_line_count].iter().cloned());
+    lines.extend(tail_shaped.lines);
+
+    let size = Size {
+        width: old_shaped.prefix_size.width.max(tail_shaped.size.width),
+        height: old_shaped.prefix_size.height + tail_shaped.size.height,
+    };
+    let prefix_size = Size {
+        width: old_shaped
+            .prefix_size
+            .width
+            .max(tail_shaped.prefix_size.width),
+        height: old_shaped.prefix_size.height + tail_shaped.prefix_size.height,
+    };
+
+    Some(ShapedTextData {
+        lines,
+        len: new_plain.len(),
+        line_height,
+        wrap_width,
+        size,
+        prefix_size,
+    })
 }
 
 #[inline]
@@ -1858,11 +2337,16 @@ impl Element for SelectableText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
         let shaped = self.shaped_slot.borrow_mut().take();
-        self.layout = ChatTextLayout { shaped, bounds };
+        let text_align = window.text_style().text_align;
+        self.layout = ChatTextLayout {
+            shaped,
+            bounds,
+            text_align,
+        };
         self.registry.borrow_mut().push(RenderedTextBlock {
             item_id: self.item_id,
             idx: self.item_idx,
@@ -2075,6 +2559,8 @@ pub struct ResolvedSelection {
     pub end_ix: usize,
     pub start_offset: usize,
     pub end_offset: usize,
+    pub caret_ix: usize,
+    pub caret_offset: usize,
 }
 
 impl ResolvedSelection {
@@ -2097,6 +2583,14 @@ impl ResolvedSelection {
 }
 
 impl ChatSelection {
+    #[inline]
+    pub const fn caret(anchor: TextAnchor) -> Self {
+        Self {
+            anchor,
+            focus: anchor,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.anchor == self.focus
     }
@@ -2164,6 +2658,8 @@ impl ChatSelection {
                 end_ix: f_ix,
                 start_offset: self.anchor.offset,
                 end_offset: self.focus.offset,
+                caret_ix: f_ix,
+                caret_offset: self.focus.offset,
             }
         } else {
             ResolvedSelection {
@@ -2171,6 +2667,8 @@ impl ChatSelection {
                 end_ix: a_ix,
                 start_offset: self.focus.offset,
                 end_offset: self.anchor.offset,
+                caret_ix: f_ix,
+                caret_offset: self.focus.offset,
             }
         };
         Some((resolved, next_hint))
@@ -3254,6 +3752,205 @@ mod tests {
 
             cache.clear();
             assert_eq!(cache.len(), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn chat_text_layout_caret_rect_and_wrapped_visual_line_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Context, IntoElement, ParentElement as _, Render, Styled as _, Window, div, px,
+        };
+
+        struct WrapHarness {
+            plain: SharedString,
+            registry: Rc<RefCell<Vec<RenderedTextBlock>>>,
+        }
+
+        impl Render for WrapHarness {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.registry.borrow_mut().clear();
+                div()
+                    .w(px(120.))
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .child(SelectableText::new(
+                        7,
+                        0,
+                        self.plain.clone(),
+                        Rc::from([]),
+                        None,
+                        Rc::clone(&self.registry),
+                    ))
+            }
+        }
+
+        let registry: Rc<RefCell<Vec<RenderedTextBlock>>> = Rc::new(RefCell::new(Vec::new()));
+        let plain: SharedString =
+            "alpha beta gamma delta epsilon zeta eta theta\nsecond line here".into();
+        let (_view, mut cx) = cx.add_window_view(|_, _| WrapHarness {
+            plain: plain.clone(),
+            registry: Rc::clone(&registry),
+        });
+        let cx = &mut cx;
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let blocks = registry.borrow();
+            let blk = blocks.last().expect("rendered wrapped block");
+            let info0 = blk
+                .layout
+                .visual_line_for_index(&blk.plain, 0)
+                .expect("line 0 info");
+            assert_eq!(info0.byte_range.start, 0);
+            assert!(
+                info0.byte_range.end < blk.plain.find('\n').expect("newline"),
+                "narrow width should wrap first paragraph across visual lines"
+            );
+
+            let rect0 = blk.layout.caret_rect_for_index(0).expect("caret rect 0");
+            assert_eq!(rect0.size.width, px(2.));
+            assert!(rect0.size.height > px(10.));
+
+            // Stepping down from line 0 lands on visual line 1 with strictly greater Y.
+            let down1 = blk
+                .layout
+                .index_on_adjacent_visual_line(&blk.plain, 0, true, info0.caret_x)
+                .expect("step down to wrapped line 1");
+            assert!(down1 > info0.byte_range.end);
+            let rect1 = blk
+                .layout
+                .caret_rect_for_index(down1)
+                .expect("caret rect 1");
+            assert!(rect1.top() > rect0.top() + px(10.));
+
+            // Stepping back up from visual line 1 returns to visual line 0.
+            let up0 = blk
+                .layout
+                .index_on_adjacent_visual_line(&blk.plain, down1, false, rect1.left())
+                .expect("step up to line 0");
+            assert!(up0 <= info0.byte_range.end);
+            assert!(
+                blk.layout
+                    .index_on_adjacent_visual_line(&blk.plain, up0, false, rect0.left())
+                    .is_none(),
+                "stepping up from top visual line must return None"
+            );
+
+            // Edge visual line helper reaches top and bottom visual lines cleanly.
+            let top_ix = blk
+                .layout
+                .index_on_edge_visual_line(&blk.plain, true, rect0.left());
+            let bot_ix = blk
+                .layout
+                .index_on_edge_visual_line(&blk.plain, false, px(500.));
+            assert_eq!(top_ix, 0);
+            assert_eq!(bot_ix, blk.plain.len());
+        });
+    }
+
+    #[gpui::test]
+    fn shaped_text_cache_reuses_frozen_prefix_lines_and_matches_full_shape(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_view, mut cx) = cx.add_window_view(|_, _| gpui::Empty);
+        let mut cache = ShapedTextCache::new();
+        let hl_style = gpui::HighlightStyle {
+            color: Some(gpui::hsla(0.5, 0.7, 0.5, 1.0)),
+            ..Default::default()
+        };
+
+        cx.update(|window, _cx| {
+            let text_style = window.text_style();
+            let font_size = px(13.);
+            let line_height = px(18.);
+            let style_key = TextShapeStyleKey::from_style(
+                &text_style,
+                font_size,
+                line_height,
+                window.scale_factor().to_bits(),
+            );
+            let wrap_width = Some(px(260.));
+
+            let steps: [(&str, Vec<HighlightRun>); 4] = [
+                (
+                    "line zero\nline one",
+                    vec![(0..4, hl_style), (10..14, hl_style)],
+                ),
+                (
+                    "line zero\nline one extended",
+                    vec![(0..4, hl_style), (10..14, hl_style), (19..27, hl_style)],
+                ),
+                (
+                    "line zero\nline one extended\nline two",
+                    vec![
+                        (0..4, hl_style),
+                        (10..14, hl_style),
+                        (19..27, hl_style),
+                        (28..32, hl_style),
+                    ],
+                ),
+                (
+                    "line zero\nline one extended\nline two\n",
+                    vec![
+                        (0..4, hl_style),
+                        (10..14, hl_style),
+                        (19..27, hl_style),
+                        (28..32, hl_style),
+                    ],
+                ),
+            ];
+
+            let mut prev_first_line: Option<Rc<WrappedLine>> = None;
+            for (step_ix, (text, hl_vec)) in steps.into_iter().enumerate() {
+                let plain: SharedString = text.into();
+                let hl: SharedHighlights = Rc::from(hl_vec);
+                let inc = cache.get_or_shape(
+                    42,
+                    0,
+                    &plain,
+                    &hl,
+                    &text_style,
+                    &style_key,
+                    wrap_width,
+                    window,
+                );
+                let full = shape_text_uncached(
+                    &plain,
+                    hl.as_ref(),
+                    &text_style,
+                    font_size,
+                    line_height,
+                    wrap_width,
+                    None,
+                    window,
+                );
+
+                assert_eq!(inc.len, full.len, "step {step_ix} len");
+                assert_eq!(inc.size, full.size, "step {step_ix} size");
+                assert_eq!(
+                    inc.prefix_size, full.prefix_size,
+                    "step {step_ix} prefix_size"
+                );
+                assert_eq!(
+                    inc.lines.len(),
+                    full.lines.len(),
+                    "step {step_ix} line count"
+                );
+                for (a, b) in inc.lines.iter().zip(full.lines.iter()) {
+                    assert_eq!(a.text, b.text);
+                    assert_eq!(a.size(line_height), b.size(line_height));
+                }
+
+                if let Some(ref prev0) = prev_first_line {
+                    assert!(
+                        Rc::ptr_eq(prev0, &inc.lines[0]),
+                        "step {step_ix} must reuse frozen Rc<WrappedLine> for line 0"
+                    );
+                }
+                prev_first_line = Some(Rc::clone(&inc.lines[0]));
+            }
         });
     }
 }

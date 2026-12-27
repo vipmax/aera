@@ -37,8 +37,8 @@ use crate::quote::{
     slice_links_for_segment, slice_range_for_segment,
 };
 use crate::selection::{
-    HighlightRun, RenderedTextBlock, ResolvedSelection, SelectableText, SharedHighlights,
-    SharedLinks, clamp_char_boundary,
+    ActiveCaret, HighlightRun, RenderedTextBlock, ResolvedSelection, SelectableText,
+    SharedHighlights, SharedLinks, clamp_char_boundary,
 };
 use crate::theme::{CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COPY_SVG, ChatTheme};
 
@@ -72,24 +72,25 @@ pub(super) fn token_highlight_style(
     }
 }
 
-pub(super) fn highlight_code_block(
-    raw: &str,
-    code_lang: &str,
+fn highlight_code_lines(
+    slice: &str,
+    base_offset: usize,
+    lang: &'static str,
+    mut lex_state: aera_syntax::LexerState,
     theme: &ChatTheme,
-) -> Vec<HighlightRun> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let lang = aera_syntax::normalize_code_language(code_lang);
+    out: &mut Vec<HighlightRun>,
+) -> (usize, usize, aera_syntax::LexerState) {
     let default_style = HighlightStyle {
         color: Some(theme.text),
         ..Default::default()
     };
 
-    let mut out = Vec::new();
-    let mut line_start = 0;
-    let mut lex_state = aera_syntax::LexerState::Normal;
-    for line_with_nl in raw.split_inclusive('\n') {
+    let mut line_start = base_offset;
+    let mut stable_bytes = base_offset;
+    let mut stable_runs_len = out.len();
+    let mut stable_lexer_state = lex_state;
+
+    for line_with_nl in slice.split_inclusive('\n') {
         let line_content = line_with_nl.trim_end_matches(['\n', '\r']);
         let line_len = line_content.len();
         let mut cursor = 0;
@@ -119,7 +120,33 @@ pub(super) fn highlight_code_block(
             ));
         }
         line_start += line_with_nl.len();
+        if line_with_nl.ends_with('\n') {
+            stable_bytes = line_start;
+            stable_runs_len = out.len();
+            stable_lexer_state = lex_state;
+        }
     }
+    (stable_bytes, stable_runs_len, stable_lexer_state)
+}
+
+pub(super) fn highlight_code_block(
+    raw: &str,
+    code_lang: &str,
+    theme: &ChatTheme,
+) -> Vec<HighlightRun> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let lang = aera_syntax::normalize_code_language(code_lang);
+    let mut out = Vec::new();
+    let _ = highlight_code_lines(
+        raw,
+        0,
+        lang,
+        aera_syntax::LexerState::Normal,
+        theme,
+        &mut out,
+    );
     out
 }
 
@@ -252,6 +279,7 @@ impl ChatView {
         item: &ChatBlockItem,
         sticky: &StickyAvatarState,
         resolved_sel: Option<ResolvedSelection>,
+        active_caret: Option<ActiveCaret>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row_div = self.render_row_body(
@@ -259,6 +287,7 @@ impl ChatView {
             item,
             sticky,
             resolved_sel,
+            active_caret,
             true,
             &self.selection_state.rendered_texts,
             cx,
@@ -279,6 +308,7 @@ impl ChatView {
         item: &ChatBlockItem,
         sticky: &StickyAvatarState,
         resolved_sel: Option<ResolvedSelection>,
+        active_caret: Option<ActiveCaret>,
         allow_inline_avatar: bool,
         text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
@@ -349,23 +379,33 @@ impl ChatView {
             BlockKind::Quote => {
                 self.render_quote_block_with_registry(idx, item, resolved_sel, text_registry, cx)
             }
-            BlockKind::Code => {
-                self.render_code_block_with_registry(idx, item, resolved_sel, text_registry, cx)
-            }
+            BlockKind::Code => self.render_code_block_with_registry(
+                idx,
+                item,
+                resolved_sel,
+                active_caret,
+                text_registry,
+                cx,
+            ),
             BlockKind::Table => {
                 self.render_table_block_with_registry(idx, item, resolved_sel, text_registry, cx)
             }
-            BlockKind::ToolGroup => self.render_tool_group(idx, item, cx),
-            BlockKind::ToolCall => self.render_tool_call(idx, item, cx),
-            BlockKind::Thought => self.render_thought(idx, item, cx),
+            BlockKind::ToolGroup => self.render_tool_group(idx, item, active_caret, cx),
+            BlockKind::ToolCall => self.render_tool_call(idx, item, active_caret, cx),
+            BlockKind::Thought => self.render_thought(idx, item, active_caret, cx),
             BlockKind::Plan => self.render_plan_block(item),
-            BlockKind::Image => self.render_image_block(item, cx),
+            BlockKind::Image => self.render_image_block(idx, item, active_caret, cx),
             BlockKind::Files => self.render_files_block(item),
-            BlockKind::EditedFiles => self.render_edited_files_card(item, cx),
-            BlockKind::SubagentCard => self.render_subagent_card(item, cx),
-            BlockKind::SessionMessage => {
-                self.render_session_message(idx, item, resolved_sel, text_registry, cx)
-            }
+            BlockKind::EditedFiles => self.render_edited_files_card(idx, item, active_caret, cx),
+            BlockKind::SubagentCard => self.render_subagent_card(idx, item, active_caret, cx),
+            BlockKind::SessionMessage => self.render_session_message(
+                idx,
+                item,
+                resolved_sel,
+                active_caret,
+                text_registry,
+                cx,
+            ),
             BlockKind::ThematicBreak => div()
                 .w_full()
                 .py(px(4.))
@@ -610,34 +650,74 @@ impl ChatView {
                 highlights: Rc::clone(&self.render_cache.empty_highlights),
             };
         };
+        let mut cache = self.render_cache.code.borrow_mut();
+        if let Some(entry) = cache.get_mut(item.id)
+            && entry.code_lang == code_blk.lang.as_ref()
         {
-            let cache = self.render_cache.code.borrow();
-            if let Some(entry) = cache.get(item.id)
-                && entry.code_lang == code_blk.lang.as_ref()
-                && entry.raw_text.as_ref() == code_blk.code.as_str()
-            {
+            if entry.raw_text.as_ref() == code_blk.code.as_str() {
                 return CachedCodeRender {
                     raw: entry.raw_text.clone(),
                     lang: entry.lang_upper.clone(),
                     highlights: Rc::clone(&entry.highlights),
                 };
             }
+            if entry.stable_bytes > 0
+                && code_blk.code.len() >= entry.stable_bytes
+                && code_blk.code.as_bytes()[..entry.stable_bytes]
+                    == entry.raw_text.as_bytes()[..entry.stable_bytes]
+            {
+                let lang_enum = aera_syntax::normalize_code_language(&code_blk.lang);
+                let mut runs = Vec::with_capacity(entry.stable_runs_len + 16);
+                runs.extend_from_slice(&entry.highlights[..entry.stable_runs_len]);
+                let (stable_bytes, stable_runs_len, stable_lexer_state) = highlight_code_lines(
+                    &code_blk.code[entry.stable_bytes..],
+                    entry.stable_bytes,
+                    lang_enum,
+                    entry.stable_lexer_state,
+                    &self.theme,
+                    &mut runs,
+                );
+                let raw: SharedString = code_blk.code.clone().into();
+                let highlights = self.render_cache.intern_highlights(runs);
+                entry.raw_text = raw.clone();
+                entry.highlights = Rc::clone(&highlights);
+                entry.stable_bytes = stable_bytes;
+                entry.stable_runs_len = stable_runs_len;
+                entry.stable_lexer_state = stable_lexer_state;
+                return CachedCodeRender {
+                    raw,
+                    lang: entry.lang_upper.clone(),
+                    highlights,
+                };
+            }
         }
         let raw: SharedString = code_blk.code.clone().into();
         let lang: SharedString = code_blk.lang.to_uppercase().into();
-        let highlights = self.render_cache.intern_highlights(highlight_code_block(
-            &code_blk.code,
-            &code_blk.lang,
-            &self.theme,
-        ));
+        let mut runs = Vec::new();
+        let (stable_bytes, stable_runs_len, stable_lexer_state) = if code_blk.code.is_empty() {
+            (0, 0, aera_syntax::LexerState::Normal)
+        } else {
+            highlight_code_lines(
+                &code_blk.code,
+                0,
+                aera_syntax::normalize_code_language(&code_blk.lang),
+                aera_syntax::LexerState::Normal,
+                &self.theme,
+                &mut runs,
+            )
+        };
+        let highlights = self.render_cache.intern_highlights(runs);
         let limit = self.model.items.len().saturating_add(64).max(64);
-        self.render_cache.code.borrow_mut().insert_bounded(
+        cache.insert_bounded(
             item.id,
             CachedCodeBlock {
                 raw_text: raw.clone(),
                 code_lang: code_blk.lang.to_string(),
                 lang_upper: lang.clone(),
                 highlights: Rc::clone(&highlights),
+                stable_bytes,
+                stable_runs_len,
+                stable_lexer_state,
             },
             limit,
         );
@@ -1166,6 +1246,7 @@ impl ChatView {
         idx: usize,
         item: &ChatBlockItem,
         resolved_sel: Option<ResolvedSelection>,
+        active_caret: Option<ActiveCaret>,
         text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1187,7 +1268,15 @@ impl ChatView {
             && cb.fence_closed
             && let Some(scale_pct) = mermaid::is_mermaid_code_block(cb)
         {
-            return self.render_mermaid_block(idx, item, cb, scale_pct, resolved_sel, cx);
+            return self.render_mermaid_block(
+                idx,
+                item,
+                cb,
+                scale_pct,
+                resolved_sel,
+                active_caret,
+                cx,
+            );
         }
 
         let t = &self.theme;
@@ -1361,7 +1450,6 @@ impl ChatView {
                         slice_range_for_segment(Some(d.selected_range.clone()), &cell_range)
                     })
                     .collect();
-
                 let selectable = SelectableText::new(
                     item.id,
                     idx,

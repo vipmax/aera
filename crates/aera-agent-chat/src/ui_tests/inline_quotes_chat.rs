@@ -881,8 +881,8 @@ fn test_type_to_quote_from_chat_selection_preserves_copy_search_and_navigation(
         "floating Quote icon/pill must not be rendered for selection"
     );
 
-    // Navigation keys and leading space must NOT start inline quoting.
-    cx.simulate_keystrokes("up down left right space");
+    // Leading space must NOT start inline quoting or disturb the active selection.
+    cx.simulate_keystrokes("space");
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);

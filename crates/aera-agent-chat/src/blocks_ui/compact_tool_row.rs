@@ -64,6 +64,9 @@ pub(super) struct CompactToolRow {
     pub(super) row_height: Pixels,
     pub(super) zoom: f32,
     pub(super) font_weight: FontWeight,
+    pub(super) focused: bool,
+    pub(super) focus_bg: Hsla,
+    pub(super) focus_accent: Hsla,
     pub(super) header_cache: Rc<RefCell<BoundedBlockCache<CachedToolHeader>>>,
     pub(super) badge_cache: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
     pub(super) kind: CompactToolRowKind,
@@ -152,6 +155,42 @@ impl Element for CompactToolRow {
         cx: &mut App,
     ) {
         let inner_bounds = prepaint.inner_bounds;
+        if self.focused {
+            let highlight_bounds = Bounds::new(
+                point(
+                    inner_bounds.origin.x - px(6.),
+                    inner_bounds.origin.y - px(1.),
+                ),
+                size(
+                    inner_bounds.size.width + px(8.),
+                    inner_bounds.size.height + px(2.),
+                ),
+            );
+            window.paint_quad(quad(
+                highlight_bounds,
+                Corners::all(px(5.)),
+                self.focus_bg,
+                Edges::default(),
+                transparent_black(),
+                BorderStyle::default(),
+            ));
+            let indicator_h = (inner_bounds.size.height - px(4.)).max(px(8.));
+            let indicator_bounds = Bounds::new(
+                point(
+                    inner_bounds.origin.x - px(6.),
+                    inner_bounds.origin.y + (inner_bounds.size.height - indicator_h) * 0.5,
+                ),
+                size(px(2.), indicator_h),
+            );
+            window.paint_quad(quad(
+                indicator_bounds,
+                Corners::all(px(1.)),
+                self.focus_accent,
+                Edges::default(),
+                transparent_black(),
+                BorderStyle::default(),
+            ));
+        }
         let scale = self.zoom;
         let pill_width = PILL_WIDTH * scale;
         let chevron_size = CHEVRON_SIZE * scale;

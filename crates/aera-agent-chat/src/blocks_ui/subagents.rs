@@ -102,12 +102,15 @@ impl ChatView {
     ///   with `CompactToolRow` pills.
     pub(super) fn render_subagent_card(
         &self,
+        idx: usize,
         item: &ChatBlockItem,
+        active_caret: Option<crate::selection::ActiveCaret>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(card) = item.as_subagent_card() else {
             return div().into_any_element();
         };
+        let focused = active_caret.is_some_and(|c| c.item_idx == idx);
         let t = &self.theme;
         let is_active = card.state.is_active() || card.has_pending_approval;
         let is_error = card.state.is_error();
@@ -388,10 +391,18 @@ impl ChatView {
             .id(("subagent-card", item.id))
             .w_full()
             .min_w_0()
-            .px(px(if show_two_lines { 8. } else { 4. }))
+            .pl(px(if show_two_lines { 6. } else { 2. }))
+            .pr(px(if show_two_lines { 8. } else { 4. }))
             .py(px(if show_two_lines { 6. } else { 3. }))
             .rounded(px(if show_two_lines { 7. } else { 5. }))
-            .when(show_two_lines, |d| d.bg(t.surface))
+            .border_l_2()
+            .border_color(if focused {
+                t.accent
+            } else {
+                gpui::transparent_black()
+            })
+            .when(show_two_lines && !focused, |d| d.bg(t.surface))
+            .when(focused, |d| d.bg(hover_bg))
             .hover(move |s| s.bg(hover_bg))
             .cursor(CursorStyle::PointingHand)
             .flex()
@@ -563,6 +574,54 @@ impl ChatView {
             .insert_bounded(item_id, Rc::clone(&cached), 64);
         cached
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SessionMessageNavTarget {
+    Root,
+    Subagent(String),
+}
+
+impl SessionMessageNavTarget {
+    pub(crate) fn into_option(self) -> Option<String> {
+        match self {
+            Self::Root => None,
+            Self::Subagent(sid) => Some(sid),
+        }
+    }
+}
+
+impl ChatView {
+    pub(crate) fn session_message_nav_target(
+        &self,
+        msg: &SessionMessageBlock,
+    ) -> Option<SessionMessageNavTarget> {
+        let root_sid = self
+            .subagent_role
+            .as_ref()
+            .map(|r| r.root_session_id.as_str());
+        if msg.is_outgoing {
+            msg.recipient_session_id.as_ref().map(|sid| {
+                if root_sid == Some(sid.as_str()) {
+                    SessionMessageNavTarget::Root
+                } else {
+                    SessionMessageNavTarget::Subagent(sid.clone())
+                }
+            })
+        } else if let Some(root_id) = root_sid {
+            msg.sender_session_id.as_ref().map(|sid| {
+                if sid == root_id {
+                    SessionMessageNavTarget::Root
+                } else {
+                    SessionMessageNavTarget::Subagent(sid.clone())
+                }
+            })
+        } else {
+            msg.sender_session_id
+                .as_ref()
+                .map(|sid| SessionMessageNavTarget::Subagent(sid.clone()))
+        }
+    }
 
     /// Renders an inter-session `session_message` block (e.g. instructions from a parent
     /// agent to a child subagent, or a subagent's report back to the parent). Never rendered
@@ -572,6 +631,7 @@ impl ChatView {
         idx: usize,
         item: &ChatBlockItem,
         resolved_sel: Option<ResolvedSelection>,
+        active_caret: Option<crate::selection::ActiveCaret>,
         text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -586,33 +646,12 @@ impl ChatView {
         let item_id = item.id;
         let header_label = session_message_header_label(msg);
         let is_expanded = self.is_session_message_expanded(item);
-        let root_sid = self
-            .subagent_role
-            .as_ref()
-            .map(|r| r.root_session_id.as_str());
-        let nav_target: Option<Option<String>> = if msg.is_outgoing {
-            msg.recipient_session_id.as_ref().map(|sid| {
-                if root_sid == Some(sid.as_str()) {
-                    None
-                } else {
-                    Some(sid.clone())
-                }
-            })
-        } else if let Some(root_id) = root_sid {
-            msg.sender_session_id.as_ref().map(|sid| {
-                if sid == root_id {
-                    None
-                } else {
-                    Some(sid.clone())
-                }
-            })
-        } else {
-            msg.sender_session_id.as_ref().map(|sid| Some(sid.clone()))
-        };
+        let nav_target = self.session_message_nav_target(msg);
 
         let cached = self.cached_session_message(item_id, &msg.markdown);
 
         if !is_expanded {
+            let focused = active_caret.is_some_and(|c| c.item_idx == idx);
             let preview = cached.preview.clone();
             let jump_btn = nav_target.map(|target| {
                 div()
@@ -626,7 +665,11 @@ impl ChatView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        this.emit_subagent_navigate(target.clone(), ev.modifiers().shift, cx);
+                        this.emit_subagent_navigate(
+                            target.clone().into_option(),
+                            ev.modifiers().shift,
+                            cx,
+                        );
                     }))
             });
 
@@ -634,9 +677,17 @@ impl ChatView {
                 .id(("session-msg-collapsed", item_id))
                 .w_full()
                 .min_w_0()
-                .px(px(4.))
+                .pl(px(2.))
+                .pr(px(4.))
                 .py(px(3.))
                 .rounded(px(5.))
+                .border_l_2()
+                .border_color(if focused {
+                    t.accent
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(focused, |d| d.bg(hover_bg))
                 .hover(move |s| s.bg(hover_bg))
                 .cursor(CursorStyle::PointingHand)
                 .flex()
@@ -726,7 +777,11 @@ impl ChatView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    this.emit_subagent_navigate(target.clone(), ev.modifiers().shift, cx);
+                    this.emit_subagent_navigate(
+                        target.clone().into_option(),
+                        ev.modifiers().shift,
+                        cx,
+                    );
                 }))
         });
 
@@ -845,7 +900,8 @@ impl ChatView {
                                highlights: &SharedHighlights,
                                links: &SharedLinks,
                                base_offset: usize| {
-            let part_range = base_offset..base_offset + plain.len();
+            let part_end = base_offset + plain.len();
+            let part_range = base_offset..part_end;
             let part_sel = slice_range_for_segment(item_sel.clone(), &part_range);
             let part_quotes: Vec<Range<usize>> = drafts
                 .iter()
@@ -1024,6 +1080,7 @@ impl ChatView {
     pub(super) fn render_subagent_readonly_footer(
         &self,
         role: &SubagentRoleState,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
@@ -1084,7 +1141,7 @@ impl ChatView {
                                 .w_full()
                                 .min_w_0()
                                 .when_some(text_max_width, |d, w| d.max_w(px(w)))
-                                .child(self.render_permission_card(perm, cx)),
+                                .child(self.render_permission_card(perm, window, cx)),
                         ),
                 )
             })
