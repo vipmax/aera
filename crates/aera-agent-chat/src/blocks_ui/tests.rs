@@ -613,3 +613,221 @@ fn incremental_code_highlighting_matches_full_pass_across_multiline_comments_and
         );
     }
 }
+
+#[gpui::test]
+fn edited_files_card_suppresses_hover_on_scroll_until_pointer_moves(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
+
+    use crate::chat_view::{ChatView, bind_chat_keys};
+    use crate::model::{AuthorRole, ChatBlockItem, ListOp, TextKind};
+    use crate::text_input;
+    use crate::turn_diff::{EditedFileItem, EditedFilesSummary};
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        let mut items = Vec::new();
+        let mut id = 1u64;
+        for turn in 1..=25i32 {
+            items.push(
+                ChatBlockItem::text(
+                    id,
+                    turn,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    format!("Filler paragraph {turn} for scrollable chat viewport."),
+                    None,
+                )
+                .with_turn_bounds(true, true),
+            );
+            id += 1;
+        }
+        let summary = EditedFilesSummary {
+            files: vec![
+                EditedFileItem {
+                    path: "crates/aera-agent-chat/src/blocks_ui/mod.rs".to_string(),
+                    additions: 90,
+                    deletions: 23,
+                },
+                EditedFileItem {
+                    path: "crates/aera-agent-chat/src/blocks_ui/tests.rs".to_string(),
+                    additions: 49,
+                    deletions: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        items.push(ChatBlockItem::edited_files(id, 26, summary).with_turn_bounds(true, true));
+        v.model.items = items;
+        v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let ef_ix = cx.update(|_, cx| view.read(cx).model.items.len() - 1);
+    let ef_bounds = cx.update(|_, cx| {
+        view.read(cx)
+            .row_bounds(ef_ix)
+            .expect("edited files card bounds")
+    });
+    let scroll_pt = point(ef_bounds.center().x, ef_bounds.center().y);
+
+    assert!(
+        !cx.update(|_, cx| view.read(cx).list_state.is_hover_suppressed_on_scroll()),
+        "hover must not be suppressed before scrolling"
+    );
+
+    // Scrolling the chat suppresses hover backgrounds and keeps them suppressed
+    // even after momentum settles, until the user deliberately moves the pointer.
+    cx.simulate_event(ScrollEvent {
+        position: scroll_pt,
+        delta: ScrollDelta::Pixels(point(px(0.), px(60.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, _| {
+            v.list_state.expire_interactive_scroll_cooldown_for_test();
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.update(|_, cx| view.read(cx).list_state.is_hover_suppressed_on_scroll()),
+        "hover must remain suppressed after scroll until pointer moves"
+    );
+
+    // Deliberate pointer movement restores hover and invalidates cached EditedFiles row.
+    cx.simulate_mouse_move(
+        point(scroll_pt.x + px(14.), scroll_pt.y + px(4.)),
+        None,
+        Modifiers::default(),
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        !cx.update(|_, cx| view.read(cx).list_state.is_hover_suppressed_on_scroll()),
+        "pointer movement must restore hover"
+    );
+}
+
+#[gpui::test]
+fn tool_group_and_tool_call_hover_highlights_and_suppresses_on_scroll(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
+
+    use crate::chat_view::{ChatView, bind_chat_keys};
+    use crate::model::{
+        AuthorRole, ChatBlockItem, ListOp, TextKind, ToolBadge, ToolCallBlock, ToolStatus,
+    };
+    use crate::text_input;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        let mut items = Vec::new();
+        let mut id = 1u64;
+        for turn in 1..=20i32 {
+            items.push(
+                ChatBlockItem::text(
+                    id,
+                    turn,
+                    AuthorRole::Agent,
+                    TextKind::Paragraph,
+                    format!("Filler paragraph {turn} for scrollable chat viewport."),
+                    None,
+                )
+                .with_turn_bounds(true, true),
+            );
+            id += 1;
+        }
+        let mut group =
+            ChatBlockItem::tool_group(id, 21, 1, "Worked (1 read)").with_turn_bounds(true, false);
+        group.expanded = true;
+        items.push(group);
+        id += 1;
+        let mut tc = ChatBlockItem::tool_call(
+            id,
+            21,
+            ToolCallBlock {
+                tool_id: "t-read".into(),
+                badge: ToolBadge::Read,
+                status: ToolStatus::Completed,
+                title: "Read src/main.rs".into(),
+                detail: "fn main() {}".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        )
+        .with_turn_bounds(false, true);
+        tc.group_id = 1;
+        items.push(tc);
+        v.model.items = items;
+        v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (group_id, group_bounds, tool_id, tool_bounds) = cx.update(|_, cx| {
+        let v = view.read(cx);
+        let g_ix = v.model.items.len() - 2;
+        let t_ix = v.model.items.len() - 1;
+        (
+            v.model.items[g_ix].id,
+            v.row_bounds(g_ix).expect("tool group bounds"),
+            v.model.items[t_ix].id,
+            v.row_bounds(t_ix).expect("tool call bounds"),
+        )
+    });
+
+    // Hovering "Worked" group highlights it.
+    let group_pt = point(group_bounds.center().x, group_bounds.center().y);
+    cx.simulate_mouse_move(group_pt, None, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).render_cache.hovered_tool_row.get()),
+        Some(group_id)
+    );
+
+    // Moving onto the tool call highlights the tool call.
+    let tool_pt = point(tool_bounds.center().x, tool_bounds.center().y);
+    cx.simulate_mouse_move(tool_pt, None, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).render_cache.hovered_tool_row.get()),
+        Some(tool_id)
+    );
+
+    // Scrolling suppresses hover even while pointer stays over the viewport.
+    cx.simulate_event(ScrollEvent {
+        position: tool_pt,
+        delta: ScrollDelta::Pixels(point(px(0.), px(60.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.update(|_, cx| view.read(cx).list_state.is_hover_suppressed_on_scroll()),
+        "scroll must suppress tool row hover"
+    );
+
+    // Deliberate pointer movement restores hover detection.
+    cx.simulate_mouse_move(
+        point(tool_pt.x + px(14.), tool_pt.y),
+        None,
+        Modifiers::default(),
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        !cx.update(|_, cx| view.read(cx).list_state.is_hover_suppressed_on_scroll()),
+        "deliberate pointer move must restore tool row hover"
+    );
+}

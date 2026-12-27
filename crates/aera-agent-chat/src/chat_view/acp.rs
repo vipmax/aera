@@ -803,6 +803,7 @@ impl ChatView {
                         self.render_cache.mermaid_states.borrow_mut().clear();
                         self.render_cache.pending_mermaid_retain.set(false);
                         self.render_cache.pressed_tool_row.set(None);
+                        self.render_cache.hovered_tool_row.set(None);
                         self.render_cache.hovered_review_item.set(None);
                         self.render_cache.shaped_texts.borrow_mut().clear();
                         self.overlays.zoom_pill.clear();

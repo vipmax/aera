@@ -737,6 +737,7 @@ pub(crate) struct ChatRenderCache {
     pub(crate) badge_labels: Rc<RefCell<Vec<(ToolBadge, Hsla, ShapedLine)>>>,
     pub(crate) edited_files: RefCell<BoundedBlockCache<CachedEditedFilesCard>>,
     pub(crate) pressed_tool_row: Rc<Cell<Option<(u64, bool)>>>,
+    pub(crate) hovered_tool_row: Cell<Option<u64>>,
     pub(crate) hovered_review_item: Cell<Option<u64>>,
     pub(crate) shaped_texts: Rc<RefCell<ShapedTextCache>>,
     pub(crate) row_cache: ChatRowCache,
@@ -782,6 +783,7 @@ impl ChatRenderCache {
         self.tool_headers.borrow_mut().clear();
         self.edited_files.borrow_mut().clear();
         self.pressed_tool_row.set(None);
+        self.hovered_tool_row.set(None);
         self.hovered_review_item.set(None);
         self.shaped_texts.borrow_mut().clear();
         self.row_cache.clear();
@@ -1975,6 +1977,7 @@ impl ChatView {
                 badge_labels: Rc::new(RefCell::new(Vec::new())),
                 edited_files: RefCell::new(BoundedBlockCache::new()),
                 pressed_tool_row: Rc::new(Cell::new(None)),
+                hovered_tool_row: Cell::new(None),
                 hovered_review_item: Cell::new(None),
                 shaped_texts: Rc::new(RefCell::new(ShapedTextCache::new())),
                 row_cache: ChatRowCache::default(),
@@ -2533,7 +2536,9 @@ impl Render for ChatView {
                 .when(
                     !self.selection_state.is_selecting
                         && (self.selection_state.hovered_link.is_some()
-                            || self.render_cache.hovered_review_item.get().is_some()),
+                            || (!self.list_state.is_hover_suppressed_on_scroll()
+                                && (self.render_cache.hovered_review_item.get().is_some()
+                                    || self.render_cache.hovered_tool_row.get().is_some()))),
                     |d| d.cursor(CursorStyle::PointingHand),
                 )
                 .flex()

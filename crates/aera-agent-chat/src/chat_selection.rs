@@ -896,7 +896,17 @@ impl ChatView {
             else {
                 continue;
             };
-            if !inner_bounds.contains(&pos) {
+            let hit_bounds = Bounds::new(
+                point(
+                    inner_bounds.origin.x - px(6.),
+                    inner_bounds.origin.y - px(1.),
+                ),
+                size(
+                    inner_bounds.size.width + px(8.),
+                    inner_bounds.size.height + px(3.),
+                ),
+            );
+            if !hit_bounds.contains(&pos) {
                 continue;
             }
             let is_review = has_review
@@ -969,6 +979,10 @@ impl ChatView {
         if self.selection_state.hovered_link.take().is_some() {
             changed = true;
         }
+        if self.render_cache.hovered_tool_row.get().is_some() {
+            self.render_cache.hovered_tool_row.set(None);
+            changed = true;
+        }
         if self.render_cache.hovered_review_item.get().is_some() {
             self.render_cache.hovered_review_item.set(None);
             changed = true;
@@ -986,27 +1000,33 @@ impl ChatView {
     ) {
         if !self.selection_state.is_selecting {
             let vp = self.list_state.viewport_bounds();
-            let in_viewport = if self.list_state.has_hitbox() {
-                self.list_state.is_viewport_hovered(window)
-            } else {
-                f32::from(vp.size.height) <= 0.0 || vp.contains(&ev.position)
-            };
+            let suppress_hover = self.list_state.is_hover_suppressed_on_scroll();
+            let in_viewport = !suppress_hover
+                && if self.list_state.has_hitbox() {
+                    self.list_state.is_viewport_hovered(window)
+                } else {
+                    f32::from(vp.size.height) <= 0.0 || vp.contains(&ev.position)
+                };
             let hovered = if in_viewport {
                 let blocks = self.selection_state.rendered_texts.borrow();
                 hit_test_link(&blocks, ev.position)
             } else {
                 None
             };
-            let next_review = if in_viewport && hovered.is_none() {
+            let tool_hit = if in_viewport && hovered.is_none() {
                 self.hit_test_compact_tool_row(ev.position)
-                    .filter(|hit| hit.is_review)
-                    .map(|hit| hit.item_id)
             } else {
                 None
             };
+            let next_tool_row = tool_hit.map(|hit| hit.item_id);
+            let next_review = tool_hit.filter(|hit| hit.is_review).map(|hit| hit.item_id);
             let mut changed = false;
             if self.selection_state.hovered_link != hovered {
                 self.selection_state.hovered_link = hovered;
+                changed = true;
+            }
+            if self.render_cache.hovered_tool_row.get() != next_tool_row {
+                self.render_cache.hovered_tool_row.set(next_tool_row);
                 changed = true;
             }
             if self.render_cache.hovered_review_item.get() != next_review {

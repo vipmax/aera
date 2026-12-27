@@ -122,6 +122,7 @@ impl ChatView {
         let sid_cancel = card.session_id.clone();
         let can_cancel = card.can_cancel && card.state.is_active();
         let hover_bg = t.hover;
+        let suppress_hover = self.list_state.is_hover_suppressed_on_scroll();
         let scale = t.text_scale();
         let cwd_chip = card.cwd.as_deref().map(short_cwd_label);
         let tool_count_text = (card.tool_count > 0).then(|| {
@@ -186,7 +187,9 @@ impl ChatView {
                 .py(px(1.5))
                 .rounded(px(4.))
                 .bg(danger.opacity(0.14))
-                .hover(move |s| s.bg(danger.opacity(0.24)))
+                .when(!suppress_hover, |d| {
+                    d.hover(move |s| s.bg(danger.opacity(0.24)))
+                })
                 .cursor(CursorStyle::PointingHand)
                 .text_size(aera_ui::rem_px(10.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -254,7 +257,9 @@ impl ChatView {
             .justify_center()
             .flex_shrink_0()
             .cursor(CursorStyle::PointingHand)
-            .hover(move |s| s.bg(split_btn_hover_bg))
+            .when(!suppress_hover, |d| {
+                d.hover(move |s| s.bg(split_btn_hover_bg))
+            })
             .tooltip(|_, cx| crate::agent_panel::HeaderTooltip::new("Open in new panel", cx))
             .child(
                 svg()
@@ -403,7 +408,7 @@ impl ChatView {
             })
             .when(show_two_lines && !focused, |d| d.bg(t.surface))
             .when(focused, |d| d.bg(hover_bg))
-            .hover(move |s| s.bg(hover_bg))
+            .when(!suppress_hover, |d| d.hover(move |s| s.bg(hover_bg)))
             .cursor(CursorStyle::PointingHand)
             .flex()
             .flex_col()
@@ -643,6 +648,7 @@ impl ChatView {
         }
         let t = &self.theme;
         let hover_bg = t.hover;
+        let suppress_hover = self.list_state.is_hover_suppressed_on_scroll();
         let item_id = item.id;
         let header_label = session_message_header_label(msg);
         let is_expanded = self.is_session_message_expanded(item);
@@ -658,7 +664,7 @@ impl ChatView {
                     .id(("session-msg-jump", item_id))
                     .p(px(2.))
                     .rounded(px(4.))
-                    .hover(move |s| s.bg(hover_bg))
+                    .when(!suppress_hover, |d| d.hover(move |s| s.bg(hover_bg)))
                     .cursor(CursorStyle::PointingHand)
                     .flex_shrink_0()
                     .child(svg().data(ARROW_RIGHT_SVG).size(px(12.)).text_color(t.dim))
@@ -688,7 +694,7 @@ impl ChatView {
                     gpui::transparent_black()
                 })
                 .when(focused, |d| d.bg(hover_bg))
-                .hover(move |s| s.bg(hover_bg))
+                .when(!suppress_hover, |d| d.hover(move |s| s.bg(hover_bg)))
                 .cursor(CursorStyle::PointingHand)
                 .flex()
                 .items_center()
@@ -759,7 +765,7 @@ impl ChatView {
                 .px(px(5.))
                 .py(px(1.5))
                 .rounded(px(4.))
-                .hover(move |s| s.bg(hover_bg))
+                .when(!suppress_hover, |d| d.hover(move |s| s.bg(hover_bg)))
                 .cursor(CursorStyle::PointingHand)
                 .flex()
                 .items_center()

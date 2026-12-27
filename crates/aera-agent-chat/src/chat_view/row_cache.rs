@@ -522,6 +522,8 @@ const ROW_FLAG_IS_LIVE_STREAMING: u16 = 1 << 8;
 const ROW_FLAG_IS_REVERTING: u16 = 1 << 9;
 const ROW_FLAG_ALLOW_INCOMPLETE_LINKS: u16 = 1 << 10;
 const ROW_FLAG_HOVERED_REVIEW: u16 = 1 << 11;
+const ROW_FLAG_SUPPRESS_HOVER: u16 = 1 << 12;
+const ROW_FLAG_HOVERED_TOOL_ROW: u16 = 1 << 13;
 
 const ROW_LAYOUT_FLAGS_MASK: u16 = ROW_FLAG_PREV_THEMATIC_BREAK
     | ROW_FLAG_NEXT_SAME_TURN
@@ -1111,8 +1113,23 @@ impl ChatView {
         if self.model.is_streaming && idx + 1 == self.model.items.len() {
             flags |= ROW_FLAG_ALLOW_INCOMPLETE_LINKS;
         }
-        if self.render_cache.hovered_review_item.get() == Some(item.id) {
+        let suppress_hover = self.list_state.is_hover_suppressed_on_scroll();
+        if !suppress_hover && self.render_cache.hovered_tool_row.get() == Some(item.id) {
+            flags |= ROW_FLAG_HOVERED_TOOL_ROW;
+        }
+        if !suppress_hover && self.render_cache.hovered_review_item.get() == Some(item.id) {
             flags |= ROW_FLAG_HOVERED_REVIEW;
+        }
+        if suppress_hover
+            && matches!(
+                item.kind(),
+                BlockKind::EditedFiles
+                    | BlockKind::SubagentCard
+                    | BlockKind::SessionMessage
+                    | BlockKind::Code
+            )
+        {
+            flags |= ROW_FLAG_SUPPRESS_HOVER;
         }
         let new_key = CachedRowContentKey {
             idx,

@@ -60,6 +60,8 @@ impl ChatView {
         let is_active = self.model.is_tool_group_active(item.group_id);
         let scale = self.theme.text_scale();
         let focused = active_caret.is_some_and(|c| c.item_idx == idx);
+        let hovered = !self.list_state.is_hover_suppressed_on_scroll()
+            && self.render_cache.hovered_tool_row.get() == Some(item.id);
         let row = CompactToolRow {
             chat_view: cx.entity(),
             item_id: item.id,
@@ -68,6 +70,7 @@ impl ChatView {
             zoom: scale,
             font_weight: self.theme.font_weight,
             focused,
+            hovered,
             focus_bg: self.theme.hover,
             focus_accent: self.theme.accent,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
@@ -75,12 +78,12 @@ impl ChatView {
             kind: CompactToolRowKind::Group {
                 is_active,
                 expanded,
-                text_color: if is_active || focused {
+                text_color: if is_active || focused || hovered {
                     self.theme.fg
                 } else {
                     self.theme.dim
                 },
-                chevron_color: if focused {
+                chevron_color: if focused || hovered {
                     self.theme.fg
                 } else {
                     self.theme.dim
@@ -132,6 +135,10 @@ impl ChatView {
             });
 
         let scale = t.text_scale();
+        let suppress_hover = self.list_state.is_hover_suppressed_on_scroll();
+        let hovered = !suppress_hover && self.render_cache.hovered_tool_row.get() == Some(item.id);
+        let hovered_review =
+            !suppress_hover && self.render_cache.hovered_review_item.get() == Some(item.id);
         let row = CompactToolRow {
             chat_view: cx.entity(),
             item_id: item.id,
@@ -140,6 +147,7 @@ impl ChatView {
             zoom: scale,
             font_weight: t.font_weight,
             focused,
+            hovered,
             focus_bg: t.hover,
             focus_accent: t.accent,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
@@ -152,18 +160,18 @@ impl ChatView {
                     && tool.status == ToolStatus::Failed
                 {
                     t.danger
-                } else if has_diffs || focused {
+                } else if has_diffs || focused || hovered {
                     t.fg
                 } else {
                     t.muted
                 },
                 added_color: self.render_cache.tool_mb_theme.fg_added.into(),
                 deleted_color: self.render_cache.tool_mb_theme.fg_deleted.into(),
-                hover_bg: t.hover,
+                hover_bg: t.hover_strong,
                 has_diffs,
                 added_lines,
                 deleted_lines,
-                hovered_review: self.render_cache.hovered_review_item.get() == Some(item.id),
+                hovered_review,
             },
         };
 
@@ -201,6 +209,8 @@ impl ChatView {
         let expanded = item.expanded;
         let has_body = !thought.detail.is_empty();
         let focused = active_caret.is_some_and(|c| c.item_idx == idx);
+        let hovered = !self.list_state.is_hover_suppressed_on_scroll()
+            && self.render_cache.hovered_tool_row.get() == Some(item.id);
         let scale = t.text_scale();
         let row = CompactToolRow {
             chat_view: cx.entity(),
@@ -210,6 +220,7 @@ impl ChatView {
             zoom: scale,
             font_weight: t.font_weight,
             focused,
+            hovered,
             focus_bg: t.hover,
             focus_accent: t.accent,
             header_cache: Rc::clone(&self.render_cache.tool_headers),
@@ -217,8 +228,8 @@ impl ChatView {
             kind: CompactToolRowKind::Thought {
                 badge_bg: t.control,
                 badge_fg: t.muted,
-                title_color: if focused { t.fg } else { t.muted },
-                chevron_color: if focused { t.fg } else { t.dim },
+                title_color: if focused || hovered { t.fg } else { t.muted },
+                chevron_color: if focused || hovered { t.fg } else { t.dim },
                 expanded,
                 has_body,
             },
@@ -313,6 +324,7 @@ impl ChatView {
 
         let card_bg = t.bg.blend(t.accent.alpha(0.06));
         let btn_bg = t.bg.blend(t.fg.alpha(0.06));
+        let suppress_hover = self.list_state.is_hover_suppressed_on_scroll();
         let btn_hover = t.bg.blend(t.fg.alpha(0.12));
         let divider_bg = t.fg.alpha(0.08);
 
@@ -409,7 +421,9 @@ impl ChatView {
                                         .items_center()
                                         .justify_center()
                                         .when(!is_reverting, |btn| {
-                                            btn.cursor_pointer().hover(move |s| s.bg(btn_hover))
+                                            btn.cursor_pointer().when(!suppress_hover, |btn| {
+                                                btn.hover(move |s| s.bg(btn_hover))
+                                            })
                                         })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
@@ -445,7 +459,9 @@ impl ChatView {
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(btn_hover))
+                                        .when(!suppress_hover, |d| {
+                                            d.hover(move |s| s.bg(btn_hover))
+                                        })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
@@ -508,13 +524,7 @@ impl ChatView {
             let char_w = 11.5 * scale * 0.64;
 
             card = card.child(div().h(px(1.)).mx(px(10.)).bg(divider_bg));
-            let mut rows = div()
-                .w_full()
-                .px(px(4.))
-                .py(px(4.))
-                .flex()
-                .flex_col()
-                .gap(px(2.));
+            let mut rows = div().w_full().px(px(4.)).py(px(3.)).flex().flex_col();
             for (file_ix, (file, row_cache)) in
                 summary.files.iter().zip(cached.rows.iter()).enumerate()
             {
@@ -570,25 +580,10 @@ impl ChatView {
                 rows = rows.child(
                     div()
                         .id(("ef-row", row_key))
+                        .group("ef-row")
                         .w_full()
-                        .overflow_hidden()
-                        .pl(px(6.))
-                        .pr(px(8.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .border_l_2()
-                        .border_color(if row_focused {
-                            t.accent
-                        } else {
-                            Hsla::transparent_black()
-                        })
-                        .when(row_focused, |d| d.bg(btn_hover))
+                        .py(px(1.))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(btn_hover))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -598,69 +593,102 @@ impl ChatView {
                         }))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .w_full()
                                 .overflow_hidden()
+                                .pl(px(6.))
+                                .pr(px(8.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .border_l_2()
+                                .border_color(if row_focused {
+                                    t.accent
+                                } else {
+                                    Hsla::transparent_black()
+                                })
+                                .when(row_focused, |d| d.bg(btn_hover))
+                                .when(!suppress_hover, |d| {
+                                    d.group_hover("ef-row", move |s| s.bg(btn_hover))
+                                })
                                 .flex()
                                 .items_center()
-                                .gap(px(7.))
-                                .when_some(file_icon, gpui::ParentElement::child)
+                                .justify_between()
+                                .gap(px(10.))
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
-                                        .when(!show_dir, gpui::Styled::flex_1)
-                                        .font(aera_ui::monospace_font())
-                                        .text_size(t.scaled_px(11.5))
-                                        .font_weight(t.bold_weight())
-                                        .text_color(if is_reverted { t.muted } else { t.fg })
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(row_cache.filename.clone()),
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .when_some(file_icon, gpui::ParentElement::child)
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .when(!show_dir, gpui::Styled::flex_1)
+                                                .font(aera_ui::monospace_font())
+                                                .text_size(t.scaled_px(11.5))
+                                                .font_weight(t.bold_weight())
+                                                .text_color(if is_reverted {
+                                                    t.muted
+                                                } else {
+                                                    t.fg
+                                                })
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .child(row_cache.filename.clone()),
+                                        )
+                                        .when(show_dir, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font(aera_ui::monospace_font())
+                                                    .text_size(t.scaled_px(11.5))
+                                                    .font_weight(t.font_weight)
+                                                    .text_color(t.muted)
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(row_cache.directory.clone()),
+                                            )
+                                        }),
                                 )
-                                .when(show_dir, |d| {
+                                .when(show_row_stats, |d| {
                                     d.child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font(aera_ui::monospace_font())
-                                            .text_size(t.scaled_px(11.5))
-                                            .font_weight(t.font_weight)
-                                            .text_color(t.muted)
-                                            .whitespace_nowrap()
-                                            .truncate()
-                                            .child(row_cache.directory.clone()),
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .when_some(
+                                                row_cache.added_label.clone(),
+                                                |el, label| {
+                                                    el.child(
+                                                        div()
+                                                            .font(aera_ui::monospace_font())
+                                                            .text_size(t.scaled_px(11.5))
+                                                            .font_weight(t.bold_weight())
+                                                            .text_color(fg_added)
+                                                            .child(label),
+                                                    )
+                                                },
+                                            )
+                                            .when_some(
+                                                row_cache.deleted_label.clone(),
+                                                |el, label| {
+                                                    el.child(
+                                                        div()
+                                                            .font(aera_ui::monospace_font())
+                                                            .text_size(t.scaled_px(11.5))
+                                                            .font_weight(t.bold_weight())
+                                                            .text_color(fg_deleted)
+                                                            .child(label),
+                                                    )
+                                                },
+                                            ),
                                     )
                                 }),
-                        )
-                        .when(show_row_stats, |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .when_some(row_cache.added_label.clone(), |el, label| {
-                                        el.child(
-                                            div()
-                                                .font(aera_ui::monospace_font())
-                                                .text_size(t.scaled_px(11.5))
-                                                .font_weight(t.bold_weight())
-                                                .text_color(fg_added)
-                                                .child(label),
-                                        )
-                                    })
-                                    .when_some(row_cache.deleted_label.clone(), |el, label| {
-                                        el.child(
-                                            div()
-                                                .font(aera_ui::monospace_font())
-                                                .text_size(t.scaled_px(11.5))
-                                                .font_weight(t.bold_weight())
-                                                .text_color(fg_deleted)
-                                                .child(label),
-                                        )
-                                    }),
-                            )
-                        }),
+                        ),
                 );
             }
             card = card.child(rows);

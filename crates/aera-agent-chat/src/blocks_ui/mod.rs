@@ -1282,6 +1282,7 @@ impl ChatView {
         let t = &self.theme;
         let accent = t.accent;
         let hover_bg = t.hover;
+        let suppress_hover = self.list_state.is_hover_suppressed_on_scroll();
         let CachedCodeRender {
             raw,
             lang,
@@ -1344,7 +1345,7 @@ impl ChatView {
                             .group("copy-code-btn")
                             .p(px(4.))
                             .rounded(px(5.))
-                            .hover(move |s| s.bg(hover_bg))
+                            .when(!suppress_hover, |d| d.hover(move |s| s.bg(hover_bg)))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -1354,7 +1355,11 @@ impl ChatView {
                                     .data(COPY_SVG)
                                     .size(aera_ui::icon_px(13.))
                                     .text_color(t.muted)
-                                    .group_hover("copy-code-btn", move |s| s.text_color(accent)),
+                                    .when(!suppress_hover, |s| {
+                                        s.group_hover("copy-code-btn", move |s| {
+                                            s.text_color(accent)
+                                        })
+                                    }),
                             )
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();

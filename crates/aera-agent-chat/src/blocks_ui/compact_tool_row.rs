@@ -65,6 +65,7 @@ pub(super) struct CompactToolRow {
     pub(super) zoom: f32,
     pub(super) font_weight: FontWeight,
     pub(super) focused: bool,
+    pub(super) hovered: bool,
     pub(super) focus_bg: Hsla,
     pub(super) focus_accent: Hsla,
     pub(super) header_cache: Rc<RefCell<BoundedBlockCache<CachedToolHeader>>>,
@@ -155,7 +156,7 @@ impl Element for CompactToolRow {
         cx: &mut App,
     ) {
         let inner_bounds = prepaint.inner_bounds;
-        if self.focused {
+        if self.focused || self.hovered {
             let highlight_bounds = Bounds::new(
                 point(
                     inner_bounds.origin.x - px(6.),
@@ -174,6 +175,8 @@ impl Element for CompactToolRow {
                 transparent_black(),
                 BorderStyle::default(),
             ));
+        }
+        if self.focused {
             let indicator_h = (inner_bounds.size.height - px(4.)).max(px(8.));
             let indicator_bounds = Bounds::new(
                 point(

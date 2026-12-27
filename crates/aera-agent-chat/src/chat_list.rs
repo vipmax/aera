@@ -77,7 +77,11 @@ impl std::fmt::Debug for ChatList {
 }
 
 #[derive(Clone)]
-pub struct ChatListState(Rc<RefCell<StateInner>>, Rc<Cell<Bounds<Pixels>>>);
+pub struct ChatListState(
+    Rc<RefCell<StateInner>>,
+    Rc<Cell<Bounds<Pixels>>>,
+    Rc<Cell<bool>>,
+);
 
 impl std::fmt::Debug for ChatListState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -134,7 +138,6 @@ struct StateInner {
     last_wheel_event_at: Option<Instant>,
     last_handled_scroll_at: Option<Instant>,
     last_handled_scroll_pos: Option<Point<Pixels>>,
-    suppress_cursor_on_scroll: bool,
     scroll_keep_alive_until: Option<Instant>,
     scroll_anchor: Option<ListOffset>,
     pending_anchor_clamp: bool,
@@ -216,7 +219,6 @@ impl ChatListState {
                 last_wheel_event_at: None,
                 last_handled_scroll_at: None,
                 last_handled_scroll_pos: None,
-                suppress_cursor_on_scroll: false,
                 scroll_keep_alive_until: None,
                 scroll_anchor: None,
                 pending_anchor_clamp: false,
@@ -229,6 +231,7 @@ impl ChatListState {
                 scroll_handler: None,
             })),
             Rc::new(Cell::new(Bounds::default())),
+            Rc::new(Cell::new(false)),
         );
         state.splice(0..0, item_count);
         state
@@ -365,7 +368,7 @@ impl ChatListState {
             last_wheel_event_at: s.last_wheel_event_at,
             last_handled_scroll_at: s.last_handled_scroll_at,
             last_handled_scroll_pos: s.last_handled_scroll_pos,
-            suppress_cursor_on_scroll: s.suppress_cursor_on_scroll,
+            suppress_cursor_on_scroll: self.2.get(),
             scroll_keep_alive_until: s.scroll_keep_alive_until,
             ongoing_scroll: s.ongoing_scroll,
         };
@@ -401,7 +404,7 @@ impl ChatListState {
             s.ongoing_scroll = g.ongoing_scroll;
             s.last_handled_scroll_at = g.last_handled_scroll_at;
             s.last_handled_scroll_pos = g.last_handled_scroll_pos;
-            s.suppress_cursor_on_scroll = g.suppress_cursor_on_scroll;
+            self.2.set(g.suppress_cursor_on_scroll);
             if s.smooth_scroll_enabled {
                 s.pending_smooth_delta_y = g.pending_smooth_delta_y;
                 s.smooth_remaining_secs = g.smooth_remaining_secs;
@@ -436,7 +439,7 @@ impl ChatListState {
             s.last_wheel_event_at = None;
             s.last_handled_scroll_at = None;
             s.last_handled_scroll_pos = None;
-            s.suppress_cursor_on_scroll = false;
+            self.2.set(false);
             s.scroll_keep_alive_until = None;
             s.pending_anchor_clamp = false;
             s.pending_reveal = None;
@@ -782,9 +785,13 @@ impl ChatListState {
         true
     }
 
+    pub(crate) fn is_hover_suppressed_on_scroll(&self) -> bool {
+        self.2.get()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_cursor_suppressed_on_scroll_for_test(&self) -> bool {
-        self.0.borrow().suppress_cursor_on_scroll
+        self.2.get()
     }
 
     pub fn is_viewport_hovered(&self, window: &Window) -> bool {
@@ -1821,7 +1828,7 @@ impl Element for ChatList {
                 if !matches!(handling, ScrollHandling::NoDelta) {
                     s.last_handled_scroll_at = Some(now);
                     s.last_handled_scroll_pos = Some(event.position);
-                    s.suppress_cursor_on_scroll = true;
+                    list_state.2.set(true);
                 }
 
                 match handling {
@@ -1844,34 +1851,30 @@ impl Element for ChatList {
             }
         });
 
-        let suppress_cursor = self.state.0.borrow().suppress_cursor_on_scroll;
+        let suppress_cursor = self.state.2.get();
         if suppress_cursor {
             let list_state_move = self.state.clone();
             window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture {
-                    let mut s = list_state_move.0.borrow_mut();
-                    if s.suppress_cursor_on_scroll {
-                        let moved = s.last_handled_scroll_pos.is_none_or(|p| {
-                            let dx = f32::from(event.position.x - p.x);
-                            let dy = f32::from(event.position.y - p.y);
-                            dx * dx + dy * dy > CURSOR_RESTORE_MOVE_SLOP_SQ
-                        });
-                        if moved {
-                            s.suppress_cursor_on_scroll = false;
-                            cx.notify(current_view);
-                        }
+                if phase == DispatchPhase::Capture && list_state_move.2.get() {
+                    let s = list_state_move.0.borrow();
+                    let moved = s.last_handled_scroll_pos.is_none_or(|p| {
+                        let dx = f32::from(event.position.x - p.x);
+                        let dy = f32::from(event.position.y - p.y);
+                        dx * dx + dy * dy > CURSOR_RESTORE_MOVE_SLOP_SQ
+                    });
+                    drop(s);
+                    if moved {
+                        list_state_move.2.set(false);
+                        cx.notify(current_view);
                     }
                 }
             });
 
             let list_state_down = self.state.clone();
             window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture {
-                    let mut s = list_state_down.0.borrow_mut();
-                    if s.suppress_cursor_on_scroll {
-                        s.suppress_cursor_on_scroll = false;
-                        cx.notify(current_view);
-                    }
+                if phase == DispatchPhase::Capture && list_state_down.2.get() {
+                    list_state_down.2.set(false);
+                    cx.notify(current_view);
                 }
             });
         }
