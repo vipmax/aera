@@ -1447,6 +1447,9 @@ impl ChatView {
         let hover_bg = t.hover;
         let fg = t.fg;
         let muted = t.muted;
+        let accent = t.accent;
+        let accent_fg = t.accent_fg;
+        let accent_hover = t.accent_hover;
         let zoom = t.zoom();
         let icon_scale = aera_ui::icon_scale();
         let row_h = px((16.0 * zoom).max(11.0 * icon_scale + 4.0));
@@ -1466,21 +1469,6 @@ impl ChatView {
             && !self.acp.is_auth_required()
             && (!self.acp.is_acp || self.acp.cmd_tx.is_some());
         let count = self.queue.queued_prompts.len();
-        let status_col_w = (count > 1).then(|| {
-            if is_paused {
-                if count >= 1000 {
-                    aera_ui::rem_px(56.)
-                } else {
-                    aera_ui::rem_px(52.)
-                }
-            } else if count >= 1000 {
-                aera_ui::rem_px(54.)
-            } else if count >= 100 {
-                aera_ui::rem_px(46.)
-            } else {
-                aera_ui::rem_px(40.)
-            }
-        });
 
         div().w_full().flex().flex_col().gap(px(10.)).children(
             self.queue
@@ -1491,11 +1479,11 @@ impl ChatView {
                     let item_id = item.id;
                     let is_next = ix == 0 && !is_paused;
                     let input_entity = item.input.clone();
-                    let status_label: SharedString = if is_paused {
+                    let status_tooltip: SharedString = if is_paused {
                         if ix == 0 {
                             "Paused".into()
                         } else {
-                            format!("#{}", ix + 1).into()
+                            format!("Queued #{}", ix + 1).into()
                         }
                     } else if is_next {
                         if count == 1 {
@@ -1504,10 +1492,11 @@ impl ChatView {
                             "Next".into()
                         }
                     } else {
-                        format!("#{}", ix + 1).into()
+                        format!("Queued #{}", ix + 1).into()
                     };
-                    let status_dot_color = if is_next { t.accent } else { t.dim };
-                    let status_text_color = if is_next { t.accent } else { t.dim };
+                    let queue_index_label: Option<SharedString> =
+                        (ix > 0).then(|| format!("#{}", ix + 1).into());
+                    let status_color = if is_next { t.accent } else { t.dim };
 
                     div()
                         .id(("queued-item", item_id))
@@ -1886,23 +1875,28 @@ impl ChatView {
                                                         .debug_selector(move || {
                                                             format!("queued-status-{ix}")
                                                         })
-                                                        .when_some(status_col_w, gpui::Styled::min_w)
                                                         .h(row_h)
                                                         .flex_shrink_0()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(aera_ui::rem_px(5.))
+                                                        .gap(aera_ui::rem_px(4.))
+                                                        .tooltip(move |_, cx| {
+                                                            crate::agent_panel::HeaderTooltip::new(
+                                                                status_tooltip.clone(),
+                                                                cx,
+                                                            )
+                                                        })
                                                         .child({
-                                                            let dot = div()
-                                                                .w(aera_ui::rem_px(5.))
-                                                                .h(aera_ui::rem_px(5.))
+                                                            let icon = svg()
+                                                                .data(crate::theme::QUEUED_SVG)
+                                                                .w(aera_ui::icon_px(15.))
+                                                                .h(aera_ui::icon_px(12.))
                                                                 .flex_shrink_0()
-                                                                .rounded_full()
-                                                                .bg(status_dot_color);
+                                                                .text_color(status_color);
                                                             if is_next {
                                                                 synced_pulse_element(
-                                                                    ("queued-dot-pulse", item_id),
-                                                                    dot,
+                                                                    ("queued-icon-pulse", item_id),
+                                                                    icon,
                                                                     Duration::from_millis(
                                                                         AURA_BREATHE_DURATION_MS,
                                                                     ),
@@ -1912,20 +1906,27 @@ impl ChatView {
                                                                         )(
                                                                             delta
                                                                         );
-                                                                        el.opacity(0.45 + 0.55 * p)
+                                                                        el.opacity(0.55 + 0.45 * p)
                                                                     },
                                                                 )
                                                                 .into_any_element()
                                                             } else {
-                                                                dot.into_any_element()
+                                                                icon.into_any_element()
                                                             }
                                                         })
-                                                        .child(
-                                                            div()
-                                                                .text_size(aera_ui::rem_px(11.))
-                                                                .line_height(row_h)
-                                                                .text_color(status_text_color)
-                                                                .child(status_label),
+                                                        .when_some(
+                                                            queue_index_label,
+                                                            |d, label| {
+                                                                d.child(
+                                                                    div()
+                                                                        .text_size(aera_ui::rem_px(
+                                                                            11.,
+                                                                        ))
+                                                                        .line_height(row_h)
+                                                                        .text_color(status_color)
+                                                                        .child(label),
+                                                                )
+                                                            },
                                                         ),
                                                 )
                                                 .when(ix > 0, |d| {
@@ -1969,27 +1970,27 @@ impl ChatView {
                                                 })
                                                 .when(can_dispatch_now, |d| {
                                                     let input_for_send = input_entity.clone();
+                                                    let send_group: SharedString =
+                                                        format!("queued-send-{item_id}").into();
                                                     d.child(
                                                         div()
                                                             .id(("queued-send", item_id))
                                                             .debug_selector(move || {
                                                                 format!("queued-send-{ix}")
                                                             })
+                                                            .group(send_group.clone())
+                                                            .w(icon_btn_w)
                                                             .h(row_h)
-                                                            .px(aera_ui::rem_px(6.))
                                                             .rounded(px(4.))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .bg(t.surface)
-                                                            .border_1()
-                                                            .border_color(t.border)
-                                                            .text_size(aera_ui::rem_px(11.))
-                                                            .line_height(aera_ui::rem_px(14.))
-                                                            .text_color(muted)
                                                             .cursor_pointer()
-                                                            .hover(move |s| {
-                                                                s.bg(hover_bg).text_color(fg)
+                                                            .tooltip(|_, cx| {
+                                                                crate::agent_panel::HeaderTooltip::new(
+                                                                    "Send now",
+                                                                    cx,
+                                                                )
                                                             })
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
@@ -2012,7 +2013,26 @@ impl ChatView {
                                                                     },
                                                                 ),
                                                             )
-                                                            .child("Send"),
+                                                            .child(
+                                                                div()
+                                                                    .size(aera_ui::icon_px(14.))
+                                                                    .rounded_full()
+                                                                    .bg(accent)
+                                                                    .group_hover(
+                                                                        send_group,
+                                                                        move |s| s.bg(accent_hover),
+                                                                    )
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .child(
+                                                                        svg()
+                                                                            .data(crate::theme::ARROW_UP_SVG)
+                                                                            .size(aera_ui::icon_px(9.5))
+                                                                            .flex_shrink_0()
+                                                                            .text_color(accent_fg),
+                                                                    ),
+                                                            ),
                                                     )
                                                 })
                                                 .child({
