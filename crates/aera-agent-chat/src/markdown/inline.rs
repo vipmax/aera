@@ -25,10 +25,9 @@ pub fn parse_markdown_inline_with_links(
 
 pub fn parse_markdown_inline_plain(src: &str, allow_incomplete_links: bool) -> Cow<'_, str> {
     let trimmed = strip_heading_prefix(src.trim_end());
-    if !trimmed
-        .as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'*' | b'`' | b'['))
+    let bytes = trimmed.as_bytes();
+    if !bytes.iter().any(|&b| matches!(b, b'*' | b'`' | b'['))
+        && !has_angle_autolink_candidate(bytes)
     {
         return Cow::Borrowed(trimmed);
     }
@@ -425,6 +424,45 @@ fn parse_inline_span(
             i += 1 + end_rel + 1;
             continue;
         }
+        if bytes[i] == b'<'
+            && let Some((url, consumed)) = parse_angle_autolink(&src[i..])
+        {
+            push_inline_link_span(
+                url,
+                Some(url),
+                true,
+                ctx.link_color,
+                font_weight,
+                font_style,
+                plain,
+                highlights.as_deref_mut(),
+                links.as_deref_mut(),
+            );
+            i += consumed;
+            continue;
+        }
+        if matches!(bytes[i], b'h' | b'H')
+            && let Some(scheme_len) = http_scheme_len_bytes(&bytes[i..])
+            && src[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|prev| !prev.is_alphanumeric() && !matches!(prev, '_' | '/'))
+            && let Some((url, consumed)) = parse_bare_url_autolink(&src[i..], scheme_len)
+        {
+            push_inline_link_span(
+                url,
+                Some(url),
+                true,
+                ctx.link_color,
+                font_weight,
+                font_style,
+                plain,
+                highlights.as_deref_mut(),
+                links.as_deref_mut(),
+            );
+            i += consumed;
+            continue;
+        }
         if bytes[i] == b'`'
             && let Some(end_rel) = src[i + 1..].find('`')
         {
@@ -667,6 +705,130 @@ fn parse_markdown_link(input: &str, allow_incomplete: bool) -> Option<(&str, Opt
     Some((label, url, consumed))
 }
 
+fn http_scheme_len_bytes(bytes: &[u8]) -> Option<usize> {
+    if bytes
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(8)
+    } else if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn has_angle_autolink_candidate(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
+        let pos = i + rel;
+        if http_scheme_len_bytes(&bytes[pos + 1..]).is_some() {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+fn has_valid_url_host(after_scheme: &str) -> bool {
+    let host = if let Some(after_open) = after_scheme.strip_prefix('[') {
+        let Some(close_bracket) = after_open.find(']') else {
+            return false;
+        };
+        &after_scheme[..=close_bracket + 1]
+    } else {
+        let host_end = after_scheme
+            .find(['/', '?', '#', ':'])
+            .unwrap_or(after_scheme.len());
+        &after_scheme[..host_end]
+    };
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.starts_with('-')
+        && host.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn parse_angle_autolink(input: &str) -> Option<(&str, usize)> {
+    let rest = input.strip_prefix('<')?;
+    let scheme_len = http_scheme_len_bytes(rest.as_bytes())?;
+    let close_idx = rest.find('>')?;
+    let url = &rest[..close_idx];
+    if url.len() <= scheme_len
+        || url
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '<')
+        || !has_valid_url_host(&url[scheme_len..])
+    {
+        return None;
+    }
+    Some((url, 1 + close_idx + 1))
+}
+
+fn parse_bare_url_autolink(input: &str, scheme_len: usize) -> Option<(&str, usize)> {
+    let mut open_paren = 0usize;
+    let mut close_paren = 0usize;
+    let mut open_bracket = 0usize;
+    let mut close_bracket = 0usize;
+    let mut open_brace = 0usize;
+    let mut close_brace = 0usize;
+    let mut end = input.len();
+    for (rel, ch) in input[scheme_len..].char_indices() {
+        match ch {
+            '(' => open_paren += 1,
+            ')' => close_paren += 1,
+            '[' => open_bracket += 1,
+            ']' => close_bracket += 1,
+            '{' => open_brace += 1,
+            '}' => close_brace += 1,
+            '<' | '>' | '"' | '`' => {
+                end = scheme_len + rel;
+                break;
+            }
+            _ if ch.is_whitespace() || ch.is_control() => {
+                end = scheme_len + rel;
+                break;
+            }
+            _ => {}
+        }
+    }
+    while end > scheme_len {
+        let Some(last) = input[..end].chars().next_back() else {
+            break;
+        };
+        let trim = match last {
+            '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '»' | '›' | '”' | '’' | '*' => true,
+            ')' if close_paren > open_paren => {
+                close_paren -= 1;
+                true
+            }
+            ']' if close_bracket > open_bracket => {
+                close_bracket -= 1;
+                true
+            }
+            '}' if close_brace > open_brace => {
+                close_brace -= 1;
+                true
+            }
+            _ => false,
+        };
+        if !trim {
+            break;
+        }
+        end -= last.len_utf8();
+    }
+    if end <= scheme_len {
+        return None;
+    }
+    let url = &input[..end];
+    if !has_valid_url_host(&url[scheme_len..]) {
+        return None;
+    }
+    Some((url, end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +971,89 @@ mod tests {
         assert_eq!(plain_mixed, "See preview now");
         assert_eq!(links_mixed.len(), 1);
         assert_eq!(links_mixed[0].url, "file:///tmp/a.png");
+    }
+
+    #[test]
+    fn parses_bare_and_angle_bracket_url_autolinks() {
+        let src = "- **Motion Forge Pictures**: https://www.youtube.com/watch?v=w7N6SWx0rqY";
+        let (plain, hl, links) =
+            parse_markdown_inline_with_links(src, gpui::black(), gpui::black());
+        assert_eq!(
+            plain,
+            "- Motion Forge Pictures: https://www.youtube.com/watch?v=w7N6SWx0rqY"
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            &plain[links[0].range.clone()],
+            "https://www.youtube.com/watch?v=w7N6SWx0rqY"
+        );
+        assert_eq!(links[0].url, "https://www.youtube.com/watch?v=w7N6SWx0rqY");
+        assert!(
+            hl.iter()
+                .any(|(r, s)| *r == links[0].range && s.underline.is_some())
+        );
+
+        let punctuation = concat!(
+            "See (https://en.wikipedia.org/wiki/Rust_(programming_language)). ",
+            "Also https://www.youtube.com/@endlessreference, ",
+            "https://www.youtube.com/shorts/RIW_Z2bBmPA! ",
+            "Local http://localhost:3000/api and http://[::1]:8080/health: ok"
+        );
+        let (plain, _, links) =
+            parse_markdown_inline_with_links(punctuation, gpui::black(), gpui::black());
+        let urls: Vec<&str> = links.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "https://www.youtube.com/@endlessreference",
+                "https://www.youtube.com/shorts/RIW_Z2bBmPA",
+                "http://localhost:3000/api",
+                "http://[::1]:8080/health",
+            ]
+        );
+        for link in &links {
+            assert_eq!(&plain[link.range.clone()], link.url);
+        }
+
+        let angle = "Open <https://www.youtube.com/watch?v=G8Veye-N0A4> now";
+        let (plain, _, links) =
+            parse_markdown_inline_with_links(angle, gpui::black(), gpui::black());
+        assert_eq!(
+            plain,
+            "Open https://www.youtube.com/watch?v=G8Veye-N0A4 now"
+        );
+        assert_eq!(
+            parse_markdown_inline_plain(angle, false).as_ref(),
+            plain.as_str()
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://www.youtube.com/watch?v=G8Veye-N0A4");
+
+        // Plain angle brackets without `<http(s)://...>` stay on the zero-alloc borrowed fast path.
+        assert!(matches!(
+            parse_markdown_inline_plain("compare a < b and Vec<T>", false),
+            Cow::Borrowed("compare a < b and Vec<T>")
+        ));
+
+        // Code spans, invalid bare prefixes, and embedded word characters must not autolink.
+        let non_links = concat!(
+            "Code `https://example.com` prefix foohttps://example.com ",
+            "bar_http://example.com bare https:// empty https:/// nested a/https://example.com"
+        );
+        let (_, _, links) =
+            parse_markdown_inline_with_links(non_links, gpui::black(), gpui::black());
+        assert!(links.is_empty(), "unexpected autolinks: {links:?}");
+
+        // Autolink inside bold keeps both link style and bold wrapper intact.
+        let bold_link = "**Watch https://youtu.be/abc123**";
+        let (plain, hl, links) =
+            parse_markdown_inline_with_links(bold_link, gpui::black(), gpui::black());
+        assert_eq!(plain, "Watch https://youtu.be/abc123");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://youtu.be/abc123");
+        assert!(hl.iter().any(|(r, s)| {
+            *r == links[0].range && s.underline.is_some() && s.font_weight == Some(FontWeight::BOLD)
+        }));
     }
 }
