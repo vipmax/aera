@@ -3814,3 +3814,110 @@ fn empty_tabs_scroll_across_full_panel_width_and_edges(cx: &mut TestAppContext) 
         "expected scrolling in left margin to scroll Agents picker, got {picker_offset_y:?}"
     );
 }
+
+#[gpui::test]
+fn sessions_search_runs_async_with_debounce_and_cancels_stale_queries(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+
+    let search_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let queries_for_cb = Arc::clone(&search_queries);
+    let saved = vec![SavedAgentSession {
+        id: "sess-async-1".to_string(),
+        agent_id: "mock".to_string(),
+        agent_name: "Mock Agent".to_string(),
+        profile: "Default".to_string(),
+        cwd: String::new(),
+        title: "Unrelated title".to_string(),
+        message_count: 2,
+        prompt_count: 1,
+        items_json: String::new(),
+        created_at: 1000,
+        updated_at: 2000,
+        remote_host_id: None,
+        last_seq: 0,
+        role_id: None,
+        role_name: None,
+        custom_title: None,
+        subagents: Vec::new(),
+    }];
+    let saved_for_load = saved.clone();
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| saved_for_load.clone()),
+                load_items: Arc::new(|_| None),
+                load_tool_blob: Arc::new(|_| None),
+                search_snippets: Arc::new(move |_, query| {
+                    queries_for_cb
+                        .lock()
+                        .expect("queries lock")
+                        .push(query.to_string());
+                    if query == "needle" {
+                        vec![(
+                            "sess-async-1".to_string(),
+                            "found needle in conversation".to_string(),
+                        )]
+                    } else {
+                        Vec::new()
+                    }
+                }),
+                save: Arc::new(|_| {}),
+                rename: Arc::new(|_, _| {}),
+                delete: Arc::new(|_| {}),
+            },
+            cx,
+        );
+        s
+    });
+
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store, cx));
+    let window = &mut window;
+
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.empty_tab = EmptyTab::Sessions;
+            panel.toggle_sessions_search(window, cx);
+            panel
+                .sessions_search
+                .update(cx, |input, cx| input.set_value("nee", cx));
+        });
+        window.refresh();
+    });
+
+    // Rapid follow-up keystrokes before the 80 ms debounce must not execute the stale query.
+    assert!(
+        search_queries.lock().expect("queries lock").is_empty(),
+        "search must not run synchronously during render/input before debounce"
+    );
+
+    window.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel
+                .sessions_search
+                .update(cx, |input, cx| input.set_value("needle", cx));
+        });
+    });
+
+    cx.background_executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    window.run_until_parked_with_frame();
+
+    let executed = search_queries.lock().expect("queries lock").clone();
+    assert_eq!(
+        executed,
+        vec!["needle".to_string()],
+        "stale debounced query must be cancelled so only the final query hits the DB"
+    );
+
+    let cached_snippet = panel.read_with(window, |panel, cx| {
+        panel
+            .cached_session_snippets("needle", cx)
+            .and_then(|map| map.get("sess-async-1").cloned())
+    });
+    assert_eq!(
+        cached_snippet.as_deref(),
+        Some("found needle in conversation")
+    );
+}

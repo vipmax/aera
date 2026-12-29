@@ -24,6 +24,8 @@ use crate::content::PanelContent;
 use crate::layout::{DEFAULT_SIDE_WIDTH, MIN_SIDE_WIDTH};
 
 const DATA_TYPE_GZIP: &str = "gzip";
+const SEARCH_TEXT_VERSION_KEY: &str = "search_text_version";
+const SEARCH_TEXT_VERSION: &str = "2";
 
 /// Default location of the SQLite database (`~/aera/aera.db`).
 ///
@@ -217,8 +219,7 @@ impl Database {
             );
             CREATE TABLE IF NOT EXISTS agent_session_tool_blobs (
                 hash        TEXT PRIMARY KEY,
-                data        BLOB NOT NULL,
-                detail_text TEXT
+                data        BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS agent_session_tool_blob_refs (
                 session_id TEXT NOT NULL,
@@ -307,25 +308,6 @@ impl Database {
         if !existing_cols.contains("subagents_json") {
             conn.execute(
                 "ALTER TABLE agent_sessions ADD COLUMN subagents_json TEXT",
-                [],
-            )?;
-        }
-
-        let mut has_detail_text_col = false;
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(agent_session_tool_blobs)")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let col_name: String = row.get(1)?;
-                if col_name == "detail_text" {
-                    has_detail_text_col = true;
-                    break;
-                }
-            }
-        }
-        if !has_detail_text_col {
-            conn.execute(
-                "ALTER TABLE agent_session_tool_blobs ADD COLUMN detail_text TEXT",
                 [],
             )?;
         }
@@ -658,7 +640,7 @@ impl Database {
             format!("WHERE {}", conditions.join(" AND "))
         };
         let sql = format!(
-            "SELECT id, items_json, data_type, data, search_text \
+            "SELECT id, items_json, data_type, search_text \
              FROM agent_sessions {where_clause} ORDER BY updated_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -668,25 +650,111 @@ impl Database {
             let id: String = row.get(0)?;
             let items_json: String = row.get(1)?;
             let data_type: String = row.get(2)?;
-            let data: Option<Vec<u8>> = row.get(3)?;
-            let search_text: String = row.get(4)?;
+            let search_text: String = row.get(3)?;
 
-            if data_type == DATA_TYPE_GZIP
-                && !query_lower.is_ascii()
-                && !search_text.to_lowercase().contains(query_lower)
-            {
-                continue;
-            }
-            let json = decode_session_json(items_json, &data_type, data.as_deref())?;
-            if let Some(snippet) = extract_search_snippet(&json, query_lower).or_else(|| {
-                (data_type == DATA_TYPE_GZIP)
-                    .then(|| snippet_from_text(&search_text, query_lower))
-                    .flatten()
-            }) {
+            let snippet = if data_type == DATA_TYPE_GZIP {
+                snippet_from_text(&search_text, query_lower)
+            } else {
+                extract_search_snippet(&items_json, query_lower)
+            };
+            if let Some(snippet) = snippet {
                 matches.push((id, snippet));
             }
         }
         Ok(matches)
+    }
+
+    /// One-time migration that strips tool calls and thoughts from persisted `search_text`,
+    /// clears legacy `agent_session_tool_blobs.detail_text`, and runs `VACUUM` when any rows
+    /// were updated so disk space is reclaimed immediately.
+    pub fn migrate_search_text_v2(&mut self) -> Result<bool> {
+        if self.load_app_state(SEARCH_TEXT_VERSION_KEY)?.as_deref() == Some(SEARCH_TEXT_VERSION) {
+            return Ok(false);
+        }
+
+        let has_detail_text_col = {
+            let mut stmt = self
+                .conn
+                .prepare("PRAGMA table_info(agent_session_tool_blobs)")?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                let col_name: String = row.get(1)?;
+                if col_name == "detail_text" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        let cleared_blobs = if has_detail_text_col {
+            self.conn.execute(
+                "UPDATE agent_session_tool_blobs SET detail_text = NULL WHERE detail_text IS NOT NULL",
+                [],
+            )?
+        } else {
+            0
+        };
+
+        let session_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM agent_sessions WHERE data_type != 'json'")?;
+            let mut rows = stmt.query([])?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                ids.push(row.get(0)?);
+            }
+            ids
+        };
+
+        let tx = self.conn.transaction()?;
+        let mut updated_sessions = 0usize;
+        {
+            let mut select_stmt = tx.prepare(
+                "SELECT items_json, data_type, data, search_text \
+                 FROM agent_sessions WHERE id = ?1",
+            )?;
+            let mut update_stmt =
+                tx.prepare("UPDATE agent_sessions SET search_text = ?2 WHERE id = ?1")?;
+            for id in &session_ids {
+                let mut rows = select_stmt.query(params![id])?;
+                let Some(row) = rows.next()? else {
+                    continue;
+                };
+                let items_json: String = row.get(0)?;
+                let data_type: String = row.get(1)?;
+                let data: Option<Vec<u8>> = row.get(2)?;
+                let old_search_text: String = row.get(3)?;
+                drop(rows);
+
+                let Ok(json) = decode_session_json(items_json, &data_type, data.as_deref()) else {
+                    continue;
+                };
+                let Some(session) = PersistedChatSession::from_json(&json) else {
+                    continue;
+                };
+                let new_search_text = extract_items_search_text(&session);
+                if new_search_text != old_search_text {
+                    update_stmt.execute(params![id, new_search_text])?;
+                    updated_sessions += 1;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO app_state (key, value)
+             VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SEARCH_TEXT_VERSION_KEY, SEARCH_TEXT_VERSION],
+        )?;
+        tx.commit()?;
+
+        let changed = cleared_blobs > 0 || updated_sessions > 0;
+        if changed {
+            let _ = self.conn.execute_batch("VACUUM;");
+        }
+        Ok(changed)
     }
 
     /// Inserts or updates a persisted agent session from serialized `items_json`, compressing
@@ -986,6 +1054,7 @@ enum DbCmd {
     DeleteRemoteHost(String),
     UpsertRemoteProject(RemoteProjectRecord),
     DeleteRemoteProject(String),
+    MigrateSearchText,
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -1337,6 +1406,9 @@ impl AppDatabase {
                             DbCmd::DeleteRemoteProject(id) => {
                                 log_db_err("delete_remote_project", db.delete_remote_project(&id));
                             }
+                            DbCmd::MigrateSearchText => {
+                                log_db_err("migrate_search_text_v2", db.migrate_search_text_v2());
+                            }
                             DbCmd::Flush(reply) => {
                                 let _ = reply.send(());
                             }
@@ -1574,33 +1646,16 @@ impl AppDatabase {
         let _ = self.enqueue(DbCmd::DeleteRemoteProject(id));
     }
 
+    pub fn migrate_search_text_async(&self) {
+        let _ = self.enqueue(DbCmd::MigrateSearchText);
+    }
+
     /// Blocks until every previously queued write has been committed to SQLite.
     pub fn flush(&self) {
         let (reply, rx) = mpsc::sync_channel(1);
         if self.enqueue(DbCmd::Flush(reply)) {
             let _ = rx.recv();
         }
-    }
-}
-
-#[derive(Deserialize)]
-struct OffloadedToolDetailOnly {
-    #[serde(default)]
-    detail: String,
-}
-
-fn extract_detail_text_from_blob_json(json: &str) -> String {
-    serde_json::from_str::<OffloadedToolDetailOnly>(json)
-        .map_or_default(|b| b.detail.trim().to_string())
-}
-
-fn append_trimmed_search_part(out: &mut String, text: &str) {
-    let trimmed = text.trim();
-    if !trimmed.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(trimmed);
     }
 }
 
@@ -1673,11 +1728,11 @@ fn write_prepared_agent_session(
 
     if !prepared.tool_blobs.is_empty() {
         let mut blob_stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO agent_session_tool_blobs (hash, data, detail_text)
-             VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO agent_session_tool_blobs (hash, data)
+             VALUES (?1, ?2)",
         )?;
-        for (hash, compressed, detail_text) in &prepared.tool_blobs {
-            blob_stmt.execute(params![hash, compressed, detail_text])?;
+        for (hash, compressed) in &prepared.tool_blobs {
+            blob_stmt.execute(params![hash, compressed])?;
         }
     }
 
@@ -1720,35 +1775,6 @@ fn write_prepared_agent_session(
         )?;
         for hash in &removed_blob_refs {
             prune_blob_stmt.execute(params![hash])?;
-        }
-    }
-
-    if !prepared.offloaded_blob_hashes.is_empty() {
-        let mut read_stmt = tx.prepare_cached(
-            "SELECT detail_text, data FROM agent_session_tool_blobs WHERE hash = ?1",
-        )?;
-        let mut backfill_stmt: Option<rusqlite::CachedStatement<'_>> = None;
-        for hash in &prepared.offloaded_blob_hashes {
-            let mut rows = read_stmt.query(params![hash])?;
-            if let Some(row) = rows.next()? {
-                let detail_text: Option<String> = row.get(0)?;
-                if let Some(text) = detail_text {
-                    append_trimmed_search_part(&mut prepared.search_text, &text);
-                } else {
-                    let compressed: Vec<u8> = row.get(1)?;
-                    if let Ok(json) = decompress_gzip(&compressed) {
-                        let extracted = extract_detail_text_from_blob_json(&json);
-                        append_trimmed_search_part(&mut prepared.search_text, &extracted);
-                        let stmt = match backfill_stmt.as_mut() {
-                            Some(s) => s,
-                            None => backfill_stmt.insert(tx.prepare_cached(
-                                "UPDATE agent_session_tool_blobs SET detail_text = ?2 WHERE hash = ?1",
-                            )?),
-                        };
-                        let _ = stmt.execute(params![hash, extracted]);
-                    }
-                }
-            }
         }
     }
 
@@ -1845,9 +1871,8 @@ struct PreparedSessionPayload {
     search_text: String,
     images: Vec<(String, String, Vec<u8>)>,
     image_refs: HashSet<String>,
-    tool_blobs: Vec<(String, Vec<u8>, String)>,
+    tool_blobs: Vec<(String, Vec<u8>)>,
     tool_blob_refs: HashSet<String>,
-    offloaded_blob_hashes: HashSet<String>,
 }
 
 fn compress_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -1917,23 +1942,19 @@ fn prepare_session_payload(conn: &Connection, items_json: &str) -> Result<Prepar
             image_refs: HashSet::new(),
             tool_blobs: Vec::new(),
             tool_blob_refs: HashSet::new(),
-            offloaded_blob_hashes: HashSet::new(),
         });
     };
     prepare_session_payload_from_session(conn, session, Vec::new())
 }
 
 struct PayloadExtractionState<'a> {
-    search_text: &'a mut String,
     precomputed_by_hash: &'a HashMap<String, String>,
     seen_image_blobs: HashSet<String>,
     image_refs: HashSet<String>,
     images: Vec<(String, String, Vec<u8>)>,
     seen_tool_blobs: HashSet<String>,
-    indexed_precomputed_blobs: HashSet<String>,
     tool_blob_refs: HashSet<String>,
-    tool_blobs: Vec<(String, Vec<u8>, String)>,
-    offloaded_blob_hashes: HashSet<String>,
+    tool_blobs: Vec<(String, Vec<u8>)>,
 }
 
 fn extract_session_blobs_recursive(
@@ -2021,9 +2042,8 @@ fn extract_session_blobs_recursive(
                 {
                     if !st.seen_tool_blobs.contains(hash.as_str()) {
                         let compressed = compress_gzip(json.as_bytes())?;
-                        let detail_text = tool.detail.trim().to_string();
                         st.seen_tool_blobs.insert(hash.clone());
-                        st.tool_blobs.push((hash.clone(), compressed, detail_text));
+                        st.tool_blobs.push((hash.clone(), compressed));
                     }
                     if !st.tool_blob_refs.contains(hash.as_str()) {
                         st.tool_blob_refs.insert(hash.clone());
@@ -2034,10 +2054,8 @@ fn extract_session_blobs_recursive(
                         && !tool_blob_exists_stmt.exists(params![&prepared.hash])?
                     {
                         let compressed = compress_gzip(prepared.json.as_bytes())?;
-                        let detail_text = tool.detail.trim().to_string();
                         st.seen_tool_blobs.insert(prepared.hash.clone());
-                        st.tool_blobs
-                            .push((prepared.hash.clone(), compressed, detail_text));
+                        st.tool_blobs.push((prepared.hash.clone(), compressed));
                     }
                     if !st.tool_blob_refs.contains(prepared.hash.as_str()) {
                         st.tool_blob_refs.insert(prepared.hash);
@@ -2045,26 +2063,13 @@ fn extract_session_blobs_recursive(
                     tool.evict_body();
                 }
             } else if let Some(ref hash) = tool.body_blob {
-                if let Some(json) = st.precomputed_by_hash.get(hash.as_str()) {
-                    let detail_text = if st.indexed_precomputed_blobs.contains(hash.as_str()) {
-                        None
-                    } else {
-                        let extracted = extract_detail_text_from_blob_json(json);
-                        append_trimmed_search_part(st.search_text, &extracted);
-                        st.indexed_precomputed_blobs.insert(hash.clone());
-                        Some(extracted)
-                    };
-                    if !st.seen_tool_blobs.contains(hash.as_str())
-                        && !tool_blob_exists_stmt.exists(params![hash])?
-                    {
-                        let compressed = compress_gzip(json.as_bytes())?;
-                        let dt =
-                            detail_text.unwrap_or_else(|| extract_detail_text_from_blob_json(json));
-                        st.seen_tool_blobs.insert(hash.clone());
-                        st.tool_blobs.push((hash.clone(), compressed, dt));
-                    }
-                } else if !st.offloaded_blob_hashes.contains(hash.as_str()) {
-                    st.offloaded_blob_hashes.insert(hash.clone());
+                if let Some(json) = st.precomputed_by_hash.get(hash.as_str())
+                    && !st.seen_tool_blobs.contains(hash.as_str())
+                    && !tool_blob_exists_stmt.exists(params![hash])?
+                {
+                    let compressed = compress_gzip(json.as_bytes())?;
+                    st.seen_tool_blobs.insert(hash.clone());
+                    st.tool_blobs.push((hash.clone(), compressed));
                 }
                 if !st.tool_blob_refs.contains(hash.as_str()) {
                     st.tool_blob_refs.insert(hash.clone());
@@ -2150,7 +2155,7 @@ fn prepare_session_payload_from_session(
     mut session: PersistedChatSession,
     precomputed_tool_blobs: Vec<PreparedToolBlob>,
 ) -> Result<PreparedSessionPayload> {
-    let mut search_text = extract_items_search_text(&session);
+    let search_text = extract_items_search_text(&session);
     let precomputed_by_hash: HashMap<String, String> = precomputed_tool_blobs
         .into_iter()
         .map(|blob| (blob.hash, blob.json))
@@ -2161,16 +2166,13 @@ fn prepare_session_payload_from_session(
         conn.prepare_cached("SELECT 1 FROM agent_session_tool_blobs WHERE hash = ?1")?;
 
     let mut st = PayloadExtractionState {
-        search_text: &mut search_text,
         precomputed_by_hash: &precomputed_by_hash,
         seen_image_blobs: HashSet::new(),
         image_refs: HashSet::new(),
         images: Vec::new(),
         seen_tool_blobs: HashSet::new(),
-        indexed_precomputed_blobs: HashSet::new(),
         tool_blob_refs: HashSet::new(),
         tool_blobs: Vec::new(),
-        offloaded_blob_hashes: HashSet::new(),
     };
 
     extract_session_blobs_recursive(
@@ -2186,7 +2188,6 @@ fn prepare_session_payload_from_session(
         image_refs,
         tool_blobs,
         tool_blob_refs,
-        offloaded_blob_hashes,
         ..
     } = st;
 
@@ -2197,7 +2198,6 @@ fn prepare_session_payload_from_session(
         image_refs,
         tool_blobs,
         tool_blob_refs,
-        offloaded_blob_hashes,
     })
 }
 
@@ -3117,14 +3117,16 @@ mod tests {
         assert!(body.diffs[0].old_text.is_none());
         assert_eq!(body.diffs[0].new_text, "");
 
-        // Re-saving the offloaded session preserves search_text & tool_blob_refs cleanly.
+        // Re-saving the offloaded session preserves tool_blob_refs cleanly without indexing tool details.
         db.upsert_agent_session_with_payload(&m1, parsed)
             .expect("re-upsert offloaded tb-1");
         let hits = db
             .search_agent_session_snippets(&[], "secret_collapsed_needle_alpha")
             .expect("search offloaded");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0, "tb-1");
+        assert!(
+            hits.is_empty(),
+            "tool call details must not be indexed in session search"
+        );
 
         // Deleting tb-1 prunes its unique collapsed blob while keeping the shared edit blob.
         db.delete_agent_session("tb-1").expect("delete tb-1");
@@ -3286,7 +3288,10 @@ mod tests {
         let blob_hits = db
             .search_agent_session_snippets(&[], "hidden_tool_detail_needle")
             .expect("search offloaded tool detail");
-        assert_eq!(blob_hits.len(), 1);
+        assert!(
+            blob_hits.is_empty(),
+            "tool call details must not pollute session search"
+        );
     }
 
     #[test]
@@ -3393,22 +3398,35 @@ mod tests {
         let hits = db
             .search_agent_session_snippets(&[], "unique_coalesced_tool_output")
             .expect("search coalesced tool output");
-        assert_eq!(hits.len(), 1);
+        assert!(
+            hits.is_empty(),
+            "tool call output must not be indexed in search_text"
+        );
     }
 
     #[test]
-    fn tool_blob_detail_text_indexes_without_re_decompressing_and_backfills_legacy_null() {
-        use aera_agent_chat::{ToolBadge, ToolCallBlock};
+    fn migrate_search_text_v2_strips_tools_thoughts_and_clears_legacy_detail_text() {
+        use aera_agent_chat::{
+            AuthorRole, BlockPayload, TextKind, ThoughtBlock, ToolBadge, ToolCallBlock,
+        };
 
         let mut db = Database::open_in_memory().expect("in-memory db");
+        // Simulate a legacy DB that still has the `detail_text` column on `agent_session_tool_blobs`.
+        db.conn
+            .execute(
+                "ALTER TABLE agent_session_tool_blobs ADD COLUMN detail_text TEXT",
+                [],
+            )
+            .expect("add legacy detail_text column");
+
         let meta = SavedAgentSession {
-            id: "detail-col-sess".to_string(),
+            id: "migrate-v2-sess".to_string(),
             agent_id: "mock".to_string(),
             agent_name: "Mock".to_string(),
             profile: "Default".to_string(),
-            cwd: "/tmp/detail-col".to_string(),
-            title: "Detail col".to_string(),
-            message_count: 1,
+            cwd: "/tmp/migrate-v2".to_string(),
+            title: "Migrate".to_string(),
+            message_count: 3,
             prompt_count: 1,
             items_json: String::new(),
             created_at: 10,
@@ -3422,60 +3440,100 @@ mod tests {
         };
         let session = PersistedChatSession {
             items: vec![
-                ChatBlockItem::tool_call(
+                ChatBlockItem::text(
                     1,
+                    1,
+                    AuthorRole::User,
+                    TextKind::Paragraph,
+                    "обсуждаем кириллический поиск",
+                    None,
+                )
+                .with_turn_bounds(true, false),
+                ChatBlockItem::new(
+                    2,
+                    1,
+                    AuthorRole::Agent,
+                    BlockPayload::Thought(Box::new(ThoughtBlock {
+                        title: "secret_thought_title".into(),
+                        detail: "secret_thought_detail".into(),
+                    })),
+                ),
+                ChatBlockItem::tool_call(
+                    3,
                     1,
                     ToolCallBlock {
-                        tool_id: "t-detail".into(),
+                        tool_id: "t-mig".into(),
                         badge: ToolBadge::Run,
                         status: ToolStatus::Completed,
-                        title: "Run".into(),
-                        detail: "  indexed_detail_token  ".to_string(),
+                        title: "secret_tool_title".into(),
+                        detail: "secret_tool_output_blob".to_string(),
                         diffs: Vec::new(),
                         body_blob: None,
                         content_revision: 0,
                     },
                 )
-                .with_turn_bounds(true, true),
+                .with_turn_bounds(false, true),
             ],
             ..Default::default()
         };
         db.upsert_agent_session_with_payload(&meta, session)
-            .expect("initial upsert");
+            .expect("upsert");
 
-        let (hash, stored_detail): (String, Option<String>) = db
-            .conn
-            .query_row(
-                "SELECT hash, detail_text FROM agent_session_tool_blobs LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("select detail_text");
-        assert_eq!(stored_detail.as_deref(), Some("indexed_detail_token"));
-
-        // Simulate a legacy row whose `detail_text` is NULL and verify re-save backfills it.
+        // Pollute search_text and legacy detail_text as old versions did.
         db.conn
             .execute(
-                "UPDATE agent_session_tool_blobs SET detail_text = NULL WHERE hash = ?1",
-                params![&hash],
+                "UPDATE agent_sessions
+                 SET search_text = 'обсуждаем кириллический поиск\nsecret_thought_detail\nsecret_tool_output_blob'
+                 WHERE id = 'migrate-v2-sess'",
+                [],
             )
-            .expect("clear detail_text");
-        let loaded_json = db
-            .load_agent_session_items("detail-col-sess")
-            .expect("load")
-            .expect("present");
-        let reloaded = PersistedChatSession::from_json(&loaded_json).expect("parse");
-        db.upsert_agent_session_with_payload(&meta, reloaded)
-            .expect("re-upsert legacy row");
-        let backfilled: Option<String> = db
+            .expect("pollute search_text");
+        db.conn
+            .execute(
+                "UPDATE agent_session_tool_blobs SET detail_text = 'secret_tool_output_blob'",
+                [],
+            )
+            .expect("pollute detail_text");
+
+        assert!(
+            db.migrate_search_text_v2().expect("first migration"),
+            "first migration should update bloated rows"
+        );
+        assert!(
+            !db.migrate_search_text_v2().expect("second migration"),
+            "second migration should be a no-op once search_text_version = 2"
+        );
+
+        let remaining_detail: i64 = db
             .conn
             .query_row(
-                "SELECT detail_text FROM agent_session_tool_blobs WHERE hash = ?1",
-                params![&hash],
+                "SELECT COUNT(*) FROM agent_session_tool_blobs WHERE detail_text IS NOT NULL",
+                [],
                 |r| r.get(0),
             )
-            .expect("select backfilled");
-        assert_eq!(backfilled.as_deref(), Some("indexed_detail_token"));
+            .expect("count non-null detail_text");
+        assert_eq!(remaining_detail, 0);
+
+        let msg_hits = db
+            .search_agent_session_snippets(&[], "кириллический")
+            .expect("search cyrillic message");
+        assert_eq!(msg_hits.len(), 1);
+        assert_eq!(msg_hits[0].0, "migrate-v2-sess");
+
+        for excluded in [
+            "secret_thought_title",
+            "secret_thought_detail",
+            "secret_tool_title",
+            "secret_tool_output_blob",
+        ] {
+            let hits = db
+                .search_agent_session_snippets(&[], excluded)
+                .expect("search excluded");
+            assert!(
+                hits.is_empty(),
+                "excluded token {excluded:?} should not match after migration"
+            );
+        }
     }
 
     #[test]

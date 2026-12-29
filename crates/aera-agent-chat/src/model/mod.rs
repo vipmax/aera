@@ -1228,15 +1228,6 @@ impl ChatBlockItem {
                 }
             }
             BlockPayload::Code(code) => push_part(&code.code),
-            BlockPayload::ToolGroup { title, .. } => push_part(title),
-            BlockPayload::ToolCall(tool) => {
-                push_part(&tool.title);
-                push_part(&tool.detail);
-            }
-            BlockPayload::Thought(thought) => {
-                push_part(&thought.title);
-                push_part(&thought.detail);
-            }
             BlockPayload::Plan(plan) => {
                 for line in &plan.lines {
                     push_part(&line.text);
@@ -1256,7 +1247,10 @@ impl ChatBlockItem {
                     push_part(&f.name);
                 }
             }
-            BlockPayload::Image(_)
+            BlockPayload::ToolGroup { .. }
+            | BlockPayload::ToolCall(_)
+            | BlockPayload::Thought(_)
+            | BlockPayload::Image(_)
             | BlockPayload::EditedFiles(_)
             | BlockPayload::ThematicBreak
             | BlockPayload::Loading => {}
@@ -2070,21 +2064,6 @@ fn item_search_snippet(item: &ChatBlockItem, query_lower: &str) -> Option<String
                 return Some(snippet);
             }
         }
-        BlockPayload::ToolGroup { title, .. } => {
-            if let Some(snippet) = snippet_from_text(title, query_lower) {
-                return Some(snippet);
-            }
-        }
-        BlockPayload::ToolCall(tool) => {
-            if let Some(snippet) = snippet_from_text(&tool.title, query_lower) {
-                return Some(snippet);
-            }
-        }
-        BlockPayload::Thought(thought) => {
-            if let Some(snippet) = snippet_from_text(&thought.title, query_lower) {
-                return Some(snippet);
-            }
-        }
         BlockPayload::Plan(plan) => {
             for line in &plan.lines {
                 if let Some(snippet) = snippet_from_text(&line.text, query_lower) {
@@ -2117,7 +2096,10 @@ fn item_search_snippet(item: &ChatBlockItem, query_lower: &str) -> Option<String
                 }
             }
         }
-        BlockPayload::Image(_)
+        BlockPayload::ToolGroup { .. }
+        | BlockPayload::ToolCall(_)
+        | BlockPayload::Thought(_)
+        | BlockPayload::Image(_)
         | BlockPayload::EditedFiles(_)
         | BlockPayload::ThematicBreak
         | BlockPayload::Loading => {}
@@ -2150,6 +2132,9 @@ pub fn snippet_from_text(text: &str, query_lower: &str) -> Option<String> {
         let has_leading = before.next().is_some();
         (start_byte, has_leading, count + q.len() + 44)
     } else {
+        if text.is_ascii() {
+            return None;
+        }
         let lower = text.to_lowercase();
         let byte_pos = lower.find(query_lower)?;
         let match_char_idx = lower[..byte_pos].chars().count();

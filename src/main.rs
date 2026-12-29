@@ -249,12 +249,16 @@ fn main() {
             ..Default::default()
         };
 
+        let db_for_migration = db.clone();
         cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| AeraApp::new(db, startup, window, cx));
             window.focus(&view.focus_handle(cx), cx);
             view
         })
         .detach_and_log_err(cx);
+        if let Some(db) = db_for_migration {
+            db.migrate_search_text_async();
+        }
         cx.activate(true);
     });
 }

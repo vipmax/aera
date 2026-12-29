@@ -1242,17 +1242,22 @@ impl AgentSessionStore {
         if query_lower.is_empty() {
             return HashMap::new();
         }
-        let Some(cb) = &self.session_persistence else {
+        let Some((search_fn, cwds)) = self.search_saved_session_snippets_job() else {
             return HashMap::new();
         };
+        search_fn(&cwds, query_lower).into_iter().collect()
+    }
+
+    pub fn search_saved_session_snippets_job(
+        &self,
+    ) -> Option<(SearchSavedSessionSnippetsFn, Vec<String>)> {
+        let cb = self.session_persistence.as_ref()?;
         let cwds = if self.show_all_projects_sessions {
             Vec::new()
         } else {
             self.project_cwds()
         };
-        (cb.search_snippets)(&cwds, query_lower)
-            .into_iter()
-            .collect()
+        Some((Arc::clone(&cb.search_snippets), cwds))
     }
 
     pub fn delete_saved_session(&mut self, id: &str, cx: &mut Context<Self>) {

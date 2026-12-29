@@ -178,13 +178,18 @@ pub(super) struct RoleMenuState {
     pub(super) anchor: Point<Pixels>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SessionsSearchKey {
+    pub(super) query: String,
+    pub(super) show_all: bool,
+    pub(super) saved_len: usize,
+    pub(super) top_id: Option<String>,
+    pub(super) top_updated: i64,
+}
+
 #[derive(Clone, Debug)]
 struct CachedSessionsSearch {
-    query: String,
-    show_all: bool,
-    saved_len: usize,
-    top_id: Option<String>,
-    top_updated: i64,
+    key: SessionsSearchKey,
     snippets: Rc<HashMap<String, String>>,
 }
 
@@ -211,7 +216,9 @@ pub struct AgentPanel {
     pub(super) registry_search: Entity<TextInput>,
     sessions_search_open: bool,
     sessions_search: Entity<TextInput>,
-    sessions_search_cache: RefCell<Option<CachedSessionsSearch>>,
+    sessions_search_cache: Option<CachedSessionsSearch>,
+    sessions_search_pending: Option<SessionsSearchKey>,
+    sessions_search_task: Option<gpui::Task<()>>,
     armed_session_action: Option<ArmedSessionAction>,
     pub(super) profile_menu: Option<ProfileMenuState>,
     pub(super) profile_name_input: Entity<TextInput>,
@@ -305,6 +312,9 @@ impl AgentPanel {
                 }
                 _ => {}
             }
+            if this.sessions_search_open {
+                this.schedule_sessions_search(false, cx);
+            }
             cx.notify();
         });
 
@@ -361,10 +371,11 @@ impl AgentPanel {
 
         let sessions_search = cx.new(|cx| TextInput::new("Search sessions…", cx));
         let mut last_sessions_rev = sessions_search.read(cx).content_revision();
-        let sessions_search_sub = cx.observe(&sessions_search, move |_, input, cx| {
+        let sessions_search_sub = cx.observe(&sessions_search, move |this, input, cx| {
             let rev = input.read(cx).content_revision();
             if rev != last_sessions_rev {
                 last_sessions_rev = rev;
+                this.schedule_sessions_search(true, cx);
                 cx.notify();
             }
         });
@@ -430,7 +441,9 @@ impl AgentPanel {
             registry_search,
             sessions_search_open: false,
             sessions_search,
-            sessions_search_cache: RefCell::new(None),
+            sessions_search_cache: None,
+            sessions_search_pending: None,
+            sessions_search_task: None,
             armed_session_action: None,
             profile_menu: None,
             profile_name_input,

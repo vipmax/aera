@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::*;
+
+const SESSIONS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
 
 enum SavedListEntry {
     LiveRemote(RemoteActiveSessionInfo),
@@ -26,7 +29,10 @@ impl AgentPanel {
         if self.sessions_search_open {
             let focus = self.sessions_search.focus_handle(cx);
             window.focus(&focus, cx);
+            self.schedule_sessions_search(false, cx);
         } else {
+            self.sessions_search_pending = None;
+            self.sessions_search_task = None;
             self.sessions_search
                 .update(cx, |input, cx| input.set_value("", cx));
         }
@@ -38,6 +44,8 @@ impl AgentPanel {
             return;
         }
         self.sessions_search_open = false;
+        self.sessions_search_pending = None;
+        self.sessions_search_task = None;
         self.sessions_search
             .update(cx, |input, cx| input.set_value("", cx));
         cx.notify();
@@ -58,38 +66,83 @@ impl AgentPanel {
         }
     }
 
+    fn sessions_search_key(&self, query: &str, cx: &App) -> SessionsSearchKey {
+        let store_ref = self.store.read(cx);
+        let all_saved = store_ref.saved_sessions();
+        SessionsSearchKey {
+            query: query.to_string(),
+            show_all: store_ref.show_all_projects_sessions(),
+            saved_len: all_saved.len(),
+            top_id: all_saved.first().map(|s| s.id.clone()),
+            top_updated: all_saved.first().map_or(0, |s| s.updated_at),
+        }
+    }
+
+    pub(super) fn schedule_sessions_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        if !self.sessions_search_open {
+            self.sessions_search_pending = None;
+            self.sessions_search_task = None;
+            return;
+        }
+        let query = self.sessions_search.read(cx).value().trim().to_lowercase();
+        if query.is_empty() {
+            self.sessions_search_pending = None;
+            self.sessions_search_task = None;
+            return;
+        }
+        let key = self.sessions_search_key(&query, cx);
+        if self
+            .sessions_search_cache
+            .as_ref()
+            .is_some_and(|cached| cached.key == key)
+        {
+            self.sessions_search_pending = None;
+            self.sessions_search_task = None;
+            return;
+        }
+        if self.sessions_search_pending.as_ref() == Some(&key) {
+            return;
+        }
+        let Some((search_fn, cwds)) = self.store.read(cx).search_saved_session_snippets_job()
+        else {
+            self.sessions_search_pending = None;
+            self.sessions_search_task = None;
+            return;
+        };
+
+        self.sessions_search_pending = Some(key.clone());
+        let bg = cx.background_executor().clone();
+        self.sessions_search_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                bg.timer(SESSIONS_SEARCH_DEBOUNCE).await;
+            }
+            let query_bg = key.query.clone();
+            let results: HashMap<String, String> = bg
+                .spawn(async move { search_fn(&cwds, &query_bg).into_iter().collect() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sessions_search_pending.as_ref() == Some(&key) {
+                    this.sessions_search_pending = None;
+                    this.sessions_search_cache = Some(CachedSessionsSearch {
+                        key,
+                        snippets: Rc::new(results),
+                    });
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub(super) fn cached_session_snippets(
         &self,
         query: &str,
         cx: &App,
-    ) -> Rc<HashMap<String, String>> {
-        let store_ref = self.store.read(cx);
-        let show_all = store_ref.show_all_projects_sessions();
-        let all_saved = store_ref.saved_sessions();
-        let saved_len = all_saved.len();
-        let top_id = all_saved.first().map(|s| s.id.as_str());
-        let top_updated = all_saved.first().map_or(0, |s| s.updated_at);
-
-        if let Some(cached) = self.sessions_search_cache.borrow().as_ref()
-            && cached.query == query
-            && cached.show_all == show_all
-            && cached.saved_len == saved_len
-            && cached.top_id.as_deref() == top_id
-            && cached.top_updated == top_updated
-        {
-            return Rc::clone(&cached.snippets);
-        }
-
-        let snippets = Rc::new(store_ref.search_saved_session_snippets(query));
-        *self.sessions_search_cache.borrow_mut() = Some(CachedSessionsSearch {
-            query: query.to_string(),
-            show_all,
-            saved_len,
-            top_id: top_id.map(str::to_string),
-            top_updated,
-            snippets: Rc::clone(&snippets),
-        });
-        snippets
+    ) -> Option<Rc<HashMap<String, String>>> {
+        let key = self.sessions_search_key(query, cx);
+        self.sessions_search_cache
+            .as_ref()
+            .filter(|cached| cached.key == key)
+            .map(|cached| Rc::clone(&cached.snippets))
     }
 
     fn remote_live_badge_label(info: &RemoteActiveSessionInfo) -> (&'static str, bool) {
@@ -750,7 +803,9 @@ impl AgentPanel {
         } else {
             String::new()
         };
-        let snippet_matches = (!query.is_empty()).then(|| self.cached_session_snippets(&query, cx));
+        let snippet_matches = (!query.is_empty())
+            .then(|| self.cached_session_snippets(&query, cx))
+            .flatten();
         let store_ref = self.store.read(cx);
         let theme = store_ref.theme().clone();
         let hover_bg = theme.hover;
