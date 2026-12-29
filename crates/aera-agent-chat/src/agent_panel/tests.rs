@@ -3603,3 +3603,214 @@ fn split_panels_subagent_navigation_is_scoped_to_source_view(cx: &mut TestAppCon
         assert_eq!(panel_sub.read(cx).active_subagent_id(), None);
     });
 }
+
+#[gpui::test]
+fn empty_tabs_scroll_across_full_panel_width_and_edges(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+
+    cx.update(crate::init);
+
+    let sessions: Vec<SavedAgentSession> = (0..300)
+        .map(|i| SavedAgentSession {
+            id: format!("sess-{i:03}"),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock Agent".to_string(),
+            profile: "Default".to_string(),
+            cwd: String::new(),
+            title: format!("Session {i}"),
+            message_count: 2,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 1000 + i64::from(i),
+            updated_at: 2000 + i64::from(i),
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+            subagents: Vec::new(),
+        })
+        .collect();
+    let saved_store = Arc::new(Mutex::new(sessions));
+    let saved_for_load = Arc::clone(&saved_store);
+    let saved_for_items = Arc::clone(&saved_store);
+    let saved_for_save = Arc::clone(&saved_store);
+    let saved_for_delete = Arc::clone(&saved_store);
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| saved_for_load.lock().expect("load").clone()),
+                load_items: Arc::new(move |id| {
+                    saved_for_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.items_json.clone())
+                }),
+                load_tool_blob: Arc::new(|_| None),
+                search_snippets: Arc::new(|_, _| Vec::new()),
+                save: Arc::new(move |payload| {
+                    saved_for_save
+                        .lock()
+                        .expect("save")
+                        .push(payload.into_saved_session());
+                }),
+                rename: Arc::new(|_, _| {}),
+                delete: Arc::new(move |id| {
+                    saved_for_delete
+                        .lock()
+                        .expect("delete")
+                        .retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        s
+    });
+
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
+
+    // Sessions tab: full-width virtualized scroll hit area, flush bottom edge, hover suppression.
+    window.simulate_resize(gpui::size(px(1200.), px(700.)));
+    window.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.empty_tab = EmptyTab::Sessions;
+            cx.notify();
+        });
+    });
+    window.run_until_parked_with_frame();
+
+    let (saved_bounds, saved_max_y, unmeasured) = panel.read_with(window, |panel, _| {
+        (
+            panel.saved_list_state.viewport_bounds(),
+            panel.saved_list_state.max_offset_for_scrollbar().y,
+            panel.saved_list_state.unmeasured_count_for_test(),
+        )
+    });
+    assert!(
+        saved_bounds.size.width >= px(1190.),
+        "expected saved-sessions-list to span full panel width, got {:?}",
+        saved_bounds.size.width
+    );
+    assert!(
+        saved_bounds.bottom() >= px(699.),
+        "expected saved-sessions-list to reach panel bottom, got {:?}",
+        saved_bounds.bottom()
+    );
+    assert!(
+        saved_max_y > px(10_000.),
+        "expected 300 session rows to overflow substantially, got max_offset={saved_max_y:?}"
+    );
+    assert!(
+        unmeasured > 250,
+        "expected saved-sessions-list to virtualize rows, got unmeasured={unmeasured}/300"
+    );
+    assert!(
+        !panel.read_with(window, |panel, _| panel
+            .saved_list_state
+            .is_hover_suppressed_on_scroll()),
+        "hover should not be suppressed before scrolling"
+    );
+
+    // Scroll from the left empty margin (well outside the centered 460px column).
+    window.simulate_event(ScrollEvent {
+        position: gpui::point(px(100.), px(400.)),
+        delta: ScrollDelta::Pixels(gpui::point(px(0.), px(-120.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    window.run_frame();
+    let (saved_offset_y, suppressed_after_scroll) = panel.read_with(window, |panel, _| {
+        (
+            panel.saved_list_state.scroll_px_offset_for_scrollbar().y,
+            panel.saved_list_state.is_hover_suppressed_on_scroll(),
+        )
+    });
+    assert!(
+        saved_offset_y < px(-50.),
+        "expected scrolling in left margin to scroll sessions list, got {saved_offset_y:?}"
+    );
+    assert!(
+        suppressed_after_scroll,
+        "expected hover to be suppressed while scrolling"
+    );
+
+    // Moving the pointer clears scroll hover suppression.
+    window.simulate_mouse_move(gpui::point(px(120.), px(410.)), None, Modifiers::default());
+    window.run_frame();
+    assert!(
+        !panel.read_with(window, |panel, _| panel
+            .saved_list_state
+            .is_hover_suppressed_on_scroll()),
+        "expected pointer move to restore hover after scrolling"
+    );
+
+    // Scrollbar jump repositions the virtualized list.
+    panel.read_with(window, |panel, _| {
+        panel
+            .saved_list_state
+            .set_offset_from_scrollbar(gpui::point(px(0.), px(-1500.)));
+    });
+    window.run_frame();
+    let jumped_y = panel.read_with(window, |panel, _| {
+        panel.saved_list_state.scroll_px_offset_for_scrollbar().y
+    });
+    assert!(
+        jumped_y < px(-1000.),
+        "expected scrollbar jump to scroll down, got {jumped_y:?}"
+    );
+
+    // Agents tab: full-width scroll hit area in a short wide window.
+    window.simulate_resize(gpui::size(px(1200.), px(200.)));
+    window.update(|window, cx| {
+        for _ in 0..4 {
+            panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        }
+        panel.update(cx, |panel, cx| {
+            panel.active_session = None;
+            panel.empty_tab = EmptyTab::Agents;
+            cx.notify();
+        });
+    });
+    window.run_until_parked_with_frame();
+
+    let (picker_bounds, picker_max_y) = panel.read_with(window, |panel, _| {
+        (
+            panel.empty_picker_scroll.bounds(),
+            panel.empty_picker_scroll.max_offset().y,
+        )
+    });
+    assert!(
+        picker_bounds.size.width >= px(1190.),
+        "expected empty-picker-scroll to span full panel width, got {:?}",
+        picker_bounds.size.width
+    );
+    assert!(
+        picker_bounds.bottom() >= px(199.),
+        "expected empty-picker-scroll to reach panel bottom, got {:?}",
+        picker_bounds.bottom()
+    );
+    assert!(
+        picker_max_y > px(0.),
+        "expected Agents tab picker to overflow short window, got max_offset={picker_max_y:?}"
+    );
+
+    window.simulate_event(ScrollEvent {
+        position: gpui::point(px(100.), px(140.)),
+        delta: ScrollDelta::Pixels(gpui::point(px(0.), px(-80.))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    window.run_frame();
+    let picker_offset_y = panel.read_with(window, |panel, _| panel.empty_picker_scroll.offset().y);
+    assert!(
+        picker_offset_y < px(0.),
+        "expected scrolling in left margin to scroll Agents picker, got {picker_offset_y:?}"
+    );
+}

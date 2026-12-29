@@ -202,7 +202,8 @@ pub struct AgentPanel {
     pub(super) popover_scroll: ScrollHandle,
     empty_scroll: ScrollHandle,
     empty_picker_scroll: ScrollHandle,
-    saved_scroll: ScrollHandle,
+    pub(super) saved_list_state: crate::chat_list::ChatListState,
+    saved_list_filter: RefCell<(String, bool)>,
     pub(super) registry_scroll: ScrollHandle,
     pub(super) empty_tab: EmptyTab,
     pub(super) registry_search_open: bool,
@@ -415,7 +416,13 @@ impl AgentPanel {
             popover_scroll: ScrollHandle::new(),
             empty_scroll: ScrollHandle::new(),
             empty_picker_scroll: ScrollHandle::new(),
-            saved_scroll: ScrollHandle::new(),
+            saved_list_state: crate::chat_list::ChatListState::new(
+                0,
+                gpui::ListAlignment::Top,
+                px(240.),
+            )
+            .with_uniform_item_height(px(66.)),
+            saved_list_filter: RefCell::new((String::new(), false)),
             registry_scroll: ScrollHandle::new(),
             empty_tab: EmptyTab::Agents,
             registry_search_open: false,
@@ -2424,7 +2431,7 @@ pub(super) fn render_tab_label(
 }
 
 impl Render for AgentPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = if let Some(id) = self.active_session
             && let Some(session) = self.store.read(cx).get(id)
         {
@@ -2448,7 +2455,7 @@ impl Render for AgentPanel {
                 })
                 .into_any_element()
         } else {
-            self.render_empty(cx).into_any_element()
+            self.render_empty(window, cx).into_any_element()
         };
 
         div()

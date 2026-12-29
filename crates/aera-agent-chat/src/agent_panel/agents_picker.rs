@@ -388,7 +388,11 @@ impl AgentPanel {
             )
     }
 
-    pub(super) fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_empty(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let store = self.store.read(cx);
         let theme = store.theme().clone();
         let has_sessions =
@@ -576,48 +580,32 @@ impl AgentPanel {
             )
             .child(if is_agents_tab {
                 div()
+                    .relative()
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .px(px(16.))
-                    .py(px(20.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
                     .child(
                         div()
                             .id("empty-picker-scroll")
-                            .w_full()
-                            .max_w(aera_ui::rem_px(420.))
-                            .max_h_full()
+                            .size_full()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.empty_picker_scroll)
+                            .px(px(16.))
+                            .py(px(20.))
                             .flex()
                             .flex_col()
                             .items_center()
-                            .child(picker_column),
+                            .child(picker_column.my_auto().flex_shrink_0()),
                     )
+                    .child(aera_ui::OverlayScrollbar::scroll(
+                        "empty-picker-scrollbar",
+                        self.empty_picker_scroll.clone(),
+                        theme.scrollbar,
+                    ))
                     .into_any_element()
             } else if is_sessions_tab {
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .px(px(16.))
-                    .py(px(16.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(aera_ui::rem_px(460.))
-                            .h_full()
-                            .min_h_0()
-                            .child(self.render_saved_sessions(cx)),
-                    )
-                    .into_any_element()
+                self.render_saved_sessions(window, cx).into_any_element()
             } else {
                 self.render_registry(cx).into_any_element()
             })
