@@ -2,13 +2,16 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Corners, DispatchPhase, Element, ElementId,
-    ElementInputHandler, Entity, Focusable as _, GlobalElementId, Hsla, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Position, Window, fill, px, size,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Corners, DispatchPhase, Edges, Element,
+    ElementId, ElementInputHandler, Entity, Focusable as _, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Position, WeakEntity, Window, fill, point, px, size,
 };
 
+use crate::blocks_ui::AuraState;
 use crate::chat_list::ChatListState;
+use crate::chat_view::{ChatView, StickyAvatarState};
+use crate::model::AuthorRole;
 use crate::selection::{RenderedTextBlock, TextAnchor};
 use crate::text_input::PromptInput;
 
@@ -720,5 +723,212 @@ impl Element for ChatCaretOverlay {
         let mut quad = fill(visible_rect, self.color);
         quad.corner_radii = Corners::all(px(1.));
         window.paint_quad(quad);
+    }
+}
+
+/// Wraps a turn's inline avatar and defers its visibility decision to `paint()` so
+/// `StickyAvatarOverlay::prepaint()` (running after `ChatList::prepaint()`) can
+/// toggle between inline and sticky avatars within the same frame with zero 1-frame lag.
+pub struct InlineAvatarSlot {
+    turn_id: i32,
+    frame_sticky: Rc<RefCell<StickyAvatarState>>,
+    inner: AnyElement,
+}
+
+impl std::fmt::Debug for InlineAvatarSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineAvatarSlot")
+            .field("turn_id", &self.turn_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InlineAvatarSlot {
+    pub fn new(
+        turn_id: i32,
+        frame_sticky: Rc<RefCell<StickyAvatarState>>,
+        inner: AnyElement,
+    ) -> Self {
+        Self {
+            turn_id,
+            frame_sticky,
+            inner,
+        }
+    }
+}
+
+impl Element for InlineAvatarSlot {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.inner.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut Self::RequestLayoutState,
+        (): &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let hidden = {
+            let sticky = self.frame_sticky.borrow();
+            sticky.is_sticking && sticky.active_turn_id == Some(self.turn_id)
+        };
+        if !hidden {
+            self.inner.paint(window, cx);
+        }
+    }
+}
+
+/// Computes and paints the sticky turn avatar after `ChatList::prepaint()` so
+/// single-frame row height changes (e.g. inline image zoom, expand/collapse,
+/// streaming growth) never cause the inline avatar to jump above `sticky_top`
+/// or lag a frame behind the list's updated layout.
+pub struct StickyAvatarOverlay {
+    chat_view: WeakEntity<ChatView>,
+}
+
+impl std::fmt::Debug for StickyAvatarOverlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StickyAvatarOverlay")
+            .finish_non_exhaustive()
+    }
+}
+
+impl StickyAvatarOverlay {
+    pub fn new(chat_view: WeakEntity<ChatView>) -> Self {
+        Self { chat_view }
+    }
+}
+
+impl Element for StickyAvatarOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = gpui::Style {
+            position: Position::Absolute,
+            inset: Edges {
+                top: px(0.).into(),
+                right: px(0.).into(),
+                bottom: px(0.).into(),
+                left: px(0.).into(),
+            },
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        (): &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let view = self.chat_view.upgrade()?;
+        let built = view.update(cx, |this, cx| {
+            let sticky = this.compute_sticky_avatar();
+            *this.scroll.frame_sticky.borrow_mut() = sticky.clone();
+            this.scroll.last_render_sticky = sticky.clone();
+            if !sticky.is_sticking {
+                return None;
+            }
+            let sticky_aura_state = if sticky.active_role == AuthorRole::Agent {
+                if this.model.active_streaming_turn_id().is_some()
+                    && sticky.active_turn_id == this.model.active_streaming_turn_id()
+                {
+                    AuraState::Active
+                } else if this.overlays.fading_aura_turn.is_some()
+                    && sticky.active_turn_id == this.overlays.fading_aura_turn
+                {
+                    AuraState::Fading
+                } else {
+                    AuraState::Hidden
+                }
+            } else {
+                AuraState::Hidden
+            };
+            let el = this.render_avatar_with_aura_for_turn(
+                sticky.active_role,
+                sticky.active_turn_id,
+                sticky_aura_state,
+                "chat-sticky-aura",
+                cx,
+            );
+            Some((sticky.sticky_y, el))
+        });
+        let (sticky_y, mut el) = built?;
+        let avail = size(AvailableSpace::MinContent, AvailableSpace::MinContent);
+        el.layout_as_root(avail, window, cx);
+        let origin = bounds.origin + point(px(18.), sticky_y);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            el.prepaint_at(origin, window, cx);
+        });
+        Some(el)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        (): &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(el) = prepaint.as_mut() {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                el.paint(window, cx);
+            });
+        }
     }
 }

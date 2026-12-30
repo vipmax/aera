@@ -858,3 +858,142 @@ fn test_queued_prompt_send_now_while_streaming_succeeds_on_handoff(cx: &mut Test
     });
     assert!(matches!(cmd_rx.try_recv(), Ok(AcpCommand::SendPrompt(_))));
 }
+
+#[gpui::test]
+fn test_queued_prompt_stays_paused_after_quota_error_and_reconnect(cx: &mut TestAppContext) {
+    use crate::acp_client::{AcpCommand, AcpEvent, AcpLaunchConfig, AcpTransport};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+    use std::collections::BTreeMap;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.is_acp = true;
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.launch_config = Some(AcpLaunchConfig {
+            agent_id: None,
+            agent_version: None,
+            command: "nonexistent-aera-test-agent".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            remote_cwd: None,
+            resume_session_id: Some("quota-reconnect-sess".to_string()),
+            attach_session_id: None,
+            system_prompt: None,
+            transport: AcpTransport::Local,
+        });
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("quota-reconnect-sess"),
+                    agent_name: Some("Test Agent".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+            v.input_state
+                .update(cx, |input, cx| input.set_value("long task", cx));
+            v.submit_input(cx);
+            assert!(v.model.is_streaming);
+
+            v.input_state
+                .update(cx, |input, cx| input.set_value("queued before quota", cx));
+            v.submit_input(cx);
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+
+            v.handle_acp_event(AcpEvent::Error("Quota exceeded".to_string()), cx);
+            v.handle_acp_event(AcpEvent::Disconnected, cx);
+            assert!(!v.model.is_streaming);
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(matches!(cmd_rx.try_recv(), Ok(AcpCommand::SendPrompt(_))));
+    assert!(cx.debug_bounds("acp-disconnected-top-banner").is_some());
+
+    let (cmd_tx2, cmd_rx2) = async_channel::unbounded();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.retry_connection(cx);
+            v.acp.tasks.clear();
+            v.acp.cmd_tx = Some(cmd_tx2);
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("quota-reconnect-sess"),
+                    SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("long task"),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("quota-reconnect-sess"),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("Partial response"),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("quota-reconnect-sess"),
+                    agent_name: Some("Test Agent".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(!v.acp.is_connecting);
+        assert!(!v.acp.is_disconnected());
+        assert_eq!(v.queue.queued_prompts.len(), 1);
+    });
+    assert!(
+        cmd_rx2.try_recv().is_err(),
+        "queued prompt paused by quota error must not auto-dispatch on reconnect"
+    );
+
+    let send_bounds = cx
+        .debug_bounds("queued-send-0")
+        .expect("queued-send-0 must be rendered after reconnect");
+    cx.simulate_mouse_down(
+        send_bounds.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        send_bounds.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(v.queue.queued_prompts.is_empty());
+        assert!(v.model.is_streaming);
+    });
+    match cmd_rx2.try_recv().expect("manual Send dispatches prompt") {
+        AcpCommand::SendPrompt(blocks) => {
+            assert!(matches!(
+                blocks.first(),
+                Some(ContentBlock::Text(t)) if t.text == "queued before quota"
+            ));
+        }
+        other => panic!("expected SendPrompt, got {other:?}"),
+    }
+}

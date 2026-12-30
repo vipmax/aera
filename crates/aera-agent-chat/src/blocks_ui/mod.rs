@@ -19,8 +19,7 @@ pub enum AuraState {
 }
 use crate::chat_view::{
     CachedCodeBlock, CachedListBody, CachedTableBlock, CachedTableCell, CachedTextBlock, ChatView,
-    ClearSelection, ReviewDiffsRequested, StickyAvatarState, TableScrollEntry, TrackQuoteBounds,
-    TrackRowBounds,
+    ClearSelection, ReviewDiffsRequested, TableScrollEntry, TrackQuoteBounds, TrackRowBounds,
 };
 use crate::inline_image::{
     INLINE_IMAGE_FALLBACK_SIZE, INLINE_ZOOM_SNAP_CLICK, INLINE_ZOOM_SNAP_GESTURE, INLINE_ZOOM_STEP,
@@ -273,52 +272,19 @@ impl ChatView {
         }
     }
 
-    pub(crate) fn render_row(
-        &self,
-        idx: usize,
-        item: &ChatBlockItem,
-        sticky: &StickyAvatarState,
-        resolved_sel: Option<ResolvedSelection>,
-        active_caret: Option<ActiveCaret>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let row_div = self.render_row_body(
-            idx,
-            item,
-            sticky,
-            resolved_sel,
-            active_caret,
-            true,
-            &self.selection_state.rendered_texts,
-            cx,
-        );
-        TrackRowBounds::new(
-            item.id,
-            idx,
-            self.selection_state.rendered_row_bounds.clone(),
-            row_div,
-        )
-        .into_any_element()
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_row_body(
         &self,
         idx: usize,
         item: &ChatBlockItem,
-        sticky: &StickyAvatarState,
         resolved_sel: Option<ResolvedSelection>,
         active_caret: Option<ActiveCaret>,
-        allow_inline_avatar: bool,
         text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let av = self.effective_avatar_size();
         let text_scale = self.theme.text_scale();
         let text_pl = av + 14.0;
-        let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
-        let show_inline_avatar =
-            allow_inline_avatar && item.is_first_in_turn && !hide_inline_avatar;
         // Center the first line vertically against the avatar (center at av / 2).
         let text_top = (av * 0.5 - 10.0 * text_scale).max(0.0);
         let item_kind = item.kind();
@@ -395,7 +361,7 @@ impl ChatView {
             BlockKind::Thought => self.render_thought(idx, item, active_caret, cx),
             BlockKind::Plan => self.render_plan_block(item),
             BlockKind::Image => self.render_image_block(idx, item, active_caret, cx),
-            BlockKind::Files => self.render_files_block(item),
+            BlockKind::Files => self.render_files_block(item, cx),
             BlockKind::EditedFiles => self.render_edited_files_card(idx, item, active_caret, cx),
             BlockKind::SubagentCard => self.render_subagent_card(idx, item, active_caret, cx),
             BlockKind::SessionMessage => self.render_session_message(
@@ -431,16 +397,6 @@ impl ChatView {
             .into_any_element(),
         };
 
-        let active_turn = self.model.active_streaming_turn_id();
-        let aura_state = if item.author == AuthorRole::Agent && active_turn == Some(item.turn_id) {
-            AuraState::Active
-        } else if item.author == AuthorRole::Agent
-            && self.overlays.fading_aura_turn == Some(item.turn_id)
-        {
-            AuraState::Fading
-        } else {
-            AuraState::Hidden
-        };
         let has_user_checkpoint = item.author == AuthorRole::User
             && self.turn_diff.backend.is_some()
             && self.model.checkpoint_for_turn(item.turn_id).is_some();
@@ -493,23 +449,6 @@ impl ChatView {
             .when(idx == 0, |d| d.pt(px(14.)))
             .pb(bottom_pad)
             .px(px(18.))
-            .when(show_inline_avatar, |d| {
-                let aura_id = if aura_state != AuraState::Hidden && item.author == AuthorRole::Agent
-                {
-                    SharedString::from(format!("chat-inline-aura-{}", item.turn_id))
-                } else {
-                    SharedString::new_static("")
-                };
-                d.child(div().absolute().left(px(18.)).top(px(row_top_pad)).child(
-                    self.render_avatar_with_aura_for_turn(
-                        item.author,
-                        Some(item.turn_id),
-                        aura_state,
-                        aura_id,
-                        cx,
-                    ),
-                ))
-            })
             .child(
                 div()
                     .w_full()
@@ -857,6 +796,48 @@ impl ChatView {
             .collect()
     }
 
+    pub(super) fn extra_quote_highlights_for_item(
+        &self,
+        item_id: u64,
+        cx: &gpui::App,
+    ) -> Vec<Range<usize>> {
+        if let Some(ref role) = self.subagent_role {
+            let Some(root) = role.root_chat.upgrade() else {
+                return Vec::new();
+            };
+            return root
+                .read(cx)
+                .queue
+                .inline_quote_drafts
+                .iter()
+                .filter(|d| {
+                    d.subagent.as_ref().is_some_and(|sub| {
+                        !sub.detached && sub.subagent_session_id == role.session_id
+                    })
+                })
+                .flat_map(|d| d.extra_highlights.iter())
+                .filter(|(id, _)| *id == item_id)
+                .map(|(_, r)| r.clone())
+                .collect();
+        }
+        if self.queue.inline_quote_drafts.is_empty() {
+            return Vec::new();
+        }
+        self.queue
+            .inline_quote_drafts
+            .iter()
+            .filter(|d| {
+                d.multibuffer.is_none()
+                    && d.terminal.is_none()
+                    && d.markdown.is_none()
+                    && d.subagent.is_none()
+            })
+            .flat_map(|d| d.extra_highlights.iter())
+            .filter(|(id, _)| *id == item_id)
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_split_text_body(
         &self,
@@ -882,6 +863,14 @@ impl ChatView {
             full_sel
         } else {
             slice_range_for_segment(full_sel, &(base_offset..full_len))
+        };
+        let extra_quote_ranges = if base_offset == 0 {
+            extra_quote_ranges
+        } else {
+            extra_quote_ranges
+                .into_iter()
+                .filter_map(|r| slice_range_for_segment(Some(r), &(base_offset..full_len)))
+                .collect()
         };
 
         if drafts.is_empty() {
@@ -1014,7 +1003,7 @@ impl ChatView {
             idx,
             item.id,
             rendered,
-            Vec::new(),
+            self.extra_quote_highlights_for_item(item.id, cx),
             resolved_sel,
             text_registry,
             cx,
@@ -1188,7 +1177,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = &self.theme;
-        let (content, extra_quote_ranges) =
+        let (content, mut extra_quote_ranges) =
             if let Some(cached) = self.cached_focused_quote_render(item) {
                 cached
             } else {
@@ -1197,6 +1186,7 @@ impl ChatView {
                     Vec::new(),
                 )
             };
+        extra_quote_ranges.extend(self.extra_quote_highlights_for_item(item.id, cx));
 
         let quote_content = self.render_split_text_body(
             idx,
@@ -1290,8 +1280,9 @@ impl ChatView {
         } = self.cached_code_render(item);
         let raw_for_copy = raw.clone();
         let drafts = self.inline_drafts_for_item(item.id, cx);
-        let quote_ranges: Vec<Range<usize>> =
+        let mut quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
+        quote_ranges.extend(self.extra_quote_highlights_for_item(item.id, cx));
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
         let selectable = SelectableText::new(
             item.id,
@@ -1432,6 +1423,7 @@ impl ChatView {
 
         let t = &self.theme;
         let drafts = self.inline_drafts_for_item(item.id, cx);
+        let extra_quote_ranges = self.extra_quote_highlights_for_item(item.id, cx);
         let search_results = self.active_search_results();
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, table.plain_text.len()));
 
@@ -1449,12 +1441,17 @@ impl ChatView {
                 let cell_end = cell.base_offset + cell.plain.len();
                 let cell_range = cell.base_offset..cell_end;
                 let cell_sel = slice_range_for_segment(sel_range.clone(), &cell_range);
-                let cell_quotes: Vec<Range<usize>> = drafts
+                let mut cell_quotes: Vec<Range<usize>> = drafts
                     .iter()
                     .filter_map(|d| {
                         slice_range_for_segment(Some(d.selected_range.clone()), &cell_range)
                     })
                     .collect();
+                cell_quotes.extend(
+                    extra_quote_ranges
+                        .iter()
+                        .filter_map(|r| slice_range_for_segment(Some(r.clone()), &cell_range)),
+                );
                 let selectable = SelectableText::new(
                     item.id,
                     idx,

@@ -559,6 +559,16 @@ impl BoundedInlineImageCache {
     }
 
     #[cfg(test)]
+    #[inline]
+    pub(crate) fn loaded_render_image(&self, id: u64) -> Option<Arc<RenderImage>> {
+        let entry = self.entries.get(&id)?;
+        match &entry.state {
+            InlineImageEntryState::Loaded { image, .. } => Some(Arc::clone(image)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn loaded_quality_and_size(
         &self,
         id: u64,
@@ -885,6 +895,7 @@ impl BoundedInlineImageCache {
 }
 
 pub(crate) fn build_inline_image_container_with_source(
+    img_id: impl Into<gpui::ElementId>,
     source: impl Into<ImageSource>,
     disp_w: f32,
     disp_h: f32,
@@ -897,7 +908,12 @@ pub(crate) fn build_inline_image_container_with_source(
         .aspect_ratio(aspect)
         .rounded(px(8.))
         .overflow_hidden()
-        .child(img(source).size_full().object_fit(gpui::ObjectFit::Contain));
+        .child(
+            img(source)
+                .id(img_id)
+                .size_full()
+                .object_fit(gpui::ObjectFit::Contain),
+        );
     #[cfg(test)]
     let container = container.child(
         gpui::canvas(
@@ -929,16 +945,27 @@ pub const MAX_MARKDOWN_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 /// File identity stamp `(modified_time, byte_len)` used to detect overwritten local images.
 pub(crate) type LocalImageStamp = (std::time::SystemTime, u64);
 
+fn eq_any_ascii_case(ext: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| ext.eq_ignore_ascii_case(c))
+}
+
 fn raster_image_spec_from_ext(ext: &str) -> Option<(&'static str, ImageFormat)> {
-    match ext.to_ascii_lowercase().as_str() {
-        "png" => Some(("image/png", ImageFormat::PNG)),
-        "jpg" | "jpeg" => Some(("image/jpeg", ImageFormat::JPEG)),
-        "webp" => Some(("image/webp", ImageFormat::WEBP)),
-        "gif" => Some(("image/gif", ImageFormat::GIF)),
-        "bmp" => Some(("image/bmp", ImageFormat::BMP)),
-        "ico" => Some(("image/x-icon", ImageFormat::ICO)),
-        "tif" | "tiff" => Some(("image/tiff", ImageFormat::TIFF)),
-        _ => None,
+    if ext.eq_ignore_ascii_case("png") {
+        Some(("image/png", ImageFormat::PNG))
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some(("image/jpeg", ImageFormat::JPEG))
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some(("image/webp", ImageFormat::WEBP))
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Some(("image/gif", ImageFormat::GIF))
+    } else if ext.eq_ignore_ascii_case("bmp") {
+        Some(("image/bmp", ImageFormat::BMP))
+    } else if ext.eq_ignore_ascii_case("ico") {
+        Some(("image/x-icon", ImageFormat::ICO))
+    } else if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
+        Some(("image/tiff", ImageFormat::TIFF))
+    } else {
+        None
     }
 }
 
@@ -951,6 +978,91 @@ pub(crate) fn image_spec_from_path(path: &Path) -> Option<(&'static str, ImageFo
 #[must_use]
 pub fn is_raster_image_path(path: &Path) -> bool {
     image_spec_from_path(path).is_some()
+}
+
+/// Returns `true` if `path` has a recognized binary image extension (all raster formats
+/// decoded in-app plus `.heic`/`.heif`/`.avif`, excluding `.svg` which is readable as XML text).
+#[must_use]
+pub fn is_binary_image_path(path: &Path) -> bool {
+    if is_raster_image_path(path) {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| eq_any_ascii_case(ext, &["heic", "heif", "avif"]))
+}
+
+/// Returns `true` if `path` has a recognized video file extension.
+#[must_use]
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            eq_any_ascii_case(
+                ext,
+                &[
+                    "mp4", "m4v", "mov", "webm", "mkv", "avi", "mpeg", "mpg", "ogv", "3gp",
+                ],
+            )
+        })
+}
+
+/// Returns `true` if `path` uses a video container natively supported by macOS `AVFoundation`.
+#[must_use]
+pub fn is_native_macos_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| eq_any_ascii_case(ext, &["mp4", "m4v", "mov", "3gp"]))
+}
+
+/// Returns `true` if `path` has a recognized audio file extension.
+#[must_use]
+pub fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            eq_any_ascii_case(
+                ext,
+                &[
+                    "mp3", "wav", "m4a", "aac", "flac", "aiff", "aif", "caf", "ogg", "opus",
+                ],
+            )
+        })
+}
+
+/// Returns `true` if `path` uses an audio format natively supported by macOS `AVFoundation`.
+#[must_use]
+pub fn is_native_macos_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            eq_any_ascii_case(
+                ext,
+                &["mp3", "wav", "m4a", "aac", "flac", "aiff", "aif", "caf"],
+            )
+        })
+}
+
+/// Encodes raw 8-bit `RGBA` pixel bytes into a PNG byte vector.
+#[must_use]
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let buf = image::RgbaImage::from_raw(width, height, rgba)?;
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    image::DynamicImage::ImageRgba8(buf)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
 }
 
 pub(crate) fn gpui_format_from_mime(mime: &str) -> Option<ImageFormat> {
@@ -1791,5 +1903,105 @@ mod tests {
         );
 
         window_cx.update(|_, cx| cache.borrow_mut().clear(Some(cx)));
+    }
+
+    #[gpui::test]
+    fn inline_image_container_animates_multiframe_gif_in_preview_quality(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{
+            BoundedInlineImageCache, InlineImageQuality, build_inline_image_container_with_source,
+        };
+        use gpui::{Image, Render, prelude::*};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct InlineGifView {
+            cache: Rc<RefCell<BoundedInlineImageCache>>,
+            image: Arc<Image>,
+        }
+        impl Render for InlineGifView {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let id = self.image.id();
+                let source = BoundedInlineImageCache::image_source(
+                    Rc::clone(&self.cache),
+                    Arc::clone(&self.image),
+                    InlineImageQuality::Preview,
+                );
+                build_inline_image_container_with_source(("inline-gif", id), source, 64.0, 48.0)
+            }
+        }
+
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            let delay = image::Delay::from_numer_denom_ms(10, 1);
+            let frame0 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(32, 24, image::Rgba([125, 126, 126, 255])),
+                0,
+                0,
+                delay,
+            );
+            let frame1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(32, 24, image::Rgba([40, 180, 250, 255])),
+                0,
+                0,
+                delay,
+            );
+            encoder
+                .encode_frames([frame0, frame1])
+                .expect("encode animated gif");
+        }
+
+        let gif = Arc::new(Image::from_bytes(ImageFormat::GIF, gif_bytes));
+        let gif_id = gif.id();
+        let cache = Rc::new(RefCell::new(BoundedInlineImageCache::new()));
+        let (view, mut window_cx) = cx.add_window_view(|_, _| InlineGifView {
+            cache: Rc::clone(&cache),
+            image: Arc::clone(&gif),
+        });
+        let window_cx = &mut window_cx;
+
+        window_cx.update(|window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+
+        let render_img = cache
+            .borrow()
+            .loaded_render_image(gif_id)
+            .expect("GIF should decode into RenderImage");
+        assert_eq!(render_img.frame_count(), 2);
+
+        window_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_frame_atlas_entry(render_img.id, 0));
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        window_cx.update(|window, cx| {
+            assert!(
+                window.run_next_frame_callbacks(cx) > 0,
+                "inline animated GIF must schedule a next-frame callback"
+            );
+            window.draw(cx).clear(cx);
+            assert!(
+                window.has_image_frame_atlas_entry(render_img.id, 1),
+                "inline animated GIF must advance to and paint frame 1"
+            );
+        });
+
+        window_cx.update(|window, cx| {
+            cache.borrow_mut().clear(Some(cx));
+            window.remove_window();
+        });
+        drop(view);
     }
 }

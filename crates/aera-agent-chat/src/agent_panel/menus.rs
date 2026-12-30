@@ -1,7 +1,7 @@
 use gpui::{
     Anchor, ClipboardItem, Context, CursorStyle, Entity, Focusable as _, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, SharedString,
-    StatefulInteractiveElement, Window, anchored, deferred, div, prelude::*, px, svg,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Window, anchored, deferred, div, prelude::*, px, svg,
 };
 
 use super::{
@@ -38,9 +38,11 @@ impl AgentPanel {
                     .border_1()
                     .border_color(theme.border)
                     .shadow_md()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss_context_menu(cx)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -112,9 +114,11 @@ impl AgentPanel {
                     .border_1()
                     .border_color(theme.border)
                     .shadow_md()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss_context_menu(cx)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -176,14 +180,21 @@ impl AgentPanel {
             .id("agent-session-context-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.dismiss_context_menu(cx)),
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.dismiss_context_menu(cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| this.dismiss_context_menu(cx)),
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.dismiss_context_menu(cx);
+                }),
             )
             .child(deferred(anchored().position(position).child(card)))
     }
@@ -199,16 +210,22 @@ impl AgentPanel {
             .id("sessions-popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close_sessions_popover(cx)),
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_sessions_popover(cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| this.close_sessions_popover(cx)),
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_sessions_popover(cx);
+                }),
             )
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(deferred(
                 anchored()
                     .anchor(Anchor::TopLeft)
@@ -217,11 +234,22 @@ impl AgentPanel {
                     .child(
                         div()
                             .id("sessions-popover-card")
+                            .debug_selector(|| "sessions-popover-card".to_string())
                             .w(aera_ui::rem_px(368.))
                             .rounded(px(12.))
                             .shadow_md()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                if this.context_menu.is_some()
+                                    || this
+                                        .sessions_popover_trigger
+                                        .is_some_and(|b| b.contains(&ev.position))
+                                {
+                                    return;
+                                }
+                                this.close_sessions_popover(cx);
+                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(self.render_sessions_box(
@@ -342,16 +370,29 @@ impl AgentPanel {
         let theme = self.store.read(cx).theme().clone();
         let hover_bg = theme.hover;
         let scrollbar_color = theme.scrollbar;
+        let on_dismiss = std::rc::Rc::new(on_dismiss);
+        let on_dismiss_left = std::rc::Rc::clone(&on_dismiss);
+        let on_dismiss_right = std::rc::Rc::clone(&on_dismiss);
+        let on_dismiss_out = on_dismiss;
 
         div()
             .id(backdrop_id)
             .absolute()
             .inset_0()
+            .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    on_dismiss(this, cx);
+                    on_dismiss_left(this, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    on_dismiss_right(this, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -371,10 +412,16 @@ impl AgentPanel {
                             .border_1()
                             .border_color(theme.border_strong)
                             .shadow_lg()
+                            .occlude()
                             .flex()
                             .flex_col()
                             .gap(px(5.))
+                            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                                on_dismiss_out(this, cx);
+                                cx.notify();
+                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
@@ -1141,6 +1188,7 @@ impl AgentPanel {
             .id("profile-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
@@ -1171,10 +1219,15 @@ impl AgentPanel {
                             .border_1()
                             .border_color(theme.border_strong)
                             .shadow_md()
+                            .occlude()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.close_profile_menu(cx);
+                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()

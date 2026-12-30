@@ -280,11 +280,13 @@ impl ChatView {
                     cx,
                 );
                 let zoom = img_blk.zoom.unwrap_or(1.0);
+                let source_uri = img_blk.source_uri.as_deref().map(str::to_string);
                 self.render_zoomable_inline_image(
                     item_id,
                     image,
                     size,
                     zoom,
+                    source_uri,
                     focused,
                     cx.listener(move |this, _, window, cx| {
                         this.open_chat_image_viewer(item_id, Some(window), cx);

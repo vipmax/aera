@@ -32,6 +32,7 @@ pub enum PanelEvent {
     TitleClick {
         panel: PanelId,
         anchor: Point<Pixels>,
+        trigger_bounds: Option<Bounds<Pixels>>,
     },
     Focus(PanelId),
 }
@@ -214,6 +215,7 @@ impl PanelView {
                 header.child(
                     div()
                         .id(("panel-title", id.index()))
+                        .debug_selector(move || format!("panel-title-{}", id.index()))
                         .relative()
                         .h(aera_ui::rem_px(22.))
                         .when(show_back, |el| el.px(px(6.)))
@@ -242,13 +244,20 @@ impl PanelView {
                                     MouseButton::Left,
                                     move |ev: &MouseDownEvent, window, cx| {
                                         let b = bounds_for_click.get();
-                                        let anchor = if b.size.width > px(0.) {
+                                        let trigger_bounds = (b.size.width > px(0.)
+                                            && b.size.height > px(0.))
+                                        .then_some(b);
+                                        let anchor = if trigger_bounds.is_some() {
                                             Point::new(b.origin.x, b.bottom() + px(4.))
                                         } else {
                                             Point::new(ev.position.x, ev.position.y + px(12.))
                                         };
                                         on_title_click(
-                                            &PanelEvent::TitleClick { panel: id, anchor },
+                                            &PanelEvent::TitleClick {
+                                                panel: id,
+                                                anchor,
+                                                trigger_bounds,
+                                            },
                                             window,
                                             cx,
                                         );

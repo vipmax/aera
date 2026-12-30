@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +29,7 @@ pub struct ImageViewerItem {
     pub width: u32,
     pub height: u32,
     pub title: Option<SharedString>,
+    pub source_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +49,7 @@ impl OpenImageViewerRequested {
             width,
             height,
             title: title.clone(),
+            source_path: None,
         };
         Self {
             image,
@@ -56,6 +59,16 @@ impl OpenImageViewerRequested {
             items: Arc::from([item]),
             current_index: 0,
         }
+    }
+
+    pub fn with_source_path(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let mut items: Vec<ImageViewerItem> = self.items.iter().cloned().collect();
+        if let Some(item) = items.get_mut(self.current_index) {
+            item.source_path = Some(path);
+        }
+        self.items = Arc::from(items);
+        self
     }
 
     pub fn gallery(items: impl Into<Arc<[ImageViewerItem]>>, current_index: usize) -> Option<Self> {
@@ -177,9 +190,12 @@ pub struct ImageViewerModal {
     seen_single_mouse_down: bool,
     copied: bool,
     copied_seq: u64,
+    copied_path: bool,
+    copied_path_seq: u64,
     needs_initial_focus: bool,
     pub previous_focus: Option<FocusHandle>,
     copied_task: Option<Task<()>>,
+    copied_path_task: Option<Task<()>>,
     image_cache: Rc<RefCell<BoundedInlineImageCache>>,
 }
 
@@ -215,6 +231,7 @@ impl ImageViewerModal {
                     width: req.width,
                     height: req.height,
                     title: req.title,
+                    source_path: None,
                 }]),
                 0,
             )
@@ -250,9 +267,12 @@ impl ImageViewerModal {
             seen_single_mouse_down: false,
             copied: false,
             copied_seq: 0,
+            copied_path: false,
+            copied_path_seq: 0,
             needs_initial_focus: true,
             previous_focus: None,
             copied_task: None,
+            copied_path_task: None,
             image_cache: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
         }
     }
@@ -506,6 +526,49 @@ impl ImageViewerModal {
         cx.emit(ImageViewerClosed);
     }
 
+    const EXTERNAL_OPEN_SVG: &[u8] = br#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><path d="M5 11L11 5"/><path d="M6.2 5H11V9.8"/></svg>"#;
+    const COPY_PATH_SVG: &[u8] = br#"<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.6"/><path d="M10.8 5.2V3.9a1.4 1.4 0 0 0-1.4-1.4H3.9a1.4 1.4 0 0 0-1.4 1.4v5.5a1.4 1.4 0 0 0 1.4 1.4h1.3"/></svg>"#;
+
+    pub fn copy_path(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_item().source_path.as_ref() else {
+            return;
+        };
+        let text = path.to_string_lossy().into_owned();
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            ClipboardItem::new_string(text),
+        );
+        self.copied_path = true;
+        self.copied_path_seq = self.copied_path_seq.wrapping_add(1);
+        let seq = self.copied_path_seq;
+        self.copied_path_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_BADGE_DURATION).await;
+            let _ = this.update(cx, |viewer, cx| {
+                if viewer.copied_path_seq == seq {
+                    viewer.copied_path = false;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn reveal_current(&self, cx: &mut Context<Self>) {
+        if let Some(path) = self.current_item().source_path.as_ref()
+            && path.exists()
+        {
+            cx.reveal_path(path);
+        }
+    }
+
+    pub fn open_current_with_system(&self, cx: &mut Context<Self>) {
+        if let Some(path) = self.current_item().source_path.as_ref()
+            && path.is_file()
+        {
+            cx.open_with_system(path);
+        }
+    }
+
     fn toggle_double_click_zoom(&mut self, cursor_pos: Point<Pixels>, cx: &mut Context<Self>) {
         let (stage_w, stage_h) = self.stage_size_f32();
         let fit_scale = compute_fit_scale(
@@ -548,9 +611,17 @@ impl ImageViewerModal {
                 cx.stop_propagation();
                 self.set_actual_size(cx);
             }
+            "c" if aera_ui::is_primary_modifier(mods) && mods.shift && !mods.alt => {
+                cx.stop_propagation();
+                self.copy_path(cx);
+            }
             "c" if aera_ui::is_primary_modifier(mods) && !mods.alt => {
                 cx.stop_propagation();
                 self.copy_image(cx);
+            }
+            "r" if aera_ui::is_primary_modifier(mods) && mods.shift && !mods.alt => {
+                cx.stop_propagation();
+                self.reveal_current(cx);
             }
             "left" if !mods.modified() => {
                 cx.stop_propagation();
@@ -582,12 +653,23 @@ impl ImageViewerModal {
 
     fn handle_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        let zoom_modifier = ev.modifiers.platform || ev.modifiers.control;
+        if let ScrollDelta::Pixels(delta) = ev.delta
+            && !zoom_modifier
+        {
+            let dx = f32::from(delta.x);
+            let dy = f32::from(delta.y);
+            if dx.is_finite() && dy.is_finite() && (dx.abs() >= 0.01 || dy.abs() >= 0.01) {
+                self.pan_by(dx, dy, cx);
+            }
+            return;
+        }
         let dy = match ev.delta {
             ScrollDelta::Lines(delta) => delta.y * 36.0,
             ScrollDelta::Pixels(delta) => f32::from(delta.y),
             ScrollDelta::Pages(delta) => delta.y * 108.0,
         };
-        if dy.abs() < 0.01 {
+        if !dy.is_finite() || dy.abs() < 0.01 {
             return;
         }
         let factor = 1.0035_f32.powf(dy).clamp(0.5, 2.0);
@@ -735,6 +817,7 @@ impl Render for ImageViewerModal {
         let title_label = self.title_label.clone();
         let counter_label = self.counter_label.clone();
         let dims_label = self.dims_label.clone();
+        let reveal_path = self.current_item().source_path.clone();
         let copy_label = if self.copied { "Copied ✓" } else { "Copy" };
 
         let stage_bounds_cell = self.stage_bounds.clone();
@@ -758,11 +841,30 @@ impl Render for ImageViewerModal {
         .absolute()
         .inset_0();
 
+        let current_image_id = current_image.id();
         let image_source = BoundedInlineImageCache::image_source(
             Rc::clone(&self.image_cache),
             current_image,
             crate::inline_image::InlineImageQuality::Full,
         );
+        let fallback_bg = t.surface_elevated;
+        let fallback_border = t.border;
+        let fallback_fg = t.muted;
+        let make_fallback = move || {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(fallback_bg)
+                .border_1()
+                .border_color(fallback_border)
+                .text_size(px(12.5))
+                .text_color(fallback_fg)
+                .child("Failed to decode image")
+                .into_any_element()
+        };
         let image_surface = if has_stage || !is_fit {
             div()
                 .id("image-viewer-frame")
@@ -783,7 +885,13 @@ impl Render for ImageViewerModal {
                 } else {
                     CursorStyle::Arrow
                 })
-                .child(img(image_source).size_full().object_fit(ObjectFit::Fill))
+                .child(
+                    img(image_source)
+                        .id(("image-viewer-img", current_image_id))
+                        .size_full()
+                        .object_fit(ObjectFit::Fill)
+                        .with_fallback(make_fallback),
+                )
                 .into_any_element()
         } else {
             div()
@@ -795,11 +903,13 @@ impl Render for ImageViewerModal {
                 .justify_center()
                 .child(
                     img(image_source)
+                        .id(("image-viewer-img", current_image_id))
                         .w_full()
                         .h_full()
                         .max_w(px(nat_w))
                         .max_h(px(nat_h))
-                        .object_fit(ObjectFit::Contain),
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(make_fallback),
                 )
                 .into_any_element()
         };
@@ -911,6 +1021,106 @@ impl Render for ImageViewerModal {
                         cx,
                     ))
                     .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(t.border))
+                    .when_some(reveal_path, |pill, path| {
+                        let hover_bg = t.hover;
+                        let icon_color = t.fg;
+                        let open_path = path.clone();
+                        let copy_path_active = self.copied_path;
+                        let copy_path_color = if copy_path_active { t.success } else { t.fg };
+                        pill.child(
+                            div()
+                                .id("image-viewer-copy-path")
+                                .w(px(28.))
+                                .h(px(26.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(if copy_path_active {
+                                    t.success_bg
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(hover_bg))
+                                .tooltip(|_, cx| {
+                                    crate::agent_panel::HeaderTooltip::new("Copy Path", cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_path(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .data(Self::COPY_PATH_SVG)
+                                        .size(aera_ui::icon_px(13.))
+                                        .flex_shrink_0()
+                                        .text_color(copy_path_color),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("image-viewer-reveal")
+                                .w(px(28.))
+                                .h(px(26.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(hover_bg))
+                                .tooltip(|_, cx| {
+                                    crate::agent_panel::HeaderTooltip::new(
+                                        crate::chat_view::reveal_in_file_manager_label(),
+                                        cx,
+                                    )
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    if path.exists() {
+                                        cx.reveal_path(&path);
+                                    }
+                                })
+                                .child(
+                                    svg()
+                                        .data(crate::inline_file::FOLDER_PILL_SVG)
+                                        .size(aera_ui::icon_px(14.))
+                                        .flex_shrink_0()
+                                        .text_color(icon_color),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("image-viewer-open-external")
+                                .px(px(8.))
+                                .h(px(26.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .whitespace_nowrap()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(t.control)
+                                .text_color(t.fg)
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    if open_path.is_file() {
+                                        cx.open_with_system(&open_path);
+                                    }
+                                })
+                                .child("Open")
+                                .child(
+                                    svg()
+                                        .data(Self::EXTERNAL_OPEN_SVG)
+                                        .size(aera_ui::icon_px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(t.muted),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("image-viewer-copy")
@@ -1191,12 +1401,14 @@ mod tests {
                     width: 40,
                     height: 20,
                     title: Some(SharedString::new_static("First")),
+                    source_path: None,
                 },
                 ImageViewerItem {
                     image: img2,
                     width: 80,
                     height: 60,
                     title: Some(SharedString::new_static("Second")),
+                    source_path: None,
                 },
             ],
             99,
@@ -1230,12 +1442,14 @@ mod tests {
                     width: 40,
                     height: 20,
                     title: Some(SharedString::new_static("First")),
+                    source_path: None,
                 },
                 ImageViewerItem {
                     image: img2,
                     width: 80,
                     height: 60,
                     title: Some(SharedString::new_static("Second")),
+                    source_path: None,
                 },
             ],
             0,
@@ -1270,5 +1484,88 @@ mod tests {
         cx.update(|_| {});
         cx.run_until_parked();
         assert_eq!(cache_handle.borrow().entry_count(), 0);
+    }
+
+    fn sample_animated_gif_bytes(w: u32, h: u32, delay_ms: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            let delay = image::Delay::from_numer_denom_ms(delay_ms, 1);
+            let frame0 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(w, h, image::Rgba([125, 126, 126, 255])),
+                0,
+                0,
+                delay,
+            );
+            let frame1 = image::Frame::from_parts(
+                image::RgbaImage::from_pixel(w, h, image::Rgba([40, 180, 250, 255])),
+                0,
+                0,
+                delay,
+            );
+            encoder
+                .encode_frames([frame0, frame1])
+                .expect("encode animated gif");
+        }
+        out
+    }
+
+    #[gpui::test]
+    fn image_viewer_animates_multiframe_gif_past_frame_zero(cx: &mut gpui::TestAppContext) {
+        let gif_bytes = sample_animated_gif_bytes(32, 24, 10);
+        let gif = Arc::new(Image::from_bytes(ImageFormat::GIF, gif_bytes));
+        let gif_id = gif.id();
+        let req = OpenImageViewerRequested::single(
+            gif,
+            32,
+            24,
+            Some(SharedString::new_static("anim.gif")),
+        );
+
+        let (modal, mut window_cx) =
+            cx.add_window_view(|_, cx| ImageViewerModal::new(req, ChatTheme::default(), cx));
+        let window_cx = &mut window_cx;
+        let cache_handle = window_cx.read_entity(&modal, |m, _| Rc::clone(&m.image_cache));
+
+        // First draw triggers async decode; wait for decode completion.
+        window_cx.update(|window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        });
+        window_cx.run_until_parked();
+
+        let render_img = cache_handle
+            .borrow()
+            .loaded_render_image(gif_id)
+            .expect("GIF should decode into RenderImage");
+        assert_eq!(render_img.frame_count(), 2);
+
+        // Draw frame 0 (initializes ImgState.last_frame_time and schedules animation frame).
+        window_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                window.has_image_frame_atlas_entry(render_img.id, 0),
+                "frame 0 should be painted"
+            );
+        });
+
+        // Wait longer than the 10ms frame delay, then run the scheduled animation frame.
+        std::thread::sleep(Duration::from_millis(25));
+        window_cx.update(|window, cx| {
+            assert!(
+                window.run_next_frame_callbacks(cx) > 0,
+                "animated GIF must schedule a next-frame callback via stateful img(.id(...))"
+            );
+            window.draw(cx).clear(cx);
+            assert!(
+                window.has_image_frame_atlas_entry(render_img.id, 1),
+                "animated GIF must advance to and paint frame 1"
+            );
+        });
+
+        window_cx.update(|window, _| {
+            window.remove_window();
+        });
+        drop(modal);
     }
 }

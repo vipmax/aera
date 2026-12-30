@@ -12,7 +12,7 @@ use gpui::{
 use crate::blocks_ui::{AuraState, item_uses_mermaid};
 use crate::chat_list::ChatListItemMetrics;
 use crate::chat_search::ChatSearchResults;
-use crate::chat_view::{ChatView, StickyAvatarState};
+use crate::chat_view::{ChatView, InlineAvatarSlot};
 use crate::model::{AuthorRole, BlockKind, BlockPayload, ChatBlockItem, ToolStatus};
 use crate::selection::{ActiveCaret, RenderedTextBlock, ResolvedSelection};
 
@@ -124,6 +124,12 @@ pub(crate) fn item_replay_signature(item: &ChatBlockItem) -> u64 {
             hash_u64(&mut h, tc.badge as u64);
             hash_u64(&mut h, tc.status as u64);
             hash_str_bytes(&mut h, &tc.title);
+            if let Some(fp) = tc.file_path.as_deref() {
+                hash_bool(&mut h, true);
+                hash_str_bytes(&mut h, fp);
+            } else {
+                hash_bool(&mut h, false);
+            }
             hash_str_bytes(&mut h, &tc.detail);
             hash_usize(&mut h, tc.diffs.len());
         }
@@ -172,6 +178,7 @@ pub(crate) fn item_replay_signature(item: &ChatBlockItem) -> u64 {
                 hash_str_bytes(&mut h, &f.path);
                 hash_str_bytes(&mut h, &f.name);
                 hash_bool(&mut h, f.is_dir);
+                hash_u64(&mut h, u64::from(f.zoom.map_or(u32::MAX, f32::to_bits)));
             }
         }
         BlockPayload::EditedFiles(ef) => {
@@ -309,6 +316,12 @@ pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
             hash_u64(&mut h, tc.badge as u64);
             hash_u64(&mut h, tc.status as u64);
             hash_str_identity(&mut h, &tc.title);
+            if let Some(fp) = tc.file_path.as_deref() {
+                hash_bool(&mut h, true);
+                hash_str_identity(&mut h, fp);
+            } else {
+                hash_bool(&mut h, false);
+            }
             hash_u64(&mut h, tc.content_revision);
             hash_str_identity(&mut h, &tc.detail);
             hash_usize(&mut h, tc.diffs.as_ptr() as usize);
@@ -363,6 +376,7 @@ pub(crate) fn item_render_fingerprint(item: &ChatBlockItem) -> u64 {
                 hash_str_identity(&mut h, &f.path);
                 hash_str_identity(&mut h, &f.name);
                 hash_bool(&mut h, f.is_dir);
+                hash_u64(&mut h, u64::from(f.zoom.map_or(u32::MAX, f32::to_bits)));
             }
         }
         BlockPayload::EditedFiles(ef) => {
@@ -511,19 +525,17 @@ fn row_selection_key(
 }
 
 const ROW_FLAG_PREV_THEMATIC_BREAK: u16 = 1 << 0;
-const ROW_FLAG_ALLOW_INLINE_AVATAR: u16 = 1 << 1;
-const ROW_FLAG_HIDE_INLINE_AVATAR: u16 = 1 << 2;
-const ROW_FLAG_NEXT_SAME_TURN: u16 = 1 << 3;
-const ROW_FLAG_NEXT_IS_TOOL: u16 = 1 << 4;
-const ROW_FLAG_FOLLOWED_BY_PERMISSION: u16 = 1 << 5;
-const ROW_FLAG_HAS_TURN_DIFF_BACKEND: u16 = 1 << 6;
-const ROW_FLAG_HAS_USER_CHECKPOINT: u16 = 1 << 7;
-const ROW_FLAG_IS_LIVE_STREAMING: u16 = 1 << 8;
-const ROW_FLAG_IS_REVERTING: u16 = 1 << 9;
-const ROW_FLAG_ALLOW_INCOMPLETE_LINKS: u16 = 1 << 10;
-const ROW_FLAG_HOVERED_REVIEW: u16 = 1 << 11;
-const ROW_FLAG_SUPPRESS_HOVER: u16 = 1 << 12;
-const ROW_FLAG_HOVERED_TOOL_ROW: u16 = 1 << 13;
+const ROW_FLAG_NEXT_SAME_TURN: u16 = 1 << 1;
+const ROW_FLAG_NEXT_IS_TOOL: u16 = 1 << 2;
+const ROW_FLAG_FOLLOWED_BY_PERMISSION: u16 = 1 << 3;
+const ROW_FLAG_HAS_TURN_DIFF_BACKEND: u16 = 1 << 4;
+const ROW_FLAG_HAS_USER_CHECKPOINT: u16 = 1 << 5;
+const ROW_FLAG_IS_LIVE_STREAMING: u16 = 1 << 6;
+const ROW_FLAG_IS_REVERTING: u16 = 1 << 7;
+const ROW_FLAG_ALLOW_INCOMPLETE_LINKS: u16 = 1 << 8;
+const ROW_FLAG_HOVERED_REVIEW: u16 = 1 << 9;
+const ROW_FLAG_SUPPRESS_HOVER: u16 = 1 << 10;
+const ROW_FLAG_HOVERED_TOOL_ROW: u16 = 1 << 11;
 
 const ROW_LAYOUT_FLAGS_MASK: u16 = ROW_FLAG_PREV_THEMATIC_BREAK
     | ROW_FLAG_NEXT_SAME_TURN
@@ -553,7 +565,6 @@ fn row_interactive_caret_offset(active_caret: Option<ActiveCaret>, idx: usize) -
 pub(crate) struct CachedRowContentKey {
     idx: usize,
     style_epoch: u64,
-    avatar_ptr: usize,
     item_fp: u64,
     search_fp: u64,
     selection: Option<RowSelectionKey>,
@@ -580,10 +591,8 @@ impl CachedRowContentKey {
 struct CachedRowSnapshot {
     idx: usize,
     item_id: u64,
-    sticky: StickyAvatarState,
     resolved_sel: Option<ResolvedSelection>,
     active_caret: Option<ActiveCaret>,
-    allow_inline_avatar: bool,
     local_texts: Rc<RefCell<Vec<RenderedTextBlock>>>,
     #[cfg(test)]
     render_count: Rc<Cell<usize>>,
@@ -745,10 +754,8 @@ impl Render for CachedChatRowView {
             this.render_row_body(
                 idx,
                 item,
-                &snap.sticky,
                 snap.resolved_sel,
                 snap.active_caret,
-                snap.allow_inline_avatar,
                 &snap.local_texts,
                 chat_cx,
             )
@@ -878,7 +885,8 @@ impl Element for CachedRowTextReplay {
 impl ChatView {
     fn is_row_cacheable(&self, item: &ChatBlockItem, cx: &App) -> bool {
         let kind = item.kind();
-        if kind == BlockKind::Loading {
+        if kind == BlockKind::Loading || (kind == BlockKind::Files && self.has_open_context_menu())
+        {
             return false;
         }
         if item
@@ -910,7 +918,7 @@ impl ChatView {
         !self.has_active_inline_quote_for_item(item.id, cx)
     }
 
-    fn wrap_row_with_live_aura(
+    fn wrap_row_with_inline_avatar(
         &self,
         idx: usize,
         item: &ChatBlockItem,
@@ -919,21 +927,33 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row_top_pad = if idx == 0 { 14.0 } else { 0.0 };
-        let aura_id = SharedString::from(format!("chat-inline-aura-{}", item.turn_id));
-        let row_body = div()
-            .relative()
-            .w_full()
-            .min_w_0()
-            .child(inner)
-            .child(div().absolute().left(px(18.)).top(px(row_top_pad)).child(
-                self.render_avatar_with_aura_for_turn(
+        let aura_id = if aura_state != AuraState::Hidden && item.author == AuthorRole::Agent {
+            SharedString::from(format!("chat-inline-aura-{}", item.turn_id))
+        } else {
+            SharedString::new_static("")
+        };
+        let avatar_slot = InlineAvatarSlot::new(
+            item.turn_id,
+            Rc::clone(&self.scroll.frame_sticky),
+            div()
+                .absolute()
+                .left(px(18.))
+                .top(px(row_top_pad))
+                .child(self.render_avatar_with_aura_for_turn(
                     item.author,
                     Some(item.turn_id),
                     aura_state,
                     aura_id,
                     cx,
-                ),
-            ))
+                ))
+                .into_any_element(),
+        );
+        let row_body = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(inner)
+            .child(avatar_slot)
             .into_any_element();
         crate::chat_view::TrackRowBounds::new(
             item.id,
@@ -949,34 +969,35 @@ impl ChatView {
         &self,
         idx: usize,
         item: &ChatBlockItem,
-        sticky: &StickyAvatarState,
         resolved_sel: Option<ResolvedSelection>,
         active_caret: Option<ActiveCaret>,
-        has_live_inline_aura: bool,
         aura_state: AuraState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if has_live_inline_aura {
-            let body = self.render_row_body(
-                idx,
-                item,
-                sticky,
-                resolved_sel,
-                active_caret,
-                false,
-                &self.selection_state.rendered_texts,
-                cx,
-            );
-            self.wrap_row_with_live_aura(idx, item, aura_state, body, cx)
+        let body = self.render_row_body(
+            idx,
+            item,
+            resolved_sel,
+            active_caret,
+            &self.selection_state.rendered_texts,
+            cx,
+        );
+        if item.is_first_in_turn {
+            self.wrap_row_with_inline_avatar(idx, item, aura_state, body, cx)
         } else {
-            self.render_row(idx, item, sticky, resolved_sel, active_caret, cx)
+            crate::chat_view::TrackRowBounds::new(
+                item.id,
+                idx,
+                self.selection_state.rendered_row_bounds.clone(),
+                body,
+            )
+            .into_any_element()
         }
     }
 
     pub(crate) fn render_list_row_with_metrics(
         &self,
         metrics: ChatListItemMetrics,
-        sticky: &StickyAvatarState,
         resolved_sel: Option<ResolvedSelection>,
         active_caret: Option<ActiveCaret>,
         window: &mut Window,
@@ -990,8 +1011,6 @@ impl ChatView {
         };
 
         let idx = metrics.index;
-        let hide_inline_avatar = sticky.is_sticking && sticky.active_turn_id == Some(item.turn_id);
-        let show_inline_avatar = item.is_first_in_turn && !hide_inline_avatar;
         let active_turn = self.model.active_streaming_turn_id();
         let aura_state = if item.author == AuthorRole::Agent && active_turn == Some(item.turn_id) {
             AuraState::Active
@@ -1002,34 +1021,14 @@ impl ChatView {
         } else {
             AuraState::Hidden
         };
-        let has_live_inline_aura = show_inline_avatar && aura_state != AuraState::Hidden;
-        let allow_inline_avatar = !has_live_inline_aura;
 
         if !self.is_row_cacheable(item, cx) {
             self.render_cache.row_cache.remove(item.id);
-            return self.render_uncached_row(
-                idx,
-                item,
-                sticky,
-                resolved_sel,
-                active_caret,
-                has_live_inline_aura,
-                aura_state,
-                cx,
-            );
+            return self.render_uncached_row(idx, item, resolved_sel, active_caret, aura_state, cx);
         }
         let Some(measured_h) = metrics.measured_height else {
             self.render_cache.row_cache.remove(item.id);
-            return self.render_uncached_row(
-                idx,
-                item,
-                sticky,
-                resolved_sel,
-                active_caret,
-                has_live_inline_aura,
-                aura_state,
-                cx,
-            );
+            return self.render_uncached_row(idx, item, resolved_sel, active_caret, aura_state, cx);
         };
 
         let next_item = self.model.items.get(idx + 1);
@@ -1051,18 +1050,6 @@ impl ChatView {
             && self.model.items.get(idx - 1).is_some_and(|prev| {
                 prev.turn_id == item.turn_id && prev.kind() == BlockKind::ThematicBreak
             });
-        let avatar_ptr = match item.author {
-            AuthorRole::User => self
-                .avatars
-                .user_avatar
-                .as_ref()
-                .map_or(0usize, |img| std::sync::Arc::as_ptr(img) as usize),
-            AuthorRole::Agent => self
-                .avatars
-                .agent_avatar
-                .as_ref()
-                .map_or(0usize, |img| std::sync::Arc::as_ptr(img) as usize),
-        };
         let search_results = self
             .search
             .open
@@ -1082,12 +1069,6 @@ impl ChatView {
         let mut flags = 0u16;
         if prev_is_thematic_break {
             flags |= ROW_FLAG_PREV_THEMATIC_BREAK;
-        }
-        if allow_inline_avatar {
-            flags |= ROW_FLAG_ALLOW_INLINE_AVATAR;
-        }
-        if hide_inline_avatar {
-            flags |= ROW_FLAG_HIDE_INLINE_AVATAR;
         }
         if next_is_same_turn {
             flags |= ROW_FLAG_NEXT_SAME_TURN;
@@ -1134,7 +1115,6 @@ impl ChatView {
         let new_key = CachedRowContentKey {
             idx,
             style_epoch: self.render_cache.row_cache.style_epoch.get(),
-            avatar_ptr,
             item_fp: item_render_fingerprint(item),
             search_fp,
             selection: row_selection_key(resolved_sel, idx),
@@ -1156,16 +1136,7 @@ impl ChatView {
             if drop_stale {
                 self.render_cache.row_cache.remove(item_id);
             }
-            return self.render_uncached_row(
-                idx,
-                item,
-                sticky,
-                resolved_sel,
-                active_caret,
-                has_live_inline_aura,
-                aura_state,
-                cx,
-            );
+            return self.render_uncached_row(idx, item, resolved_sel, active_caret, aura_state, cx);
         }
         let (cached_hit, layout_changed) = {
             let slots = self.render_cache.row_cache.slots.borrow();
@@ -1183,16 +1154,7 @@ impl ChatView {
         };
         if layout_changed {
             self.render_cache.row_cache.remove(item_id);
-            return self.render_uncached_row(
-                idx,
-                item,
-                sticky,
-                resolved_sel,
-                active_caret,
-                has_live_inline_aura,
-                aura_state,
-                cx,
-            );
+            return self.render_uncached_row(idx, item, resolved_sel, active_caret, aura_state, cx);
         }
 
         let (entity, local_texts) = if let Some(hit) = cached_hit {
@@ -1204,10 +1166,8 @@ impl ChatView {
             let snapshot = CachedRowSnapshot {
                 idx,
                 item_id,
-                sticky: sticky.clone(),
                 resolved_sel,
                 active_caret,
-                allow_inline_avatar,
                 local_texts: Rc::clone(&local_texts),
                 #[cfg(test)]
                 render_count: Rc::clone(&render_count),
@@ -1244,8 +1204,8 @@ impl ChatView {
         }
         .into_any_element();
 
-        if has_live_inline_aura {
-            self.wrap_row_with_live_aura(idx, item, aura_state, replayed, cx)
+        if item.is_first_in_turn {
+            self.wrap_row_with_inline_avatar(idx, item, aura_state, replayed, cx)
         } else {
             crate::chat_view::TrackRowBounds::new(
                 item.id,
@@ -1285,6 +1245,7 @@ mod tests {
             badge: ToolBadge::Read,
             status: ToolStatus::Completed,
             title: "Read Cargo.toml".into(),
+            file_path: None,
             detail: "ok".to_string(),
             diffs: Vec::new(),
             body_blob: None,

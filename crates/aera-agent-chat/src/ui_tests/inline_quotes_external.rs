@@ -29,6 +29,7 @@ fn test_multibuffer_tool_inline_quote_multiline_and_composer_sync(cx: &mut TestA
                     badge: ToolBadge::Edit,
                     status: ToolStatus::Completed,
                     title: "Edit src/demo.rs".into(),
+                    file_path: None,
                     detail: String::new(),
                     diffs: vec![ToolDiff::new(
                         "src/demo.rs",
@@ -189,6 +190,7 @@ fn test_multibuffer_inline_quote_escape_dismisses_and_restores_focus(cx: &mut Te
                     badge: ToolBadge::Edit,
                     status: ToolStatus::Completed,
                     title: "Edit src/lib.rs".into(),
+                    file_path: None,
                     detail: String::new(),
                     diffs: vec![ToolDiff::new(
                         "src/lib.rs",

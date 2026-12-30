@@ -470,6 +470,7 @@ impl ChatView {
                 return false;
             }
             d.item_id = u64::MAX;
+            d.extra_highlights.clear();
             if let Some(ref mut mb) = d.multibuffer {
                 mb.detached = true;
                 mb.item_id = None;
@@ -777,13 +778,29 @@ impl ChatView {
                         let saved_checkpoints = self.model.user_checkpoints_snapshot();
                         let saved_edited_files = self.model.edited_files_snapshot();
                         let saved_selection = self.snapshot_selection_for_replay();
-                        let saved_draft_keys: Vec<(u64, ReplayItemKey)> = self
+                        let saved_draft_keys: Vec<(
+                            u64,
+                            ReplayItemKey,
+                            Vec<(ReplayItemKey, std::ops::Range<usize>)>,
+                        )> = self
                             .queue
                             .inline_quote_drafts
                             .iter()
                             .filter(|d| d.item_id != u64::MAX)
                             .filter_map(|d| {
-                                Some((d.id, ReplayItemKey::capture(&self.model.items, d.item_id)?))
+                                let main_key =
+                                    ReplayItemKey::capture(&self.model.items, d.item_id)?;
+                                let extra_keys = d
+                                    .extra_highlights
+                                    .iter()
+                                    .filter_map(|(hl_id, r)| {
+                                        Some((
+                                            ReplayItemKey::capture(&self.model.items, *hl_id)?,
+                                            r.clone(),
+                                        ))
+                                    })
+                                    .collect();
+                                Some((d.id, main_key, extra_keys))
                             })
                             .collect();
                         self.tool_blobs.in_flight.clear();
@@ -852,9 +869,22 @@ impl ChatView {
                                 .any(|d| d.item_id != u64::MAX)
                         {
                             let mut remapped_ids: HashMap<u64, u64> = HashMap::new();
-                            for (draft_id, key) in saved_draft_keys {
+                            let mut remapped_extras: HashMap<
+                                u64,
+                                Vec<(u64, std::ops::Range<usize>)>,
+                            > = HashMap::new();
+                            for (draft_id, key, extra_keys) in saved_draft_keys {
                                 if let Some(item) = key.resolve(&self.model.items) {
                                     remapped_ids.insert(draft_id, item.id);
+                                    if !extra_keys.is_empty() {
+                                        let resolved_extras = extra_keys
+                                            .into_iter()
+                                            .filter_map(|(ek, r)| {
+                                                Some((ek.resolve(&self.model.items)?.id, r))
+                                            })
+                                            .collect();
+                                        remapped_extras.insert(draft_id, resolved_extras);
+                                    }
                                 }
                             }
                             let mut keep_flags =
@@ -878,11 +908,14 @@ impl ChatView {
                                 }
                                 if let Some(&new_id) = remapped_ids.get(&d.id) {
                                     d.item_id = new_id;
+                                    d.extra_highlights =
+                                        remapped_extras.remove(&d.id).unwrap_or_default();
                                     if let Some(ref mut mb) = d.multibuffer {
                                         mb.item_id = Some(new_id);
                                     }
                                 } else {
                                     d.item_id = u64::MAX;
+                                    d.extra_highlights.clear();
                                     if let Some(ref mut mb) = d.multibuffer {
                                         mb.detached = true;
                                         mb.item_id = None;
@@ -944,7 +977,11 @@ impl ChatView {
                     }
                 }
                 self.sync_input_placeholder(cx);
-                let _ = self.dispatch_next_queued_if_ready(cx);
+                if std::mem::take(&mut self.queue.dispatch_on_connect) {
+                    let _ = self.dispatch_next_queued_if_ready(cx);
+                } else if !self.queue.queued_prompts.is_empty() {
+                    self.remeasure_composer_row();
+                }
             }
             AcpEvent::RootSessionAlias(wire_sid) => {
                 let next = (!wire_sid.0.is_empty()).then(|| wire_sid.0.to_string());
@@ -1091,6 +1128,7 @@ impl ChatView {
                     self.sync_input_placeholder(cx);
                     return true;
                 }
+                self.queue.dispatch_on_connect = false;
                 let prev_turn = self.model.active_streaming_turn_id();
                 self.acp.is_connecting = false;
                 self.acp.active_prompt_task = None;
@@ -1144,6 +1182,7 @@ impl ChatView {
                     self.sync_input_placeholder(cx);
                     return true;
                 }
+                self.queue.dispatch_on_connect = false;
                 self.acp.active_prompt_task = None;
                 self.acp.pending_concurrent_prompt = None;
                 self.acp.cancel_cleanup_task = None;
@@ -1170,6 +1209,7 @@ impl ChatView {
             self.cancel_authentication(cx);
             return;
         }
+        self.queue.dispatch_on_connect = false;
         self.overlays.last_escape_at = None;
         let had_perm = self.cancel_pending_prompts();
         let cancel_sent = self
@@ -1241,6 +1281,7 @@ impl ChatView {
                 .try_send(crate::elicitation::ElicitationDecision::Cancel);
         }
         self.queue.queued_prompts.clear();
+        self.queue.dispatch_on_connect = false;
         self.clear_all_inline_quote_drafts(cx);
         self.shutdown_subagents(cx);
         self.tool_blobs.in_flight.clear();

@@ -178,6 +178,7 @@ impl ChatView {
         let smooth_scroll = self.smooth_scroll_enabled;
         let notifications = self.notifications_enabled;
         let external_image_viewer = self.overlays.external_image_viewer;
+        let is_remote_session = self.is_remote_session;
         let file_icon_renderer = self.turn_diff.file_icon_renderer.clone();
         let file_icon_painter = self.turn_diff.file_icon_painter.clone();
         let tool_blob_loader = self.tool_blobs.loader.clone();
@@ -217,6 +218,7 @@ impl ChatView {
             view.smooth_scroll_enabled = smooth_scroll;
             view.notifications_enabled = notifications;
             view.overlays.external_image_viewer = external_image_viewer;
+            view.is_remote_session = is_remote_session;
             view.turn_diff.file_icon_renderer = file_icon_renderer;
             view.turn_diff.file_icon_painter = file_icon_painter;
             view.tool_blobs.loader = tool_blob_loader;
@@ -334,6 +336,9 @@ impl ChatView {
         let sub_file = cx.subscribe(&child, |_, _, ev: &OpenFileRequested, cx| {
             cx.emit(ev.clone());
         });
+        let sub_file_act = cx.subscribe(&child, |_, _, ev: &FilePathActionRequested, cx| {
+            cx.emit(ev.clone());
+        });
         let sub_att = cx.subscribe(&child, |_, _, ev: &AgentAttentionRequested, cx| {
             cx.emit(*ev);
         });
@@ -343,7 +348,15 @@ impl ChatView {
 
         self.subagents.subscriptions.insert(
             session_id.to_string(),
-            vec![sub_review, sub_img, sub_md, sub_file, sub_att, sub_nav],
+            vec![
+                sub_review,
+                sub_img,
+                sub_md,
+                sub_file,
+                sub_file_act,
+                sub_att,
+                sub_nav,
+            ],
         );
         self.subagents
             .views
@@ -1437,8 +1450,8 @@ impl ChatView {
         for (sid, persisted_session) in sessions_to_restore {
             if let Some(child_view) = self.ensure_subagent_view(&sid, cx) {
                 let (tool_count, latest_activity) = child_view.update(cx, |cv, cx| {
-                    let (op, _, _) = cv.model.restore_persisted_session(persisted_session);
-                    cv.apply_ops(vec![op]);
+                    let restored = cv.model.restore_persisted_session(persisted_session);
+                    cv.apply_ops(vec![restored.list_op]);
                     if !cv.model.items.is_empty() {
                         let total = cv.model.items.len() + 1;
                         cv.list_state =

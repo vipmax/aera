@@ -1527,6 +1527,11 @@ impl AeraApp {
             self.open_image_file(&full_path, cx);
             return;
         }
+        if aera_agent_chat::is_video_path(&full_path) || aera_agent_chat::is_audio_path(&full_path)
+        {
+            self.open_video_file(&full_path, cx);
+            return;
+        }
         let rel_path = relative_display_path(
             &full_path,
             self.repo_root.as_deref(),
@@ -1542,6 +1547,72 @@ impl AeraApp {
             return;
         }
         self.open_file_in_multibuffer_at(&full_path, &rel_path, target_line, cx);
+    }
+
+    pub(super) fn handle_chat_file_path_action(
+        &mut self,
+        raw_path: &str,
+        action: aera_agent_chat::FilePathAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_remote_project.is_some() {
+            return;
+        }
+        let Some(full_path) = resolve_chat_file_path(
+            raw_path,
+            self.repo_root.as_deref(),
+            self.project_path.as_deref(),
+            self.files.tree.root_dir(),
+        ) else {
+            return;
+        };
+        match action {
+            aera_agent_chat::FilePathAction::OpenWithSystem => {
+                if full_path.is_file() {
+                    cx.open_with_system(&full_path);
+                }
+            }
+            aera_agent_chat::FilePathAction::RevealInFileManager => {
+                if full_path.exists() {
+                    cx.reveal_path(&full_path);
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_video_file(&mut self, full_path: &Path, cx: &mut Context<Self>) {
+        if self.active_remote_project.is_some() || !full_path.is_file() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if aera_agent_chat::is_native_macos_video_path(full_path)
+            || aera_agent_chat::is_native_macos_audio_path(full_path)
+        {
+            let video_path = full_path.to_path_buf();
+            let root_gen = self.files.tree.root_generation();
+            cx.spawn(async move |this, cx| {
+                let probe_path = video_path.clone();
+                let playable = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::video_player::MacVideoPlayer::is_playable_media(&probe_path)
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.files.tree.root_generation() != root_gen {
+                        return;
+                    }
+                    if playable {
+                        app.open_video_viewer(video_path, cx);
+                    } else if video_path.is_file() {
+                        cx.open_with_system(&video_path);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        cx.open_with_system(full_path);
     }
 
     pub(super) fn open_image_file(&mut self, full_path: &Path, cx: &mut Context<Self>) {
@@ -1604,10 +1675,12 @@ impl AeraApp {
                 if app.files.tree.root_generation() != root_gen {
                     return;
                 }
-                app.open_image_viewer(
-                    aera_agent_chat::OpenImageViewerRequested::single(image, width, height, title),
-                    cx,
-                );
+                let mut req =
+                    aera_agent_chat::OpenImageViewerRequested::single(image, width, height, title);
+                if !is_remote {
+                    req = req.with_source_path(img_path);
+                }
+                app.open_image_viewer(req, cx);
             });
         })
         .detach();
@@ -1691,6 +1764,10 @@ impl AeraApp {
         }
         if aera_agent_chat::is_raster_image_path(full_path) {
             self.open_image_file(full_path, cx);
+            return;
+        }
+        if aera_agent_chat::is_video_path(full_path) || aera_agent_chat::is_audio_path(full_path) {
+            self.open_video_file(full_path, cx);
             return;
         }
 

@@ -1,4 +1,4 @@
-use gpui::{App, Focusable as _, SharedString};
+use gpui::{App, Bounds, Focusable as _, SharedString};
 
 use super::{
     AcpCommand, Anchor, AnyElement, BTreeMap, CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatView,
@@ -79,14 +79,26 @@ impl ChatView {
     }
 
     pub fn toggle_config_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        self.toggle_config_menu_with_trigger(anchor, None, cx);
+    }
+
+    pub fn toggle_config_menu_with_trigger(
+        &mut self,
+        anchor: Point<Pixels>,
+        trigger_bounds: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         self.overlays.selection_menu = None;
         self.overlays.checkpoint_menu = None;
+        self.overlays.link_menu = None;
         self.clear_config_filter(cx);
         if self.overlays.config_menu.is_some() {
             self.overlays.config_menu = None;
         } else {
+            self.clear_hover_state();
             self.overlays.config_menu = Some(ConfigMenuState {
                 anchor,
+                trigger_bounds,
                 active_option_id: None,
                 scroll_handle: ScrollHandle::new(),
                 search_open: false,
@@ -129,9 +141,11 @@ impl ChatView {
             Point::new(px(16.), px(12.))
         };
         self.overlays.selection_menu = None;
+        self.clear_hover_state();
         self.clear_config_filter(cx);
         self.overlays.config_menu = Some(ConfigMenuState {
             anchor,
+            trigger_bounds: None,
             active_option_id: None,
             scroll_handle: ScrollHandle::new(),
             search_open: false,
@@ -142,6 +156,16 @@ impl ChatView {
         window.focus(&focus, cx);
         cx.emit(ConfigMenuOpened);
         cx.notify();
+    }
+
+    pub(crate) fn dismiss_config_menu(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.config_menu.take().is_some() {
+            self.clear_config_filter(cx);
+            if self.scroll.pending_focus_handle.as_ref() == Some(&self.overlays.config_menu_focus) {
+                self.scroll.pending_focus_handle = None;
+            }
+            cx.notify();
+        }
     }
 
     pub(crate) fn close_config_menu(&mut self, cx: &mut Context<Self>) {
@@ -847,13 +871,20 @@ impl ChatView {
             .id("config-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_config_menu_with_focus(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_config_menu_with_focus(window, cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, window, cx| this.close_config_menu_with_focus(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_config_menu_with_focus(window, cx);
+                }),
             )
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(deferred(
@@ -927,6 +958,28 @@ impl ChatView {
                             .border_1()
                             .border_color(t.border_strong)
                             .shadow_md()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(
+                                |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    if this
+                                        .overlays
+                                        .config_menu
+                                        .as_ref()
+                                        .and_then(|m| m.trigger_bounds)
+                                        .is_some_and(|b| b.contains(&ev.position))
+                                    {
+                                        return;
+                                    }
+                                    let vp = this.list_state.viewport_bounds();
+                                    if f32::from(vp.size.width) > 1.0
+                                        && f32::from(vp.size.height) > 1.0
+                                        && vp.contains(&ev.position)
+                                    {
+                                        return;
+                                    }
+                                    this.dismiss_config_menu(cx);
+                                },
+                            ))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .on_scroll(|_, _, cx| cx.stop_propagation())

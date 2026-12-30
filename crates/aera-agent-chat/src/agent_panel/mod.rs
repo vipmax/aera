@@ -25,13 +25,19 @@ pub fn bind_agent_panel_keys(cx: &mut App) {
     cx.bind_keys([
         aera_ui::key_binding(
             cx,
-            "secondary-n",
+            "secondary-.",
             NextSession,
             Some(AGENT_PANEL_KEY_CONTEXT),
         ),
         aera_ui::key_binding(
             cx,
-            "secondary-shift-n",
+            "secondary->",
+            PrevSession,
+            Some(AGENT_PANEL_KEY_CONTEXT),
+        ),
+        aera_ui::key_binding(
+            cx,
+            "secondary-shift-.",
             PrevSession,
             Some(AGENT_PANEL_KEY_CONTEXT),
         ),
@@ -71,6 +77,7 @@ impl Render for HeaderTooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ChatTheme::global(cx);
         div()
+            .debug_selector(|| "header-tooltip".to_string())
             .px(px(8.))
             .py(px(4.))
             .rounded(px(5.))
@@ -204,6 +211,7 @@ pub struct AgentPanel {
     pub(super) last_selected: Option<usize>,
     pub(super) context_menu: Option<SessionContextMenu>,
     pub(super) sessions_popover: Option<Point<Pixels>>,
+    pub(super) sessions_popover_trigger: Option<Bounds<Pixels>>,
     pub(super) popover_scroll: ScrollHandle,
     empty_scroll: ScrollHandle,
     empty_picker_scroll: ScrollHandle,
@@ -328,6 +336,7 @@ impl AgentPanel {
                 && this.active_subagent_id == ev.source_subagent_id
             {
                 this.sessions_popover = None;
+                this.sessions_popover_trigger = None;
                 this.context_menu = None;
                 let (validated_target, target_chat, is_subagent) = {
                     let store_ref = this.store.read(cx);
@@ -424,6 +433,7 @@ impl AgentPanel {
             last_selected: None,
             context_menu: None,
             sessions_popover: None,
+            sessions_popover_trigger: None,
             popover_scroll: ScrollHandle::new(),
             empty_scroll: ScrollHandle::new(),
             empty_picker_scroll: ScrollHandle::new(),
@@ -928,6 +938,7 @@ impl AgentPanel {
             has_config_options.then(|| {
                 div()
                     .id(("header-model-selector", id))
+                    .debug_selector(|| "header-model-selector".to_string())
                     .relative()
                     .h(aera_ui::rem_px(22.))
                     .px(px(6.))
@@ -961,12 +972,16 @@ impl AgentPanel {
                     .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         let b = bounds_for_click.get();
-                        let anchor = if b.size.width > px(0.) {
+                        let trigger_bounds =
+                            (b.size.width > px(0.) && b.size.height > px(0.)).then_some(b);
+                        let anchor = if trigger_bounds.is_some() {
                             Point::new(b.origin.x, b.bottom() + px(4.))
                         } else {
                             Point::new(ev.position.x, ev.position.y + px(12.))
                         };
-                        chat_for_menu.update(cx, |chat, cx| chat.toggle_config_menu(anchor, cx));
+                        chat_for_menu.update(cx, |chat, cx| {
+                            chat.toggle_config_menu_with_trigger(anchor, trigger_bounds, cx);
+                        });
                     })
                     .into_any_element()
             })
@@ -1182,6 +1197,7 @@ impl AgentPanel {
             Some(installed) => {
                 if let Some(host_id) = remote_host_id {
                     self.sessions_popover = None;
+                    self.sessions_popover_trigger = None;
                     self.work_in_menu = None;
                     self.work_in_search_open = false;
                     self.project_menu = None;
@@ -1217,6 +1233,7 @@ impl AgentPanel {
                     cx.notify();
                 } else {
                     self.sessions_popover = None;
+                    self.sessions_popover_trigger = None;
                     self.work_in_menu = None;
                     self.work_in_search_open = false;
                     self.project_menu = None;
@@ -1252,6 +1269,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         self.sessions_popover = None;
+        self.sessions_popover_trigger = None;
         self.context_menu = None;
         let Some(id) = self.active_session else {
             self.active_subagent_id = None;
@@ -1285,6 +1303,7 @@ impl AgentPanel {
     /// or from a root session back to the empty agent panel.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
         self.sessions_popover = None;
+        self.sessions_popover_trigger = None;
         self.armed_session_action = None;
         if let Some(sub_id) = self.active_subagent_id.as_deref()
             && let Some(id) = self.active_session
@@ -1349,8 +1368,18 @@ impl AgentPanel {
 
     /// Toggles the quick-switch sessions popover anchored at `anchor`.
     pub fn toggle_sessions_popover(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        self.toggle_sessions_popover_with_trigger(anchor, None, cx);
+    }
+
+    pub fn toggle_sessions_popover_with_trigger(
+        &mut self,
+        anchor: Point<Pixels>,
+        trigger_bounds: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         if self.sessions_popover.is_some() {
             self.sessions_popover = None;
+            self.sessions_popover_trigger = None;
         } else {
             if let Some(id) = self.active_session
                 && let Some(session) = self.store.read(cx).get(id)
@@ -1359,6 +1388,7 @@ impl AgentPanel {
                 chat.update(cx, super::chat_view::ChatView::close_config_menu);
             }
             self.sessions_popover = Some(anchor);
+            self.sessions_popover_trigger = trigger_bounds;
             self.store
                 .update(cx, AgentSessionStore::request_remote_sessions_refresh);
         }
@@ -1367,6 +1397,39 @@ impl AgentPanel {
 
     pub fn close_sessions_popover(&mut self, cx: &mut Context<Self>) {
         if self.sessions_popover.take().is_some() {
+            self.sessions_popover_trigger = None;
+            cx.notify();
+        }
+    }
+
+    pub fn close_all_popovers(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.sessions_popover.take().is_some();
+        self.sessions_popover_trigger = None;
+        changed |= self.context_menu.take().is_some();
+        if self.profile_menu.take().is_some() {
+            self.profile_name_input
+                .update(cx, |input, cx| input.set_value("", cx));
+            changed = true;
+        }
+        if self.role_menu.take().is_some() {
+            self.role_search_open = false;
+            self.role_filter
+                .update(cx, |input, cx| input.set_value("", cx));
+            changed = true;
+        }
+        if self.work_in_menu.take().is_some() {
+            self.work_in_search_open = false;
+            self.work_in_filter
+                .update(cx, |input, cx| input.set_value("", cx));
+            changed = true;
+        }
+        if self.project_menu.take().is_some() {
+            self.project_search_open = false;
+            self.project_filter
+                .update(cx, |input, cx| input.set_value("", cx));
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1375,12 +1438,14 @@ impl AgentPanel {
     #[cfg(debug_assertions)]
     pub fn launch_mock_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sessions_popover = None;
+        self.sessions_popover_trigger = None;
         let id = self
             .store
             .update(cx, |store, cx| store.launch_mock_agent(window, cx));
+        let already_open = self.active_session == Some(id) && self.active_subagent_id.is_none();
         if let Some(session) = self.store.read(cx).get(id) {
-            let focus = session.chat.read(cx).input_focus_handle(cx);
-            window.focus(&focus, cx);
+            let chat = session.chat.clone();
+            Self::focus_chat(&chat, false, already_open, window, cx);
         }
         self.active_session = Some(id);
         self.active_subagent_id = None;
@@ -1396,6 +1461,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         self.sessions_popover = None;
+        self.sessions_popover_trigger = None;
         self.work_in_menu = None;
         self.work_in_search_open = false;
         self.project_menu = None;
@@ -1406,9 +1472,10 @@ impl AgentPanel {
             let cwd = store.resolve_launch_cwd(cx);
             store.launch_acp_agent(agent, cwd, window, cx)
         });
+        let already_open = self.active_session == Some(id) && self.active_subagent_id.is_none();
         if let Some(session) = self.store.read(cx).get(id) {
-            let focus = session.chat.read(cx).input_focus_handle(cx);
-            window.focus(&focus, cx);
+            let chat = session.chat.clone();
+            Self::focus_chat(&chat, false, already_open, window, cx);
         }
         self.active_session = Some(id);
         self.active_subagent_id = None;
@@ -1563,13 +1630,50 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Focuses a chat's input (or viewport for subagents), optionally scrolling to the bottom first.
+    fn focus_chat(
+        chat: &Entity<crate::ChatView>,
+        is_subagent: bool,
+        scroll_to_bottom: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus = if scroll_to_bottom {
+            chat.update(cx, |cv, cx| {
+                cv.scroll_to_end();
+                if !is_subagent {
+                    cv.scroll.pending_reveal_composer = true;
+                }
+                cx.notify();
+                if is_subagent {
+                    cv.focus_handle.clone()
+                } else {
+                    cv.input_focus_handle(cx)
+                }
+            })
+        } else {
+            let cv = chat.read(cx);
+            if is_subagent {
+                cv.focus_handle.clone()
+            } else {
+                cv.input_focus_handle(cx)
+            }
+        };
+        window.focus(&focus, cx);
+    }
+
     /// Opens an existing running session in this panel.
+    ///
+    /// When the session is already the active view in this panel, scrolls it to the bottom
+    /// before focusing the input.
     pub fn open_session(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.sessions_popover = None;
+        self.sessions_popover_trigger = None;
+        let already_open = self.active_session == Some(id) && self.active_subagent_id.is_none();
         self.active_subagent_id = None;
         if let Some(session) = self.store.read(cx).get(id) {
-            let focus = session.chat.read(cx).input_focus_handle(cx);
-            window.focus(&focus, cx);
+            let chat = session.chat.clone();
+            Self::focus_chat(&chat, false, already_open, window, cx);
             self.active_session = Some(id);
             self.last_selected = Some(id);
             cx.notify();
@@ -1585,17 +1689,21 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         self.sessions_popover = None;
+        self.sessions_popover_trigger = None;
         self.context_menu = None;
+        let already_open_sub = self.active_session == Some(root_session_id)
+            && self.active_subagent_id.as_deref() == Some(subagent_session_id.as_str());
+        let already_open_root =
+            self.active_session == Some(root_session_id) && self.active_subagent_id.is_none();
         if let Some(session) = self.store.read(cx).get(root_session_id) {
             if let Some(child) = session.subagent_chat(&subagent_session_id, cx) {
-                let focus = child.read(cx).focus_handle.clone();
-                window.focus(&focus, cx);
+                Self::focus_chat(&child, true, already_open_sub, window, cx);
                 self.active_session = Some(root_session_id);
                 self.last_selected = Some(root_session_id);
                 self.active_subagent_id = Some(subagent_session_id);
             } else {
-                let focus = session.chat.read(cx).input_focus_handle(cx);
-                window.focus(&focus, cx);
+                let chat = session.chat.clone();
+                Self::focus_chat(&chat, false, already_open_root, window, cx);
                 self.active_session = Some(root_session_id);
                 self.last_selected = Some(root_session_id);
                 self.active_subagent_id = None;
@@ -1649,6 +1757,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         self.sessions_popover = None;
+        self.sessions_popover_trigger = None;
         self.context_menu = None;
         self.armed_session_action = None;
         let Some(id) = self.store.update(cx, |store, cx| {
@@ -1656,9 +1765,10 @@ impl AgentPanel {
         }) else {
             return;
         };
+        let already_open = self.active_session == Some(id) && self.active_subagent_id.is_none();
         if let Some(session) = self.store.read(cx).get(id) {
-            let focus = session.chat.read(cx).input_focus_handle(cx);
-            window.focus(&focus, cx);
+            let chat = session.chat.clone();
+            Self::focus_chat(&chat, false, already_open, window, cx);
         }
         self.active_session = Some(id);
         self.active_subagent_id = None;

@@ -296,10 +296,18 @@ impl AeraApp {
             .left_0()
             .right_0()
             .bottom_0()
+            .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close_settings_popup(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_settings_popup(cx);
+                }),
             )
             .child(
                 div()
@@ -314,10 +322,12 @@ impl AeraApp {
                     .border_1()
                     .border_color(border_color)
                     .shadow_lg()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(header)
                     .when_some(search_bar, gpui::ParentElement::child)
                     .when_some(status_banner, gpui::ParentElement::child)

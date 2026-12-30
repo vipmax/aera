@@ -23,6 +23,24 @@ impl ChatView {
         }
     }
 
+    pub(crate) fn try_open_tool_media_by_id(
+        &mut self,
+        item_id: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, _, tool)) = self.model.find_tool_call_by_id(item_id) else {
+            return false;
+        };
+        let Some(path) = tool.openable_media_path() else {
+            return false;
+        };
+        cx.emit(crate::chat_view::OpenFileRequested {
+            path: path.to_string(),
+            line: None,
+        });
+        true
+    }
+
     pub(crate) fn request_review_diffs_for_item(&mut self, item_id: u64, cx: &mut Context<Self>) {
         let Some((turn_id, _, tool)) = self.model.find_tool_call_by_id(item_id) else {
             return;
@@ -129,6 +147,7 @@ impl ChatView {
         };
         let has_diffs = !tool.diffs.is_empty();
         let has_body = tool.has_body();
+        let has_media_link = tool.openable_media_path().is_some();
         let (added_lines, deleted_lines) =
             tool.diffs.iter().fold((0usize, 0usize), |(a, d), diff| {
                 (a + diff.added_lines, d + diff.deleted_lines)
@@ -172,6 +191,8 @@ impl ChatView {
                 added_lines,
                 deleted_lines,
                 hovered_review,
+                has_media_link,
+                link_icon_color: if focused || hovered { t.fg } else { t.dim },
             },
         };
 
@@ -868,6 +889,7 @@ impl ChatView {
         image: Arc<gpui::Image>,
         size: (u32, u32),
         raw_zoom: f32,
+        source_uri: Option<String>,
         focused: bool,
         on_open: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
@@ -882,77 +904,262 @@ impl ChatView {
         let can_zoom_in = zoom < max_z - 0.01;
         let show_pill = self.inline_image_zoom_pill_visible(item_id);
 
+        let image_id = image.id();
+        let image_for_ctx = Arc::clone(&image);
         let image_source = crate::inline_image::BoundedInlineImageCache::image_source(
             Rc::clone(&self.render_cache.inline_images),
             image,
             crate::inline_image::InlineImageQuality::for_inline_zoom(zoom),
         );
-        crate::inline_image::build_inline_image_container_with_source(image_source, disp_w, disp_h)
-            .id(("chat-img", item_id))
-            .on_pinch(cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
-                if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
-                    cx.stop_propagation();
-                    this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
-                }
-            }))
-            .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
-                if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
-                    cx.stop_propagation();
-                    this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
-                }
-            }))
-            .child(
+        crate::inline_image::build_inline_image_container_with_source(
+            ("chat-img-el", image_id),
+            image_source,
+            disp_w,
+            disp_h,
+        )
+        .id(("chat-img", item_id))
+        .on_pinch(cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
+            if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
+                cx.stop_propagation();
+                this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
+            }
+        }))
+        .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+            if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
+                cx.stop_propagation();
+                this.zoom_inline_image_by(item_id, factor, INLINE_ZOOM_SNAP_GESTURE, cx);
+            }
+        }))
+        .child(
+            div()
+                .id(("chat-img-open", item_id))
+                .absolute()
+                .inset_0()
+                .cursor(CursorStyle::Arrow)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        cx.stop_propagation();
+                        this.open_image_attachment_context_menu(
+                            item_id,
+                            Arc::clone(&image_for_ctx),
+                            source_uri.clone(),
+                            zoom,
+                            ev.position,
+                            cx,
+                        );
+                    }),
+                )
+                .on_click(on_open),
+        )
+        .when(focused, |d| {
+            d.child(
                 div()
-                    .id(("chat-img-open", item_id))
                     .absolute()
                     .inset_0()
-                    .cursor(CursorStyle::Arrow)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(on_open),
+                    .border_2()
+                    .border_color(self.theme.accent),
             )
-            .when(focused, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_2()
-                        .border_color(self.theme.accent),
-                )
-            })
-            .when(disp_w >= 84.0, |d| {
-                d.child(render_inline_image_zoom_pill(
-                    "chat-img-zoom-pill",
-                    item_id,
-                    show_pill,
-                    zoom,
-                    can_zoom_out,
-                    can_zoom_in,
-                    &self.theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.zoom_inline_image_by(
-                            item_id,
-                            1.0 / INLINE_ZOOM_STEP,
-                            INLINE_ZOOM_SNAP_CLICK,
-                            cx,
-                        );
-                    }),
-                    cx.listener(move |this, _, _, cx| {
-                        this.reset_inline_image_zoom(item_id, cx);
-                    }),
-                    cx.listener(move |this, _, _, cx| {
-                        this.zoom_inline_image_by(
-                            item_id,
-                            INLINE_ZOOM_STEP,
-                            INLINE_ZOOM_SNAP_CLICK,
-                            cx,
-                        );
-                    }),
-                ))
-            })
-            .into_any_element()
+        })
+        .when(disp_w >= 84.0, |d| {
+            d.child(render_inline_image_zoom_pill(
+                "chat-img-zoom-pill",
+                item_id,
+                show_pill,
+                zoom,
+                can_zoom_out,
+                can_zoom_in,
+                &self.theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.zoom_inline_image_by(
+                        item_id,
+                        1.0 / INLINE_ZOOM_STEP,
+                        INLINE_ZOOM_SNAP_CLICK,
+                        cx,
+                    );
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    this.reset_inline_image_zoom(item_id, cx);
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    this.zoom_inline_image_by(
+                        item_id,
+                        INLINE_ZOOM_STEP,
+                        INLINE_ZOOM_SNAP_CLICK,
+                        cx,
+                    );
+                }),
+            ))
+        })
+        .into_any_element()
     }
 
-    pub(super) fn render_files_block(&self, item: &ChatBlockItem) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_inline_video_for_slot(
+        &self,
+        key: crate::inline_video::InlineVideoSlotKey,
+        slot_id: u64,
+        path: &std::path::Path,
+        label: SharedString,
+        tooltip_path: Option<SharedString>,
+        max_width: Option<f32>,
+        zoom: f32,
+        zoomable: bool,
+        show_zoom_pill: bool,
+        debug_tag: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Entity<crate::inline_video::InlineVideoView>> {
+        if !crate::inline_video::is_inline_video_candidate(path, false, cx) {
+            return None;
+        }
+        let path_buf = path.to_path_buf();
+        if self
+            .render_cache
+            .failed_inline_videos
+            .borrow()
+            .contains(&(key, path_buf.clone()))
+        {
+            return None;
+        }
+
+        let existing = self
+            .render_cache
+            .inline_videos
+            .borrow()
+            .get(&key)
+            .and_then(|(p, entity, _)| (p == &path_buf).then(|| entity.clone()));
+        if let Some(entity) = existing {
+            if entity.read(cx).is_failed() {
+                self.render_cache.inline_videos.borrow_mut().remove(&key);
+                self.render_cache
+                    .failed_inline_videos
+                    .borrow_mut()
+                    .insert((key, path_buf));
+                return None;
+            }
+            entity.update(cx, |video, cx| {
+                video.sync_host_props(
+                    label,
+                    tooltip_path,
+                    max_width,
+                    zoom,
+                    show_zoom_pill,
+                    false,
+                    cx,
+                );
+            });
+            return Some(entity);
+        }
+
+        let entity = cx.new(|cx| {
+            crate::inline_video::InlineVideoView::new(
+                slot_id,
+                path_buf.clone(),
+                label,
+                tooltip_path,
+                max_width,
+                zoom,
+                zoomable,
+                show_zoom_pill,
+                false,
+                debug_tag,
+                cx,
+            )
+        });
+        if entity.read(cx).is_failed() {
+            self.render_cache
+                .failed_inline_videos
+                .borrow_mut()
+                .insert((key, path_buf));
+            return None;
+        }
+        let failed_path = path_buf.clone();
+        let ctx_path = path_buf.to_string_lossy().into_owned();
+        let sub = cx.subscribe(
+            &entity,
+            move |this, _, ev: &crate::inline_video::InlineVideoEvent, cx| match ev {
+                crate::inline_video::InlineVideoEvent::ProbeFinished { playable } => {
+                    if !playable {
+                        this.render_cache.inline_videos.borrow_mut().remove(&key);
+                        this.render_cache
+                            .failed_inline_videos
+                            .borrow_mut()
+                            .insert((key, failed_path.clone()));
+                    }
+                    match key {
+                        crate::inline_video::InlineVideoSlotKey::Sent { item_id, .. } => {
+                            this.render_cache.row_cache.remove(item_id);
+                            if let Some(idx) = this.model.items.iter().position(|b| b.id == item_id)
+                            {
+                                this.apply_ops(vec![crate::model::ListOp::Remeasure(idx..idx + 1)]);
+                            }
+                        }
+                        crate::inline_video::InlineVideoSlotKey::Queued { .. } => {
+                            this.remeasure_composer_row();
+                        }
+                    }
+                    cx.notify();
+                }
+                crate::inline_video::InlineVideoEvent::OpenFullscreen { path } => {
+                    this.close_link_context_menu(cx);
+                    cx.emit(crate::chat_view::OpenFileRequested {
+                        path: path.to_string_lossy().into_owned(),
+                        line: None,
+                    });
+                }
+                crate::inline_video::InlineVideoEvent::ContextMenuRequested { anchor } => {
+                    let reset_video_zoom = match key {
+                        crate::inline_video::InlineVideoSlotKey::Sent { item_id, file_ix } => this
+                            .model
+                            .items
+                            .iter()
+                            .rposition(|b| b.id == item_id && b.kind() == BlockKind::Files)
+                            .and_then(|ix| this.model.items[ix].as_files())
+                            .and_then(|f| f.files.get(file_ix))
+                            .and_then(|f| f.zoom)
+                            .and_then(crate::inline_image::persisted_inline_zoom)
+                            .map(|_| (item_id, file_ix)),
+                        crate::inline_video::InlineVideoSlotKey::Queued { .. } => None,
+                    };
+                    this.open_video_attachment_context_menu(
+                        ctx_path.clone(),
+                        reset_video_zoom,
+                        *anchor,
+                        cx,
+                    );
+                }
+                crate::inline_video::InlineVideoEvent::ZoomBy {
+                    factor,
+                    snap_threshold,
+                } => {
+                    if let crate::inline_video::InlineVideoSlotKey::Sent { item_id, file_ix } = key
+                    {
+                        this.zoom_inline_video_by(item_id, file_ix, *factor, *snap_threshold, cx);
+                    }
+                }
+                crate::inline_video::InlineVideoEvent::ResetZoom => {
+                    if let crate::inline_video::InlineVideoSlotKey::Sent { item_id, file_ix } = key
+                    {
+                        this.reset_inline_video_zoom(item_id, file_ix, cx);
+                    }
+                }
+                crate::inline_video::InlineVideoEvent::RemoveRequested => {}
+            },
+        );
+        self.render_cache
+            .inline_videos
+            .borrow_mut()
+            .insert(key, (path_buf, entity.clone(), sub));
+        Some(entity)
+    }
+
+    pub(super) fn render_files_block(
+        &self,
+        item: &ChatBlockItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(files_blk) = item.as_files() else {
             return div().into_any_element();
         };
@@ -970,36 +1177,127 @@ impl ChatView {
             None
         };
         let item_id = item.id;
+        let show_tooltips = !self.has_open_context_menu();
+        let avail_w = self.inline_image_avail_width();
         let t = &self.theme;
-        div()
-            .id(("chat-files-row", item_id))
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.))
-            .children(files_blk.files.iter().enumerate().map(|(ix, file)| {
-                let label: SharedString = labels
-                    .as_ref()
-                    .and_then(|ls| ls.get(ix))
-                    .cloned()
-                    .unwrap_or_else(|| file.name.clone().into());
-                let tip: SharedString = file.path.clone().into();
+
+        let mut blocks: Vec<AnyElement> = Vec::new();
+        let mut pending_pills: Vec<AnyElement> = Vec::new();
+        let mut has_inline_video = false;
+
+        let flush_pills = |pills: &mut Vec<AnyElement>, out: &mut Vec<AnyElement>| {
+            if !pills.is_empty() {
+                let row = std::mem::take(pills);
+                out.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .children(row)
+                        .into_any_element(),
+                );
+            }
+        };
+
+        for (ix, file) in files_blk.files.iter().enumerate() {
+            let label: SharedString = labels
+                .as_ref()
+                .and_then(|ls| ls.get(ix))
+                .cloned()
+                .unwrap_or_else(|| file.name.clone().into());
+            let tip: Option<SharedString> = show_tooltips.then(|| file.path.clone().into());
+            let slot_id = item_id.wrapping_mul(1024).wrapping_add(ix as u64);
+            let file_zoom = file.zoom.unwrap_or(1.0);
+            let show_zoom_pill = self.overlays.zoom_pill.is_visible(slot_id);
+
+            if !file.is_dir
+                && let Some(video_entity) = self.ensure_inline_video_for_slot(
+                    crate::inline_video::InlineVideoSlotKey::Sent {
+                        item_id,
+                        file_ix: ix,
+                    },
+                    slot_id,
+                    std::path::Path::new(&file.path),
+                    label.clone(),
+                    tip.clone(),
+                    avail_w,
+                    file_zoom,
+                    true,
+                    show_zoom_pill,
+                    "chat-video",
+                    cx,
+                )
+            {
+                has_inline_video = true;
+                flush_pills(&mut pending_pills, &mut blocks);
+                blocks.push(video_entity.into_any_element());
+                continue;
+            }
+
+            let ctx_path = file.path.clone();
+            let ctx_is_dir = file.is_dir;
+            let open_handler: Option<crate::inline_file::FilePillClickHandler> = (!ctx_is_dir)
+                .then(|| {
+                    let open_path = file.path.clone();
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.close_link_context_menu(cx);
+                        cx.emit(crate::chat_view::OpenFileRequested {
+                            path: open_path.clone(),
+                            line: None,
+                        });
+                    })) as crate::inline_file::FilePillClickHandler
+                });
+            pending_pills.push(
                 crate::inline_file::render_file_pill(
-                    (
-                        "chat-file-pill",
-                        item_id.wrapping_mul(1024).wrapping_add(ix as u64),
-                    ),
+                    ("chat-file-pill", slot_id),
                     label,
                     &file.name,
                     file.is_dir,
                     tip,
                     false,
                     t,
+                    open_handler,
                     None,
                 )
-                .into_any_element()
-            }))
+                .debug_selector(move || format!("chat-file-pill-{ix}"))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        cx.stop_propagation();
+                        this.open_file_attachment_context_menu(
+                            ctx_path.clone(),
+                            ctx_is_dir,
+                            ev.position,
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        if !has_inline_video {
+            return div()
+                .id(("chat-files-row", item_id))
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .children(pending_pills)
+                .into_any_element();
+        }
+        flush_pills(&mut pending_pills, &mut blocks);
+        div()
+            .id(("chat-files-row", item_id))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children(blocks)
             .into_any_element()
     }
 
@@ -1023,11 +1321,13 @@ impl ChatView {
         let item_id = item.id;
         let size = img_blk.size.unwrap_or(INLINE_IMAGE_FALLBACK_SIZE);
         let zoom = img_blk.zoom.unwrap_or(1.0);
+        let source_uri = img_blk.source_uri.as_deref().map(str::to_string);
         self.render_zoomable_inline_image(
             item_id,
             image.clone(),
             size,
             zoom,
+            source_uri,
             focused,
             cx.listener(move |this, _, window, cx| {
                 this.open_chat_image_viewer(item_id, Some(window), cx);

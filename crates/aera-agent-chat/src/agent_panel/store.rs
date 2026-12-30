@@ -18,8 +18,8 @@ use crate::acp_registry::{
 };
 use crate::chat_view::{
     AgentAttentionRequested, AvatarSettingsChanged, ChatLayoutWidths, ChatView, ConfigMenuOpened,
-    ConfigOptionSelected, OpenFileRequested, PreviewMarkdownRequested, RenderFileIconFn,
-    ReviewDiffsRequested, SubagentNavigateRequested, WorkingTreeChanged,
+    ConfigOptionSelected, FilePathActionRequested, OpenFileRequested, PreviewMarkdownRequested,
+    RenderFileIconFn, ReviewDiffsRequested, SubagentNavigateRequested, WorkingTreeChanged,
 };
 use crate::image_viewer::OpenImageViewerRequested;
 use crate::model::{AuthorRole, SubagentSummary};
@@ -84,7 +84,11 @@ impl SessionSavePayload {
                 persisted.data = crate::model::encode_base64(gpui_img.bytes());
             }
         }
-        if let Some(ref mut draft) = session.composer_draft {
+        for draft in session
+            .composer_draft
+            .iter_mut()
+            .chain(session.queued_prompts.iter_mut())
+        {
             for draft_img in &mut draft.images {
                 if let Some(ref gpui_img) = draft_img.image
                     && draft_img.data.data.is_empty()
@@ -173,7 +177,7 @@ pub struct AgentSession {
     pub last_persisted_tool_count: usize,
     pub last_persisted_revision: u64,
     pub last_persisted_seq: u64,
-    pub last_persisted_draft_revision: (u64, u64),
+    pub last_persisted_draft_revision: (u64, u64, u64),
     pub last_persisted_has_draft: bool,
     pub chat: Entity<ChatView>,
 }
@@ -220,6 +224,17 @@ impl AgentSession {
             .find(|l| !l.is_empty())
         {
             return SharedString::from(line);
+        }
+        for queued in &self.chat.read(cx).queue.queued_prompts {
+            let queued_text = queued.input.read(cx).value();
+            if let Some(line) = queued_text
+                .lines()
+                .map(|l| l.replace(crate::inline_image::INLINE_IMAGE_MARKER, ""))
+                .map(|l| l.trim().to_string())
+                .find(|l| !l.is_empty())
+            {
+                return SharedString::from(line);
+            }
         }
         SharedString::from(format!("{} #{}", self.agent_name, self.id))
     }
@@ -499,6 +514,7 @@ impl EventEmitter<ReviewDiffsRequested> for AgentSessionStore {}
 impl EventEmitter<WorkingTreeChanged> for AgentSessionStore {}
 impl EventEmitter<PreviewMarkdownRequested> for AgentSessionStore {}
 impl EventEmitter<OpenFileRequested> for AgentSessionStore {}
+impl EventEmitter<FilePathActionRequested> for AgentSessionStore {}
 impl EventEmitter<OpenImageViewerRequested> for AgentSessionStore {}
 impl EventEmitter<AgentAttentionRequested> for AgentSessionStore {}
 impl EventEmitter<RemoteSessionsRefreshRequested> for AgentSessionStore {}
@@ -706,6 +722,13 @@ impl AgentSessionStore {
 
     pub fn theme(&self) -> &ChatTheme {
         &self.theme
+    }
+
+    pub fn dismiss_all_chat_popovers(&mut self, cx: &mut Context<Self>) {
+        for sess in &self.sessions {
+            sess.chat
+                .update(cx, crate::chat_view::ChatView::dismiss_popovers);
+        }
     }
 
     pub fn set_external_image_viewer(&mut self, external: bool, cx: &mut Context<Self>) {
@@ -1083,15 +1106,20 @@ impl AgentSessionStore {
             .map(|s| s.id)
             .collect();
         for id in &attached_ids {
+            self.pending_metadata_persist_tasks.remove(id);
+            if self
+                .sessions
+                .iter()
+                .any(|s| s.id == *id && Self::is_session_dirty(s, cx))
+            {
+                self.persist_session_by_id(*id, cx);
+            }
             if let Some(session) = self.sessions.iter().find(|s| s.id == *id) {
                 let chat = session.chat.clone();
                 chat.update(cx, ChatView::shutdown);
             }
         }
         if !attached_ids.is_empty() {
-            for id in &attached_ids {
-                self.pending_metadata_persist_tasks.remove(id);
-            }
             self.sessions.retain(|s| !attached_ids.contains(&s.id));
             self.chat_subscriptions
                 .retain(|(sid, _)| !attached_ids.contains(sid));
@@ -1439,7 +1467,7 @@ impl AgentSessionStore {
                     sess.last_persisted_tool_count = 0;
                     sess.last_persisted_revision = 0;
                     sess.last_persisted_seq = 0;
-                    sess.last_persisted_draft_revision = (0, 0);
+                    sess.last_persisted_draft_revision = (0, 0, 0);
                     sess.last_persisted_has_draft = false;
                     if chat_last_seq > sess.last_seq {
                         sess.last_seq = chat_last_seq;
@@ -1623,7 +1651,7 @@ impl AgentSessionStore {
                     String::new(),
                     0,
                     0,
-                    (0, 0),
+                    (0, 0, 0),
                     false,
                     None,
                     Vec::new(),
@@ -2621,7 +2649,7 @@ impl AgentSessionStore {
             can_send: bool,
             notifications_enabled: bool,
             metadata_revision: u64,
-            draft_revision: (u64, u64),
+            draft_revision: (u64, u64, u64),
             context_usage: Option<crate::model::ContextUsage>,
             config_options_len: usize,
             selected_model_label: String,
@@ -2720,6 +2748,13 @@ impl AgentSessionStore {
                 line: ev.line,
             });
         });
+        let sub_file_act = cx.subscribe(chat, move |store, _, ev: &FilePathActionRequested, cx| {
+            let path = store.resolve_session_relative_path(id, &ev.path);
+            cx.emit(FilePathActionRequested {
+                path,
+                action: ev.action,
+            });
+        });
         let sub_attention = cx.subscribe(chat, |_, _, ev: &AgentAttentionRequested, cx| {
             cx.emit(*ev);
         });
@@ -2741,6 +2776,7 @@ impl AgentSessionStore {
             (id, sub_img),
             (id, sub_md),
             (id, sub_file),
+            (id, sub_file_act),
             (id, sub_attention),
             (id, sub_nav),
         ]);
@@ -2773,6 +2809,7 @@ impl AgentSessionStore {
                 .with_layout_widths(layout_widths)
                 .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
+                .with_remote_session(self.remote_context.is_some())
                 .with_working_dir(chat_cwd)
                 .with_watched_root(self.watched_root.clone())
                 .with_turn_diff_backend(turn_diff_backend)
@@ -2997,6 +3034,7 @@ impl AgentSessionStore {
                 .with_layout_widths(layout_widths)
                 .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
+                .with_remote_session(self.remote_context.is_some())
                 .with_watched_root(watched_root)
                 .with_turn_diff_backend(turn_diff_backend)
                 .with_tool_blob_loader(self.tool_blob_loader())
@@ -3191,6 +3229,7 @@ impl AgentSessionStore {
                     .with_layout_widths(layout_widths)
                     .with_smooth_scroll(self.smooth_scroll_enabled)
                     .with_external_image_viewer(self.external_image_viewer)
+                    .with_remote_session(self.remote_context.is_some())
                     .with_watched_root(watched_root)
                     .with_turn_diff_backend(turn_diff_backend)
                     .with_tool_blob_loader(self.tool_blob_loader())
@@ -3225,6 +3264,7 @@ impl AgentSessionStore {
                     .with_layout_widths(layout_widths)
                     .with_smooth_scroll(self.smooth_scroll_enabled)
                     .with_external_image_viewer(self.external_image_viewer)
+                    .with_remote_session(self.remote_context.is_some())
                     .with_working_dir(chat_cwd)
                     .with_watched_root(self.watched_root.clone())
                     .with_turn_diff_backend(turn_diff_backend)
@@ -3410,6 +3450,7 @@ impl AgentSessionStore {
                 .with_layout_widths(layout_widths)
                 .with_smooth_scroll(self.smooth_scroll_enabled)
                 .with_external_image_viewer(self.external_image_viewer)
+                .with_remote_session(self.remote_context.is_some())
                 .with_turn_diff_backend(self.turn_diff_backend.clone())
                 .with_tool_blob_loader(self.tool_blob_loader())
                 .with_file_icon_providers(

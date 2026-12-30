@@ -857,6 +857,14 @@ fn test_chat_selection_right_click_context_menu_and_checkpoint_precedence(cx: &m
         assert!(v.overlays.selection_menu.is_none());
     });
 
+    // Right-clicking outside an open checkpoint menu dismisses it without leaking through.
+    right_click(cx, user_target_pt);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.overlays.checkpoint_menu.is_none());
+        assert!(v.overlays.selection_menu.is_none());
+    });
+
     // 7. Blur dismisses selection menu cleanly.
     right_click(cx, user_target_pt);
     cx.update(|window, cx| {
@@ -1547,6 +1555,7 @@ fn test_chat_keyboard_navigates_and_toggles_tool_groups_and_tool_calls(cx: &mut 
                 badge: ToolBadge::Read,
                 status: ToolStatus::Completed,
                 title: "Read Cargo.toml".into(),
+                file_path: None,
                 detail: "[workspace]\nmembers = [\"crates/*\"]".to_string(),
                 diffs: Vec::new(),
                 body_blob: None,
@@ -1562,6 +1571,7 @@ fn test_chat_keyboard_navigates_and_toggles_tool_groups_and_tool_calls(cx: &mut 
                 badge: ToolBadge::Search,
                 status: ToolStatus::Completed,
                 title: "Search Cargo.toml".into(),
+                file_path: None,
                 detail: "found 2 matches".to_string(),
                 diffs: Vec::new(),
                 body_blob: None,
@@ -2777,6 +2787,7 @@ fn test_keyboard_diff_review_and_revert_on_tool_call_and_edited_files(cx: &mut T
                 badge: ToolBadge::Edit,
                 status: ToolStatus::Completed,
                 title: "Edit src/main.rs".into(),
+                file_path: None,
                 detail: String::new(),
                 diffs: vec![ToolDiff::new(
                     "src/main.rs",
@@ -3543,6 +3554,7 @@ fn test_tool_multibuffer_enter_opens_inline_quote_for_line_and_selection(cx: &mu
                 badge: ToolBadge::Edit,
                 status: ToolStatus::Completed,
                 title: "Edit src/main.rs".into(),
+                file_path: None,
                 detail: String::new(),
                 diffs: vec![ToolDiff::new(
                     "src/main.rs",
@@ -3710,8 +3722,8 @@ fn test_config_menu_keyboard_shortcut_navigation_search_and_selection(cx: &mut T
         window.draw(cx).clear(cx);
     });
 
-    // 1. Cmd+. from composer opens config menu root and focuses it.
-    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-."));
+    // 1. Cmd+Shift+M from composer opens config menu root and focuses it.
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-m"));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let v = view.read(cx);
@@ -3719,7 +3731,7 @@ fn test_config_menu_keyboard_shortcut_navigation_search_and_selection(cx: &mut T
             .overlays
             .config_menu
             .as_ref()
-            .expect("Cmd+. must open config menu");
+            .expect("Cmd+Shift+M must open config menu");
         assert!(menu.active_option_id.is_none());
         assert_eq!(menu.selected_idx, 0);
         assert!(v.overlays.config_menu_focus.is_focused(window));
@@ -3790,7 +3802,7 @@ fn test_config_menu_keyboard_shortcut_navigation_search_and_selection(cx: &mut T
     });
 
     // 4. Open again, Right into Model, Left back to root, Escape closes and restores focus!
-    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-."));
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-shift-m"));
     cx.simulate_keystrokes("right left");
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);

@@ -373,7 +373,9 @@ impl ChatView {
     ) {
         self.overlays.config_menu = None;
         self.overlays.selection_menu = None;
+        self.overlays.link_menu = None;
         self.avatars.popover = None;
+        self.clear_hover_state();
         self.overlays.checkpoint_menu = Some(CheckpointMenuState {
             turn_id,
             role,
@@ -445,6 +447,7 @@ impl ChatView {
         self.clear_config_filter(cx);
         let prev_focus = replaced_prev_focus.or_else(|| window.focused(cx));
         self.overlays.selection_menu = None;
+        self.clear_hover_state();
         self.overlays.checkpoint_menu = Some(CheckpointMenuState {
             turn_id,
             role,
@@ -873,15 +876,18 @@ impl ChatView {
             .id("checkpoint-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
                     this.close_checkpoint_menu_with_focus(window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
                     this.close_checkpoint_menu_with_focus(window, cx);
                 }),
             )
@@ -933,6 +939,26 @@ impl ChatView {
                             .border_1()
                             .border_color(t.border_strong)
                             .shadow_md()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(
+                                |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    let vp = this.list_state.viewport_bounds();
+                                    if f32::from(vp.size.width) > 1.0
+                                        && f32::from(vp.size.height) > 1.0
+                                        && vp.contains(&ev.position)
+                                    {
+                                        return;
+                                    }
+                                    if this.overlays.checkpoint_menu.take().is_some() {
+                                        if this.scroll.pending_focus_handle.as_ref()
+                                            == Some(&this.overlays.checkpoint_menu_focus)
+                                        {
+                                            this.scroll.pending_focus_handle = None;
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .on_scroll(|_, _, cx| cx.stop_propagation())

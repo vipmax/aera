@@ -476,7 +476,8 @@ pub fn resolve_file_icon(file_path: &str) -> FileIconSpec {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "icns" | "bmp" | "tiff" => {
             FileIconSpec::mono(MonoIcon::Image, rgb(0xBF5AF2), "Image")
         }
-        "mp3" | "wav" | "ogg" | "flac" | "mp4" | "mov" | "mkv" | "avi" | "webm" => {
+        "mp3" | "wav" | "ogg" | "flac" | "mp4" | "m4v" | "m4a" | "aac" | "aiff" | "aif" | "caf"
+        | "opus" | "mov" | "mkv" | "avi" | "webm" | "mpeg" | "mpg" | "ogv" | "3gp" => {
             FileIconSpec::mono(MonoIcon::Media, rgb(0xFF453A), "Media")
         }
         "ttf" | "otf" | "woff" | "woff2" | "eot" => {

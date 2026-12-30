@@ -259,9 +259,63 @@ impl ChatView {
         ));
     }
 
+    fn prune_inline_videos_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
+        if self.render_cache.inline_videos.borrow().is_empty() {
+            return;
+        }
+        let mut visible_item_ids: HashSet<u64> = HashSet::new();
+        for &(ix, _) in self.selection_state.rendered_row_bounds.borrow().iter() {
+            if let Some(item) = self.model.items.get(ix) {
+                visible_item_ids.insert(item.id);
+            }
+        }
+        let active_queue_ids: HashSet<u64> =
+            self.queue.queued_prompts.iter().map(|q| q.id).collect();
+
+        let mut to_pause: Vec<Entity<crate::inline_video::InlineVideoView>> = Vec::new();
+        let mut to_remove: Vec<crate::inline_video::InlineVideoSlotKey> = Vec::new();
+        {
+            let videos = self.render_cache.inline_videos.borrow();
+            for (&key, (_, entity, _)) in videos.iter() {
+                match key {
+                    crate::inline_video::InlineVideoSlotKey::Sent { item_id, .. } => {
+                        if !visible_item_ids.contains(&item_id) {
+                            if entity.read(cx).is_playing() {
+                                to_pause.push(entity.clone());
+                            }
+                            if videos.len() > 24 {
+                                to_remove.push(key);
+                            }
+                        }
+                    }
+                    crate::inline_video::InlineVideoSlotKey::Queued { queue_id, .. } => {
+                        if !active_queue_ids.contains(&queue_id) {
+                            to_remove.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        for entity in to_pause {
+            entity.update(cx, crate::inline_video::InlineVideoView::pause_if_playing);
+        }
+        if !to_remove.is_empty() {
+            let mut videos = self.render_cache.inline_videos.borrow_mut();
+            let mut failed = self.render_cache.failed_inline_videos.borrow_mut();
+            for key in to_remove {
+                videos.remove(&key);
+                failed.retain(|(k, _)| *k != key);
+                if let crate::inline_video::InlineVideoSlotKey::Sent { item_id, .. } = key {
+                    self.render_cache.row_cache.remove(item_id);
+                }
+            }
+        }
+    }
+
     pub fn sync_after_list_prepaint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_mermaid_cache_after_list_prepaint(cx);
         self.prune_inline_images_after_list_prepaint(cx);
+        self.prune_inline_videos_after_list_prepaint(cx);
         self.prune_tool_multibuffers_after_list_prepaint(cx);
         if self.scroll.is_top_aligned && self.list_state.max_offset_for_scrollbar().y > px(0.) {
             let prev_top = self.list_state.logical_scroll_top();
@@ -845,6 +899,8 @@ impl ChatView {
             return;
         }
         self.queue.queued_prompts.clear();
+        self.queue.dispatch_on_connect = false;
+        self.bump_queue_revision();
         self.overlays.zoom_pill.clear();
         self.clear_all_inline_quote_drafts(cx);
         self.tool_blobs.in_flight.clear();
@@ -862,6 +918,8 @@ impl ChatView {
         self.render_cache.table_scrolls.borrow_mut().clear();
         self.render_cache.mermaid.borrow_mut().clear(cx);
         self.render_cache.inline_images.borrow_mut().clear(Some(cx));
+        self.render_cache.inline_videos.borrow_mut().clear();
+        self.render_cache.failed_inline_videos.borrow_mut().clear();
         self.render_cache.mermaid_states.borrow_mut().clear();
         self.render_cache.pending_mermaid_retain.set(false);
         let op = self.model.reset_demo();

@@ -336,6 +336,7 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         self.history.context_menu = None;
+        self.close_all_agent_popovers(cx);
         let commit_owned = commit.clone();
         let hash = commit.hash.clone();
         let root = self.repo_root.clone();
@@ -443,6 +444,7 @@ impl AeraApp {
         self.history.popover = None;
         self.file_context_menu = None;
         self.projects_panel.context_menu = None;
+        self.close_all_agent_popovers(cx);
         self.history.context_menu = Some(CommitContextMenuState {
             commit: commit.clone(),
             position,

@@ -420,6 +420,10 @@ impl ChatView {
             });
         }
 
+        let waiting_for_connection =
+            needs_reconnect || self.acp.is_connecting || self.acp.is_auth_required();
+        let queue_was_empty = self.queue.queued_prompts.is_empty();
+
         if needs_reconnect
             || self.acp.is_connecting
             || self.acp.is_auth_required()
@@ -430,6 +434,15 @@ impl ChatView {
             || self.queue.pending_elicitation.is_some()
         {
             self.enqueue_parts(combined_parts, cx);
+            if waiting_for_connection
+                && !self.model.is_streaming
+                && !self.turn_diff.finalizing
+                && self.queue.pending_permission.is_none()
+                && self.queue.pending_elicitation.is_none()
+                && queue_was_empty
+            {
+                self.queue.dispatch_on_connect = true;
+            }
             if needs_reconnect {
                 self.retry_connection(cx);
             }
@@ -439,18 +452,30 @@ impl ChatView {
         let _ = self.dispatch_prompt_parts(combined_parts, true, cx);
     }
 
+    pub(super) fn bump_queue_revision(&mut self) {
+        self.queue.queue_revision = self.queue.queue_revision.wrapping_add(1);
+    }
+
     fn build_queued_prompt(
         &mut self,
         parts: Vec<PromptPart>,
         cx: &mut Context<Self>,
     ) -> QueuedPrompt {
-        let id = self.queue.next_queued_id;
-        self.queue.next_queued_id += 1;
         let input = cx.new(|cx| {
             let mut inp = PromptInput::new("Queued message…", cx);
             inp.set_parts(parts, cx);
             inp
         });
+        self.build_queued_prompt_from_input(input, cx)
+    }
+
+    fn build_queued_prompt_from_input(
+        &mut self,
+        input: Entity<PromptInput>,
+        cx: &mut Context<Self>,
+    ) -> QueuedPrompt {
+        let id = self.queue.next_queued_id;
+        self.queue.next_queued_id += 1;
         let sub_submit = cx.subscribe(&input, move |this, ent, _: &SubmitPrompt, cx| {
             if !ent.read(cx).has_sendable_content() {
                 this.remove_queued_prompt(id, cx);
@@ -461,12 +486,29 @@ impl ChatView {
         let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
             this.open_prompt_image_viewer(ev, cx);
         });
+        let sub_file_act = cx.subscribe(
+            &input,
+            |_, _, ev: &crate::chat_view::PromptFileActionRequested, cx| {
+                Self::handle_prompt_file_action(ev, cx);
+            },
+        );
         let mut last_layout_rev = input.read(cx).layout_revision();
+        let mut last_draft_rev = input.read(cx).draft_revision();
         let sub_obs = cx.observe(&input, move |this, ent, cx| {
-            let rev = ent.read(cx).layout_revision();
-            if rev != last_layout_rev {
-                last_layout_rev = rev;
-                this.remeasure_composer_row();
+            let inp = ent.read(cx);
+            let layout_rev = inp.layout_revision();
+            let draft_rev = inp.draft_revision();
+            let layout_changed = layout_rev != last_layout_rev;
+            let draft_changed = draft_rev != last_draft_rev;
+            if layout_changed || draft_changed {
+                last_layout_rev = layout_rev;
+                last_draft_rev = draft_rev;
+                if layout_changed {
+                    this.remeasure_composer_row();
+                }
+                if draft_changed {
+                    this.bump_queue_revision();
+                }
                 cx.notify();
             }
         });
@@ -480,8 +522,33 @@ impl ChatView {
             input,
             preview_cache,
             focus_subscribed: false,
-            subscriptions: vec![sub_submit, sub_img, sub_obs],
+            subscriptions: vec![sub_submit, sub_img, sub_file_act, sub_obs],
         }
+    }
+
+    pub(super) fn restore_persisted_queued_prompts(
+        &mut self,
+        drafts: &[crate::model::PersistedComposerDraft],
+        cx: &mut Context<Self>,
+    ) {
+        let mut restored_any = false;
+        for draft in drafts {
+            let input = cx.new(|cx| {
+                let mut inp = PromptInput::new("Queued message…", cx);
+                inp.restore_persisted_draft(draft, cx);
+                inp
+            });
+            if !input.read(cx).has_draft_content() {
+                continue;
+            }
+            let queued = self.build_queued_prompt_from_input(input, cx);
+            self.queue.queued_prompts.push(queued);
+            restored_any = true;
+        }
+        if restored_any {
+            self.bump_queue_revision();
+        }
+        self.queue.dispatch_on_connect = false;
     }
 
     pub(crate) fn enqueue_parts(&mut self, parts: Vec<PromptPart>, cx: &mut Context<Self>) {
@@ -491,6 +558,7 @@ impl ChatView {
         let queued = self.build_queued_prompt(parts, cx);
         let at_bottom = self.is_at_bottom();
         self.queue.queued_prompts.push(queued);
+        self.bump_queue_revision();
         if at_bottom {
             self.scroll.follow_tail_on_overflow = true;
         }
@@ -513,6 +581,7 @@ impl ChatView {
         let queued = self.build_queued_prompt(parts, cx);
         let at_bottom = self.is_at_bottom();
         self.queue.queued_prompts.insert(0, queued);
+        self.bump_queue_revision();
         if at_bottom {
             self.scroll.follow_tail_on_overflow = true;
         }
@@ -783,16 +852,26 @@ impl ChatView {
             let next_focus = next.input.focus_handle(cx);
             let parts = next.parts(cx);
             if parts.is_empty() {
+                self.bump_queue_revision();
+                if self.queue.queued_prompts.is_empty() {
+                    self.queue.dispatch_on_connect = false;
+                }
                 self.scroll.pending_restore_focus_from.push(next_focus);
                 self.remeasure_composer_row();
                 cx.notify();
                 continue;
             }
+            let prev_queue_rev = self.queue.queue_revision;
+            self.bump_queue_revision();
             if !self.dispatch_prompt_parts(parts, was_at_bottom, cx) {
                 self.queue.queued_prompts.insert(0, next);
+                self.queue.queue_revision = prev_queue_rev;
                 self.remeasure_composer_row();
                 cx.notify();
                 return false;
+            }
+            if self.queue.queued_prompts.is_empty() {
+                self.queue.dispatch_on_connect = false;
             }
             self.scroll.pending_restore_focus_from.push(next_focus);
             return true;
@@ -821,6 +900,10 @@ impl ChatView {
         let parts = self.queue.queued_prompts[ix].parts(cx);
         if parts.is_empty() {
             let item = self.queue.queued_prompts.remove(ix);
+            self.bump_queue_revision();
+            if self.queue.queued_prompts.is_empty() {
+                self.queue.dispatch_on_connect = false;
+            }
             self.scroll
                 .pending_restore_focus_from
                 .push(item.input.focus_handle(cx));
@@ -832,6 +915,7 @@ impl ChatView {
             if ix > 0 {
                 let item = self.queue.queued_prompts.remove(ix);
                 self.queue.queued_prompts.insert(0, item);
+                self.bump_queue_revision();
                 self.remeasure_composer_row();
                 cx.notify();
             }
@@ -847,6 +931,8 @@ impl ChatView {
         let prev_saw_fs_change = self.turn_diff.saw_fs_change_in_turn;
         let fallback_parts = (was_streaming && self.acp.is_acp).then(|| parts.clone());
         let item = self.queue.queued_prompts.remove(ix);
+        let prev_queue_rev = self.queue.queue_revision;
+        self.bump_queue_revision();
         let inline_cache = Rc::clone(&self.render_cache.inline_images);
         item.input.update(cx, |state, cx| {
             state.transfer_cached_images_into(&inline_cache, cx);
@@ -856,6 +942,9 @@ impl ChatView {
             self.start_aura_fade_if_needed(prev_turn, cx);
         }
         if self.dispatch_prompt_parts(parts, true, cx) {
+            if self.queue.queued_prompts.is_empty() {
+                self.queue.dispatch_on_connect = false;
+            }
             if let Some(parts) = fallback_parts
                 && self.model.is_streaming
             {
@@ -872,6 +961,7 @@ impl ChatView {
             self.scroll.pending_restore_focus_from.push(item_focus);
         } else {
             self.queue.queued_prompts.insert(ix, item);
+            self.queue.queue_revision = prev_queue_rev;
             self.remeasure_composer_row();
             cx.notify();
         }
@@ -886,6 +976,7 @@ impl ChatView {
             && ix > 0
         {
             self.queue.queued_prompts.swap(ix, ix - 1);
+            self.bump_queue_revision();
             self.remeasure_composer_row();
             cx.notify();
         }
@@ -899,6 +990,10 @@ impl ChatView {
             .position(|item| item.id == id)
         {
             let item = self.queue.queued_prompts.remove(ix);
+            self.bump_queue_revision();
+            if self.queue.queued_prompts.is_empty() {
+                self.queue.dispatch_on_connect = false;
+            }
             self.scroll
                 .pending_restore_focus_from
                 .push(item.input.focus_handle(cx));
@@ -916,6 +1011,8 @@ impl ChatView {
                 .pending_restore_focus_from
                 .push(item.input.focus_handle(cx));
         }
+        self.bump_queue_revision();
+        self.queue.dispatch_on_connect = false;
         self.remeasure_composer_row();
         cx.notify();
     }
@@ -1559,7 +1656,8 @@ impl ChatView {
                                                 );
                                                 let preview_children: Vec<AnyElement> = blocks
                                                     .iter()
-                                                    .map(|block| match block {
+                                                    .enumerate()
+                                                    .map(|(block_idx, block)| match block {
                                                         QueuedPreviewBlock::Quote {
                                                             plain,
                                                             highlights,
@@ -1665,6 +1763,7 @@ impl ChatView {
                                                                 crate::inline_image::InlineImageQuality::for_inline_zoom(clamped_zoom),
                                                             );
                                                             crate::inline_image::build_inline_image_container_with_source(
+                                                                ("queued-img-el", block_idx),
                                                                 image_source,
                                                                 disp_w,
                                                                 disp_h,
@@ -1692,56 +1791,160 @@ impl ChatView {
                                                                 } else {
                                                                     None
                                                                 };
-                                                            div()
-                                                                .w_full()
-                                                                .flex()
-                                                                .flex_wrap()
-                                                                .items_center()
-                                                                .gap(px(5.))
-                                                                .children(
-                                                                    files.iter().enumerate().map(
-                                                                        |(ix, f)| {
-                                                                            let label = labels
-                                                                                .as_ref()
-                                                                                .and_then(|ls| {
-                                                                                    ls.get(ix)
-                                                                                })
-                                                                                .cloned()
-                                                                                .unwrap_or_else(
-                                                                                    || {
-                                                                                        f.name
-                                                                                            .clone()
-                                                                                    },
+                                                            let mut blocks: Vec<AnyElement> =
+                                                                Vec::new();
+                                                            let mut pending_pills: Vec<AnyElement> =
+                                                                Vec::new();
+                                                            let mut has_inline_video = false;
+                                                            let flush_pills =
+                                                                |pills: &mut Vec<AnyElement>,
+                                                                 out: &mut Vec<AnyElement>| {
+                                                                    if !pills.is_empty() {
+                                                                        let row =
+                                                                            std::mem::take(pills);
+                                                                        out.push(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .flex()
+                                                                                .flex_wrap()
+                                                                                .items_center()
+                                                                                .gap(px(5.))
+                                                                                .children(row)
+                                                                                .into_any_element(),
+                                                                        );
+                                                                    }
+                                                                };
+                                                            for (ix, f) in files.iter().enumerate()
+                                                            {
+                                                                let label = labels
+                                                                    .as_ref()
+                                                                    .and_then(|ls| ls.get(ix))
+                                                                    .cloned()
+                                                                    .unwrap_or_else(|| {
+                                                                        f.name.clone()
+                                                                    });
+                                                                let tip: SharedString = f
+                                                                    .path
+                                                                    .to_string_lossy()
+                                                                    .into_owned()
+                                                                    .into();
+                                                                let ctx_path = tip.to_string();
+                                                                let tooltip_path =
+                                                                    (!self.has_open_context_menu())
+                                                                        .then_some(tip);
+                                                                let slot_id = item_id
+                                                                    .wrapping_mul(1024)
+                                                                    .wrapping_add(ix as u64);
+
+                                                                if !f.is_dir
+                                                                    && let Some(video_entity) = self
+                                                                        .ensure_inline_video_for_slot(
+                                                                            crate::inline_video::InlineVideoSlotKey::Queued {
+                                                                                queue_id: item_id,
+                                                                                file_ix: ix,
+                                                                            },
+                                                                            slot_id,
+                                                                            f.path.as_ref(),
+                                                                            label.clone(),
+                                                                            tooltip_path.clone(),
+                                                                            text_max_width,
+                                                                            f.zoom,
+                                                                            false,
+                                                                            false,
+                                                                            "queued-video",
+                                                                            cx,
+                                                                        )
+                                                                {
+                                                                    has_inline_video = true;
+                                                                    flush_pills(
+                                                                        &mut pending_pills,
+                                                                        &mut blocks,
+                                                                    );
+                                                                    blocks.push(
+                                                                        video_entity
+                                                                            .into_any_element(),
+                                                                    );
+                                                                    continue;
+                                                                }
+
+                                                                let ctx_is_dir = f.is_dir;
+                                                                let open_handler: Option<crate::inline_file::FilePillClickHandler> = (!ctx_is_dir)
+                                                                    .then(|| {
+                                                                        let open_path =
+                                                                            ctx_path.clone();
+                                                                        Box::new(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.close_link_context_menu(cx);
+                                                                                cx.emit(OpenFileRequested {
+                                                                                    path: open_path.clone(),
+                                                                                    line: None,
+                                                                                });
+                                                                            },
+                                                                        )) as crate::inline_file::FilePillClickHandler
+                                                                    });
+                                                                pending_pills.push(
+                                                                    render_file_pill(
+                                                                        ("queued-file", slot_id),
+                                                                        label,
+                                                                        f.name.as_ref(),
+                                                                        f.is_dir,
+                                                                        tooltip_path,
+                                                                        false,
+                                                                        t,
+                                                                        open_handler,
+                                                                        None,
+                                                                    )
+                                                                    .debug_selector(move || {
+                                                                        format!(
+                                                                            "queued-file-pill-{ix}"
+                                                                        )
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Right,
+                                                                        cx.listener(
+                                                                            move |this,
+                                                                                  ev: &gpui::MouseDownEvent,
+                                                                                  window,
+                                                                                  cx| {
+                                                                                window.focus(
+                                                                                    &this.focus_handle,
+                                                                                    cx,
                                                                                 );
-                                                                            let tip: SharedString =
-                                                                                f.path
-                                                                                    .to_string_lossy()
-                                                                                    .into_owned()
-                                                                                    .into();
-                                                                            render_file_pill(
-                                                                                (
-                                                                                    "queued-file",
-                                                                                    item_id
-                                                                                        .wrapping_mul(
-                                                                                            1024,
-                                                                                        )
-                                                                                        .wrapping_add(
-                                                                                            ix as u64,
-                                                                                        ),
-                                                                                ),
-                                                                                label,
-                                                                                f.name.as_ref(),
-                                                                                f.is_dir,
-                                                                                tip,
-                                                                                false,
-                                                                                t,
-                                                                                None,
-                                                                            )
-                                                                            .into_any_element()
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .into_any_element()
+                                                                                cx.stop_propagation();
+                                                                                this.open_file_attachment_context_menu(
+                                                                                    ctx_path.clone(),
+                                                                                    ctx_is_dir,
+                                                                                    ev.position,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .into_any_element(),
+                                                                );
+                                                            }
+                                                            if has_inline_video {
+                                                                flush_pills(
+                                                                    &mut pending_pills,
+                                                                    &mut blocks,
+                                                                );
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(6.))
+                                                                    .children(blocks)
+                                                                    .into_any_element()
+                                                            } else {
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex()
+                                                                    .flex_wrap()
+                                                                    .items_center()
+                                                                    .gap(px(5.))
+                                                                    .children(pending_pills)
+                                                                    .into_any_element()
+                                                            }
                                                         }
                                                     })
                                                     .collect();

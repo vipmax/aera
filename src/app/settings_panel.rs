@@ -25,6 +25,7 @@ impl AeraApp {
         self.branch_popover.worktree_error = None;
         self.settings_ui.popup_open = !self.settings_ui.popup_open;
         if self.settings_ui.popup_open {
+            self.close_all_agent_popovers(cx);
             self.focus_settings_search(window, cx);
         }
         cx.notify();
@@ -112,6 +113,11 @@ impl AeraApp {
         let system_prompt = self.settings.agent_system_prompt_config();
         let roles = self.settings.agent_roles.clone();
         if let Some(viewer) = &self.image_viewer {
+            let theme_for_viewer = chat_theme.clone();
+            viewer.update(cx, |v, cx| v.set_theme(theme_for_viewer, cx));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(viewer) = &self.video_viewer {
             let theme_for_viewer = chat_theme.clone();
             viewer.update(cx, |v, cx| v.set_theme(theme_for_viewer, cx));
         }

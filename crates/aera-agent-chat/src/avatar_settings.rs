@@ -411,6 +411,7 @@ impl ChatView {
         self.overlays.config_menu = None;
         self.overlays.selection_menu = None;
         self.overlays.checkpoint_menu = None;
+        self.clear_hover_state();
         let user_draft = self
             .avatars
             .user_avatar_bytes
@@ -842,6 +843,7 @@ impl ChatView {
                 .id("avatar-popover-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -926,6 +928,27 @@ impl ChatView {
                                 .rounded(px(12.))
                                 .bg(theme.surface)
                                 .shadow_lg()
+                                .occlude()
+                                .on_mouse_down_out(cx.listener(
+                                    |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        if this
+                                            .avatars
+                                            .popover
+                                            .as_ref()
+                                            .is_some_and(|p| p.show_profile_menu)
+                                        {
+                                            return;
+                                        }
+                                        let vp = this.list_state.viewport_bounds();
+                                        if f32::from(vp.size.width) > 1.0
+                                            && f32::from(vp.size.height) > 1.0
+                                            && vp.contains(&ev.position)
+                                        {
+                                            return;
+                                        }
+                                        this.close_avatar_popover(cx);
+                                    },
+                                ))
                                 .flex()
                                 .flex_col()
                                 .gap(px(10.))

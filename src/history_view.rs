@@ -829,6 +829,7 @@ pub fn render_commit_detail_popover(
         .id("commit-detail-popover-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             (cb_backdrop_left.on_close)(cx);
@@ -852,6 +853,7 @@ pub fn render_commit_detail_popover(
                         .border_color(border_color)
                         .shadow_lg()
                         .overflow_hidden()
+                        .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(
@@ -1331,6 +1333,7 @@ pub fn render_commit_context_menu(
         .id("commit-context-menu-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             (cb_left.on_dismiss)(cx);
@@ -1353,6 +1356,7 @@ pub fn render_commit_context_menu(
                         .border_1()
                         .border_color(border_color)
                         .shadow_lg()
+                        .occlude()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))

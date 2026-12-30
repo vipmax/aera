@@ -331,6 +331,11 @@ impl ChatView {
             self.close_selection_menu(cx);
             return;
         }
+        if self.overlays.link_menu.is_some() {
+            self.overlays.last_escape_at = None;
+            self.close_link_context_menu(cx);
+            return;
+        }
         if self.overlays.checkpoint_menu.is_some() {
             self.overlays.last_escape_at = None;
             self.close_checkpoint_menu_with_focus(window, cx);
@@ -498,13 +503,47 @@ impl ChatView {
         self.selection_state.drag_pos = None;
         self.overlays.config_menu = None;
         self.overlays.checkpoint_menu = None;
+        self.overlays.link_menu = None;
         self.avatars.popover = None;
+        if !self.is_point_in_selection(ev.position) {
+            let clicked_link = {
+                let blocks = self.selection_state.rendered_texts.borrow();
+                hit_test_link(&blocks, ev.position)
+            };
+            if let Some(url) = clicked_link
+                && self.open_link_context_menu_for_url(&url, ev.position, cx)
+            {
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(hit) = self.hit_test_compact_tool_row(ev.position)
+                && let Some(item) = self
+                    .model
+                    .items
+                    .get(hit.idx)
+                    .filter(|b| b.id == hit.item_id)
+                    .or_else(|| self.model.items.iter().find(|b| b.id == hit.item_id))
+                && let Some(tool) = item.as_tool_call()
+                && let Some(path) = tool.readable_media_path()
+            {
+                let toggle_tool = tool
+                    .has_body()
+                    .then_some((hit.item_id, hit.idx, item.expanded));
+                let path = path.to_string();
+                self.open_tool_image_context_menu(path, toggle_tool, ev.position, cx);
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !self.has_non_empty_selection() {
             self.close_selection_menu(cx);
             return;
         }
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
+        self.clear_hover_state();
         self.overlays.selection_menu = Some(ev.position);
         cx.notify();
     }
@@ -927,12 +966,21 @@ impl ChatView {
         None
     }
 
+    pub(crate) fn clear_hover_state(&mut self) {
+        self.selection_state.hovered_link = None;
+        self.render_cache.hovered_tool_row.set(None);
+        self.render_cache.hovered_review_item.set(None);
+    }
+
     pub fn handle_tool_row_mouse_down(
         &mut self,
         ev: &MouseDownEvent,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_open_context_menu() || self.overlays.image_viewer.is_some() {
+            return;
+        }
         if self.list_state.has_hitbox() && !self.list_state.is_viewport_hovered(window) {
             return;
         }
@@ -954,6 +1002,9 @@ impl ChatView {
             return;
         };
         self.render_cache.pressed_tool_row.set(None);
+        if self.has_open_context_menu() || self.overlays.image_viewer.is_some() {
+            return;
+        }
         if self.list_state.has_hitbox() && !self.list_state.is_viewport_hovered(window) {
             return;
         }
@@ -970,7 +1021,9 @@ impl ChatView {
             }
         } else if !hit.is_review {
             cx.stop_propagation();
-            self.toggle_expanded_by_id(pressed_id, hit.idx, cx);
+            if !self.try_open_tool_media_by_id(pressed_id, cx) {
+                self.toggle_expanded_by_id(pressed_id, hit.idx, cx);
+            }
         }
     }
 
@@ -1002,6 +1055,8 @@ impl ChatView {
             let vp = self.list_state.viewport_bounds();
             let suppress_hover = self.list_state.is_hover_suppressed_on_scroll();
             let in_viewport = !suppress_hover
+                && !self.has_open_context_menu()
+                && self.overlays.image_viewer.is_none()
                 && if self.list_state.has_hitbox() {
                     self.list_state.is_viewport_hovered(window)
                 } else {
@@ -1681,8 +1736,18 @@ impl ChatView {
         let item = &self.model.items[ix];
         let item_id = item.id;
         match item.kind() {
-            BlockKind::ToolGroup | BlockKind::ToolCall | BlockKind::Thought => {
+            BlockKind::ToolGroup | BlockKind::Thought => {
                 if can_toggle_collapsible_item(item) {
+                    self.toggle_expanded(ix, cx);
+                }
+                true
+            }
+            BlockKind::ToolCall => {
+                let can_toggle = can_toggle_collapsible_item(item);
+                if !from_space && self.try_open_tool_media_by_id(item_id, cx) {
+                    return true;
+                }
+                if can_toggle {
                     self.toggle_expanded(ix, cx);
                 }
                 true
@@ -2054,6 +2119,14 @@ impl ChatView {
         match item.kind() {
             BlockKind::ToolCall if item.as_tool_call().is_some_and(|t| !t.diffs.is_empty()) => {
                 self.request_review_diffs_for_item(item_id, cx);
+            }
+            BlockKind::ToolCall
+                if item
+                    .as_tool_call()
+                    .and_then(crate::model::ToolCallBlock::openable_media_path)
+                    .is_some() =>
+            {
+                self.try_open_tool_media_by_id(item_id, cx);
             }
             BlockKind::EditedFiles => {
                 self.activate_edited_files_at_offset(item_id, sel.focus.offset, cx);
@@ -2853,6 +2926,7 @@ impl ChatView {
         if self.overlays.config_menu.is_some()
             || self.overlays.checkpoint_menu.is_some()
             || self.overlays.selection_menu.is_some()
+            || self.overlays.link_menu.is_some()
             || self.overlays.image_viewer.is_some()
             || self.avatars.popover.is_some()
             || self.search.open

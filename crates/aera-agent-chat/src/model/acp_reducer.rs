@@ -5,10 +5,10 @@ use super::{
     SessionMessageBlock, SessionMessageChunk, SessionNotification, SessionUpdate,
     SubagentCardBlock, TextKind, ToolBadge, ToolCallBlock, ToolCallContent, ToolCallStatus,
     ToolDiff, ToolStatus, apply_snapshot_diff, apply_tool_update_fields, encode_base64,
-    extract_full_path, extract_text_from_block, extract_tool_diffs, format_tool_detail,
-    is_image_mime, is_raster_image_uri, paths_match_loose, push_text_from_block,
-    resolve_tool_title, split_user_markdown_blocks, strip_injected_system_instructions,
-    tool_kind_group_label,
+    extract_full_path, extract_text_from_block, extract_tool_diffs, extract_tool_file_path,
+    format_tool_detail, is_image_mime, is_raster_image_uri, merge_tool_file_path,
+    paths_match_loose, push_text_from_block, resolve_tool_title, split_user_markdown_blocks,
+    strip_injected_system_instructions, tool_kind_group_label,
 };
 use crate::markdown::{ParsedBlock, ParsedBlockKind, split_markdown_blocks_tracked};
 
@@ -274,6 +274,7 @@ impl ChatSessionModel {
                             path: file.path.to_string_lossy().into_owned(),
                             name: file.name.to_string(),
                             is_dir: file.is_dir,
+                            zoom: crate::inline_image::persisted_inline_zoom(file.zoom),
                         },
                         &mut ops,
                     );
@@ -1192,11 +1193,13 @@ impl ChatSessionModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_duplicate_tool_call_update(
         &mut self,
         tool_id: &str,
         status: ToolStatus,
         resolved_title: &str,
+        file_path: Option<&str>,
         detail: &str,
         tool_diffs: &[ToolDiff],
         ops: &mut Vec<ListOp>,
@@ -1210,6 +1213,7 @@ impl ChatSessionModel {
             if !resolved_title.is_empty() {
                 tool.title = resolved_title.into();
             }
+            merge_tool_file_path(&mut tool.file_path, file_path.map(str::to_string));
             if !detail.is_empty() {
                 tool.detail = detail.to_string();
                 tool.body_blob = None;
@@ -1353,6 +1357,7 @@ impl ChatSessionModel {
                         path: path.to_string_lossy().into_owned(),
                         name,
                         is_dir,
+                        zoom: None,
                     }
                 }
                 _ => return false,
@@ -1370,6 +1375,7 @@ impl ChatSessionModel {
                     path: path.to_string_lossy().into_owned(),
                     name,
                     is_dir,
+                    zoom: None,
                 }
             }
             _ => return false,
@@ -1480,6 +1486,7 @@ impl ChatSessionModel {
                             badge: ToolBadge::Think,
                             status: ToolStatus::InProgress,
                             title: title.into_boxed_str(),
+                            file_path: None,
                             detail,
                             diffs: Vec::new(),
                             body_blob: None,
@@ -1693,11 +1700,20 @@ impl ChatSessionModel {
                     tc.raw_input.as_ref(),
                     tc.raw_output.as_ref(),
                 );
+                let file_path = extract_tool_file_path(
+                    badge,
+                    &tc.title,
+                    &tc.content,
+                    &tc.locations,
+                    tc.raw_input.as_ref(),
+                    tc.raw_output.as_ref(),
+                );
                 if !tool_id.is_empty()
                     && self.apply_duplicate_tool_call_update(
                         &tool_id,
                         status,
                         &resolved_title,
+                        file_path.as_deref(),
                         &detail,
                         &tool_diffs,
                         &mut ops,
@@ -1741,6 +1757,7 @@ impl ChatSessionModel {
                         badge,
                         status,
                         title: resolved_title.into_boxed_str(),
+                        file_path: file_path.map(String::into_boxed_str),
                         detail,
                         diffs: tool_diffs,
                         body_blob: None,
@@ -2002,6 +2019,7 @@ impl ChatSessionModel {
                 badge: ToolBadge::Compact,
                 status: next_status,
                 title: next_title.into(),
+                file_path: None,
                 detail,
                 diffs: Vec::new(),
                 body_blob: None,
@@ -2052,6 +2070,7 @@ impl ChatSessionModel {
                 badge: ToolBadge::Compact,
                 status: ToolStatus::InProgress,
                 title: "Compacting context…".into(),
+                file_path: None,
                 detail,
                 diffs: Vec::new(),
                 body_blob: None,

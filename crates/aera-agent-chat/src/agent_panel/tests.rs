@@ -2719,6 +2719,7 @@ fn offloaded_collapsed_tool_loads_lazily_on_expand_and_evicts_on_collapse(cx: &m
                         badge: crate::ToolBadge::Run,
                         status: crate::ToolStatus::Completed,
                         title: "Run tests".into(),
+                        file_path: None,
                         detail: "lazy_payload_body_content".to_string(),
                         diffs: Vec::new(),
                         body_blob: None,
@@ -2804,6 +2805,7 @@ fn restore_tool_diffs_keeps_offloaded_state_when_replayed_tool_has_detail() {
         badge: crate::ToolBadge::Edit,
         status: crate::ToolStatus::Completed,
         title: "Edit src/lib.rs".into(),
+        file_path: None,
         detail: "Edited src/lib.rs".to_string(),
         diffs: vec![crate::ToolDiff::new(
             "src/lib.rs",
@@ -2831,6 +2833,7 @@ fn restore_tool_diffs_keeps_offloaded_state_when_replayed_tool_has_detail() {
             badge: crate::ToolBadge::Edit,
             status: crate::ToolStatus::Completed,
             title: "Edit src/lib.rs".into(),
+            file_path: None,
             detail: "Edited src/lib.rs".to_string(),
             diffs: Vec::new(),
             body_blob: None,
@@ -2880,6 +2883,7 @@ fn stale_in_flight_tool_blob_load_does_not_overwrite_updated_tool(cx: &mut TestA
                     badge: crate::ToolBadge::Run,
                     status: crate::ToolStatus::Completed,
                     title: "Run cmd".into(),
+                    file_path: None,
                     detail: String::new(),
                     diffs: Vec::new(),
                     body_blob: Some("old_hash".to_string()),
@@ -2938,6 +2942,7 @@ fn prepare_completed_tools_skips_already_hashed_tools() {
             badge: crate::ToolBadge::Run,
             status: crate::ToolStatus::Completed,
             title: "Run tests".into(),
+            file_path: None,
             detail: "ok".to_string(),
             diffs: Vec::new(),
             body_blob: None,
@@ -3080,27 +3085,27 @@ fn cmd_n_cycles_through_open_sessions_and_wraps(cx: &mut TestAppContext) {
         (id1, id2, id3)
     });
 
-    cx.simulate_keystrokes("secondary-n");
+    cx.simulate_keystrokes("secondary-.");
     cx.run_until_parked();
     assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id2));
 
-    cx.simulate_keystrokes("secondary-n");
+    cx.simulate_keystrokes("secondary-.");
     cx.run_until_parked();
     assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id3));
 
-    cx.simulate_keystrokes("secondary-n");
+    cx.simulate_keystrokes("secondary-.");
     cx.run_until_parked();
     assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id1));
 
-    cx.simulate_keystrokes("secondary-shift-n");
+    cx.simulate_keystrokes("secondary-shift-.");
     cx.run_until_parked();
     assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id3));
 
-    cx.simulate_keystrokes("secondary-shift-n");
+    cx.simulate_keystrokes("secondary->");
     cx.run_until_parked();
     assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id2));
 
-    cx.simulate_keystrokes("secondary-shift-n");
+    cx.simulate_keystrokes("secondary-shift-.");
     cx.run_until_parked();
     assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id1));
 
@@ -3115,7 +3120,7 @@ fn cmd_n_cycles_through_open_sessions_and_wraps(cx: &mut TestAppContext) {
         );
     });
 
-    // When the panel is on the empty picker view and focused, secondary-n opens the first session.
+    // When the panel is on the empty picker view and focused, secondary-. opens the first session.
     cx.update(|window, cx| {
         panel.update(cx, |p, cx| {
             p.active_session = None;
@@ -3125,7 +3130,7 @@ fn cmd_n_cycles_through_open_sessions_and_wraps(cx: &mut TestAppContext) {
         });
         window.draw(cx).clear(cx);
     });
-    cx.simulate_keystrokes("secondary-n");
+    cx.simulate_keystrokes("secondary-.");
     cx.run_until_parked();
     assert_eq!(panel.read_with(cx, |p, _| p.active_session_id()), Some(id1));
 }
@@ -3602,6 +3607,499 @@ fn split_panels_subagent_navigation_is_scoped_to_source_view(cx: &mut TestAppCon
         });
         assert_eq!(panel_sub.read(cx).active_subagent_id(), None);
     });
+}
+
+#[gpui::test]
+fn sessions_popover_occludes_underlying_chat_tool_row_hover(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, point, px};
+
+    cx.update(crate::init);
+
+    let store = cx.new(AgentSessionStore::new);
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+
+    let chat = window.update(|window, cx| {
+        panel.update(cx, |p, cx| p.launch_mock_agent(window, cx));
+        let id = panel.read(cx).active_session_id().expect("active session");
+        let chat = store.read(cx).get(id).expect("session").chat.clone();
+        chat.update(cx, |v, _| {
+            v.model.items = vec![
+                crate::ChatBlockItem::tool_call(
+                    301,
+                    1,
+                    crate::ToolCallBlock {
+                        tool_id: "sess-pop-hover".into(),
+                        badge: crate::ToolBadge::Read,
+                        status: crate::ToolStatus::Completed,
+                        title: "lib.rs".into(),
+                        file_path: Some("/abs/lib.rs".into()),
+                        detail: "pub fn ok() {}".to_string(),
+                        diffs: Vec::new(),
+                        body_blob: None,
+                        content_revision: 0,
+                    },
+                )
+                .with_turn_bounds(true, true),
+            ];
+            v.apply_ops(vec![crate::model::ListOp::Reset(v.model.items.len())]);
+        });
+        window.activate_window();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        chat
+    });
+
+    let (tool_pt, backdrop_pt) = window.update(|_, cx| {
+        let b = chat.read(cx).row_bounds(0).expect("tool row bounds");
+        (
+            point(b.origin.x + px(120.), b.center().y),
+            point(b.right() - px(24.), b.center().y),
+        )
+    });
+
+    window.simulate_mouse_move(tool_pt, None, Modifiers::default());
+    window.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(chat.read(cx).render_cache.hovered_tool_row.get(), Some(301));
+    });
+
+    // Open sessions popover anchored over the top-left of the chat panel.
+    window.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.toggle_sessions_popover(point(px(12.), px(12.)), cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    for pt in [tool_pt, backdrop_pt] {
+        window.simulate_mouse_move(pt, None, Modifiers::default());
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = chat.read(cx);
+            assert!(!v.list_state.is_viewport_hovered(window));
+            assert_eq!(v.render_cache.hovered_tool_row.get(), None);
+        });
+    }
+}
+
+#[gpui::test]
+fn queued_prompt_survives_quota_error_and_agent_restart(cx: &mut TestAppContext) {
+    use crate::acp_client::{AcpCommand, AcpEvent, AcpLaunchConfig, RemoteAcpConnector};
+    use crate::acp_registry::InstalledAgent;
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+    use futures::future::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PendingConnector;
+    impl RemoteAcpConnector for PendingConnector {
+        fn spawn_remote_connection(
+            &self,
+            _config: AcpLaunchConfig,
+            _cmd_rx: async_channel::Receiver<AcpCommand>,
+            _event_tx: async_channel::Sender<AcpEvent>,
+        ) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    cx.update(crate::init);
+
+    let saved_store: Arc<Mutex<Vec<SavedAgentSession>>> = Arc::new(Mutex::new(Vec::new()));
+    let save_calls = Arc::new(AtomicUsize::new(0));
+    let test_agent = InstalledAgent {
+        id: "test-acp".to_string(),
+        name: "Test ACP".to_string(),
+        version: "1.0.0".to_string(),
+        description: String::new(),
+        provider: String::new(),
+        command: "/nonexistent-acp-bin".to_string(),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        is_npx: false,
+        profile: None,
+    };
+
+    let store = cx.new(|cx| {
+        let mut s = AgentSessionStore::new(cx);
+        s.push_installed_agent_for_test(test_agent.clone());
+        s.set_remote_connector(Some(Arc::new(PendingConnector)));
+        let for_load = Arc::clone(&saved_store);
+        let for_load_items = Arc::clone(&saved_store);
+        let for_save = Arc::clone(&saved_store);
+        let for_delete = Arc::clone(&saved_store);
+        let save_counter = Arc::clone(&save_calls);
+        s.set_session_persistence(
+            SessionPersistenceCallbacks {
+                load: Arc::new(move |_| for_load.lock().expect("load").clone()),
+                load_items: Arc::new(move |id| {
+                    for_load_items
+                        .lock()
+                        .expect("load_items")
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.items_json.clone())
+                }),
+                load_tool_blob: Arc::new(|_| None),
+                search_snippets: Arc::new(|_, _| Vec::new()),
+                save: Arc::new(move |payload| {
+                    save_counter.fetch_add(1, Ordering::Relaxed);
+                    let record = payload.into_saved_session();
+                    let mut guard = for_save.lock().expect("save");
+                    guard.retain(|x| x.id != record.id);
+                    guard.insert(0, record);
+                }),
+                rename: Arc::new(|_, _| {}),
+                delete: Arc::new(move |id| {
+                    for_delete.lock().expect("delete").retain(|x| x.id != id);
+                }),
+            },
+            cx,
+        );
+        s
+    });
+    let (panel, mut window) = cx.add_window_view(|_, cx| AgentPanel::new(store.clone(), cx));
+    let window = &mut window;
+
+    let png_bytes: Vec<u8> = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([20, 120, 220, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode png");
+        buf
+    };
+
+    // Scenario A: Quota error -> Close Session -> Reopen -> Replay + Connected -> Manual Send.
+    let (cmd_tx1, cmd_rx1) = async_channel::unbounded();
+    let (session_id, zoomed_val, expected_queued_value) = window.update(|window, cx| {
+        let id = store.update(cx, |s, cx| {
+            s.launch_acp_agent(&test_agent, std::path::PathBuf::from("/tmp"), window, cx)
+        });
+        let chat = store.read(cx).get(id).expect("sess").chat.clone();
+        let (zoom, queued_val) = chat.update(cx, |v, cx| {
+            v.acp.tasks.clear();
+            v.acp.cmd_tx = Some(cmd_tx1);
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("quota-sess-1"),
+                    agent_name: Some("Test ACP".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+            v.input_state
+                .update(cx, |input, cx| input.set_value("finish refactor", cx));
+            v.submit_input(cx);
+            assert!(v.model.is_streaming);
+
+            let zoom = v.input_state.update(cx, |input, cx| {
+                input.insert_text_at_cursor("queued ", cx);
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::PNG,
+                    window,
+                    cx,
+                );
+                input.insert_text_at_cursor(" after quota", cx);
+                let img_id = input.images()[0].id;
+                input.zoom_image_by(img_id, 1.5, 0.0, cx);
+                input.image_zoom(img_id)
+            });
+            v.submit_input(cx);
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+            let queued_val = v.queue.queued_prompts[0].input.read(cx).value().to_string();
+            (zoom, queued_val)
+        });
+        (id, zoom, queued_val)
+    });
+    assert!(matches!(cmd_rx1.try_recv(), Ok(AcpCommand::SendPrompt(_))));
+
+    window.run_until_parked_with_frame();
+    window.update(|_, cx| {
+        assert_eq!(
+            store
+                .read(cx)
+                .get(session_id)
+                .and_then(|s| s.persistent_id.as_deref()),
+            Some("quota-sess-1")
+        );
+        let chat = store.read(cx).get(session_id).expect("sess").chat.clone();
+        chat.update(cx, |v, cx| {
+            v.handle_acp_event(AcpEvent::Error("Quota exceeded".to_string()), cx);
+            v.handle_acp_event(AcpEvent::Disconnected, cx);
+            assert!(!v.model.is_streaming);
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+        });
+        store.update(cx, |s, cx| s.close_session(session_id, cx));
+    });
+
+    let saves_after_close = save_calls.load(Ordering::Relaxed);
+    let (cmd_tx2, cmd_rx2) = async_channel::unbounded();
+    window.update(|window, cx| {
+        let saved = saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .find(|s| s.id == "quota-sess-1")
+            .cloned()
+            .expect("saved session after close");
+        let restored_id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored")
+            .chat
+            .clone();
+        chat.update(cx, |v, cx| {
+            v.acp.tasks.clear();
+            v.acp.cmd_tx = Some(cmd_tx2);
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+            let q_input = v.queue.queued_prompts[0].input.read(cx);
+            assert_eq!(q_input.value(), expected_queued_value.as_str());
+            assert_eq!(q_input.images().len(), 1);
+            assert_eq!(q_input.images()[0].bytes.as_ref(), png_bytes.as_slice());
+            assert!((q_input.images()[0].zoom - zoomed_val).abs() < 0.01);
+
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("quota-sess-1"),
+                    SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("finish refactor"),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    SessionId::new("quota-sess-1"),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new("Working..."),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("quota-sess-1"),
+                    agent_name: Some("Test ACP".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+            assert_eq!(
+                v.queue.queued_prompts.len(),
+                1,
+                "restored queued prompt must stay paused after connect"
+            );
+        });
+        assert!(
+            cmd_rx2.try_recv().is_err(),
+            "restored queued prompt must not auto-dispatch on reconnect"
+        );
+        // Open the restored session in the panel and verify `queued-send-0` is rendered.
+        panel.update(cx, |p, cx| p.open_session(restored_id, window, cx));
+        window.draw(cx).clear(cx);
+        assert!(
+            window.debug_bounds("queued-send-0").is_some(),
+            "queued-send-0 must be rendered on restored paused prompt"
+        );
+        store.update(cx, |s, cx| s.close_session(restored_id, cx));
+    });
+    assert_eq!(
+        save_calls.load(Ordering::Relaxed),
+        saves_after_close,
+        "closing a restored session without edits must not re-save"
+    );
+
+    // Reopen, edit queued prompt on the same line (without height change), flush observer,
+    // close, and reopen to verify the edit persisted.
+    let (cmd_tx3, _cmd_rx3) = async_channel::unbounded();
+    let edited_restored_id = window.update(|window, cx| {
+        let saved = saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .find(|s| s.id == "quota-sess-1")
+            .cloned()
+            .expect("saved session");
+        let restored_id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored")
+            .chat
+            .clone();
+        let q_ent = chat.update(cx, |v, cx| {
+            v.acp.tasks.clear();
+            v.acp.cmd_tx = Some(cmd_tx3);
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("quota-sess-1"),
+                    agent_name: Some("Test ACP".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+            v.queue.queued_prompts[0].input.clone()
+        });
+        q_ent.update(cx, |inp, cx| {
+            inp.set_value("edited queued msg", cx);
+        });
+        restored_id
+    });
+    window.run_until_parked_with_frame();
+    window.update(|_, cx| {
+        store.update(cx, |s, cx| s.close_session(edited_restored_id, cx));
+    });
+
+    // Verify edited text persisted, send it manually, finish turn, close & reopen -> stays empty.
+    let (cmd_tx4, cmd_rx4) = async_channel::unbounded();
+    window.update(|window, cx| {
+        let saved = saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .find(|s| s.id == "quota-sess-1")
+            .cloned()
+            .expect("saved session");
+        let restored_id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored")
+            .chat
+            .clone();
+        chat.update(cx, |v, cx| {
+            v.acp.tasks.clear();
+            v.acp.cmd_tx = Some(cmd_tx4);
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("quota-sess-1"),
+                    agent_name: Some("Test ACP".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+            assert_eq!(v.queue.queued_prompts.len(), 1);
+            assert_eq!(
+                v.queue.queued_prompts[0].input.read(cx).value(),
+                "edited queued msg"
+            );
+            let qid = v.queue.queued_prompts[0].id;
+            v.send_queued_prompt_now(qid, cx);
+            assert!(v.queue.queued_prompts.is_empty());
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        store.update(cx, |s, cx| s.close_session(restored_id, cx));
+    });
+    match cmd_rx4.try_recv().expect("manual send dispatches prompt") {
+        AcpCommand::SendPrompt(blocks) => {
+            assert!(matches!(
+                blocks.first(),
+                Some(ContentBlock::Text(t)) if t.text == "edited queued msg"
+            ));
+        }
+        other => panic!("expected SendPrompt, got {other:?}"),
+    }
+
+    // Reopen after send -> queued_prompts stays empty (no ghost resurrection).
+    window.update(|window, cx| {
+        let saved = saved_store
+            .lock()
+            .expect("saved")
+            .iter()
+            .find(|s| s.id == "quota-sess-1")
+            .cloned()
+            .expect("saved session");
+        let restored_id = store.update(cx, |s, cx| s.restore_saved_session(&saved, window, cx));
+        let chat = store
+            .read(cx)
+            .get(restored_id)
+            .expect("restored")
+            .chat
+            .clone();
+        chat.update(cx, |v, _| {
+            v.acp.tasks.clear();
+            assert!(v.queue.queued_prompts.is_empty());
+        });
+        store.update(cx, |s, cx| s.close_session(restored_id, cx));
+    });
+
+    // Scenario B: `kill_remote_session` persists dirty queued prompt before shutdown.
+    let remote_saved = SavedAgentSession {
+        id: "rsess-queue-kill".to_string(),
+        agent_id: "test-acp".to_string(),
+        agent_name: "Test ACP".to_string(),
+        profile: "Default".to_string(),
+        cwd: "remote://agy/root/repo".to_string(),
+        title: "Remote task".to_string(),
+        message_count: 1,
+        prompt_count: 1,
+        items_json: "[]".to_string(),
+        created_at: 10,
+        updated_at: 20,
+        remote_host_id: Some("agy".to_string()),
+        last_seq: 1,
+        role_id: None,
+        role_name: None,
+        custom_title: None,
+        subagents: Vec::new(),
+    };
+    window.update(|window, cx| {
+        let id = store.update(cx, |s, cx| {
+            s.restore_saved_session(&remote_saved, window, cx)
+        });
+        let chat = store.read(cx).get(id).expect("remote").chat.clone();
+        let (r_tx, _r_rx) = async_channel::unbounded();
+        chat.update(cx, |v, cx| {
+            v.acp.tasks.clear();
+            v.acp.cmd_tx = Some(r_tx);
+            v.handle_acp_event(
+                AcpEvent::Connected {
+                    session_id: SessionId::new("rsess-queue-kill"),
+                    agent_name: Some("Test ACP".to_string()),
+                    config_options: Vec::new(),
+                    supports_embedded_context: false,
+                },
+                cx,
+            );
+            v.enqueue_parts(
+                vec![crate::text_input::PromptPart::Text(
+                    "survive remote kill".to_string(),
+                )],
+                cx,
+            );
+        });
+    });
+    window.run_until_parked_with_frame();
+    window.update(|_, cx| {
+        store.update(cx, |s, cx| {
+            s.kill_remote_session("agy", "rsess-queue-kill", cx);
+        });
+    });
+    let persisted_remote = saved_store
+        .lock()
+        .expect("saved")
+        .iter()
+        .find(|s| s.id == "rsess-queue-kill")
+        .cloned()
+        .expect("remote session must be persisted before kill_remote_session shutdown");
+    let parsed_remote = crate::model::PersistedChatSession::from_json(&persisted_remote.items_json)
+        .expect("parse remote json");
+    assert_eq!(parsed_remote.queued_prompts.len(), 1);
+    assert_eq!(parsed_remote.queued_prompts[0].text, "survive remote kill");
 }
 
 #[gpui::test]

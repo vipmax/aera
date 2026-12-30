@@ -4,7 +4,7 @@ mod element;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -27,16 +27,20 @@ use aera_ui::text_input::{
     normalize_line_endings, resume_caret_blink, sync_caret_blink,
 };
 use gpui::{
-    Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Entity,
-    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable, Image, ImageFormat,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, UTF16Selection, Window, actions, anchored, deferred, div,
-    point, prelude::FluentBuilder as _, px, rgb, size,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context,
+    CursorStyle, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, UTF16Selection, Window, actions, anchored,
+    deferred, div, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 use smallvec::SmallVec;
 
 use self::element::{AttachmentSegmentLayout, Segment, TextSegmentElement};
+use crate::chat_view::{
+    PromptFileActionRequested, context_menu_card, context_menu_divider, context_menu_row,
+    is_markdown_file_path, open_label_for_path, reveal_in_file_manager_label,
+};
 use crate::image_viewer::ImageViewerItem;
 use crate::inline_file::{
     InlineFile, disambiguated_file_labels, display_name_for_path, render_file_pill,
@@ -51,6 +55,7 @@ use crate::inline_image::{
     normalize_inline_image, persisted_inline_zoom, render_inline_image_zoom_pill,
     sanitized_inline_zoom, step_inline_zoom,
 };
+use crate::inline_video::{InlineVideoEvent, InlineVideoView, is_inline_video_candidate};
 use crate::model::{
     PersistedComposerDraft, PersistedDraftFile, PersistedDraftImage, PersistedImage, decode_base64,
 };
@@ -120,11 +125,43 @@ pub fn bind_keys(cx: &mut App) {
     )]);
 }
 
+#[derive(Clone, Debug)]
+enum PromptAttachmentMenuTarget {
+    File {
+        file_id: u64,
+        path: String,
+        is_dir: bool,
+        zoom: f32,
+        byte_offset: usize,
+        attachment_ix: usize,
+    },
+    Image {
+        img_id: u64,
+        image: Arc<Image>,
+        zoom: f32,
+        byte_offset: usize,
+        attachment_ix: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PromptAttachmentMenuState {
+    target: PromptAttachmentMenuTarget,
+    anchor: Point<Pixels>,
+}
+
+#[derive(Default)]
+struct PromptInlineVideoState {
+    views: HashMap<u64, (PathBuf, Entity<InlineVideoView>, gpui::Subscription)>,
+    failed: HashSet<u64>,
+}
+
 pub struct PromptInput {
     pub(super) focus_handle: FocusHandle,
     pub(super) core: TextEditCore<Vec<InlineAttachment>>,
     attachments: Vec<InlineAttachment>,
     image_cache: Rc<RefCell<BoundedInlineImageCache>>,
+    inline_videos: Option<Box<PromptInlineVideoState>>,
     pub(super) segment_layouts: Vec<TextSegmentLayout>,
     attachment_layouts: Vec<AttachmentSegmentLayout>,
     segment_caches: Vec<TextSegmentLayoutCache>,
@@ -141,6 +178,7 @@ pub struct PromptInput {
     /// `NaN` represents `None`.
     top_padding: f32,
     context_menu: Option<Point<Pixels>>,
+    attachment_menu: Option<PromptAttachmentMenuState>,
     compact: bool,
 }
 
@@ -156,6 +194,7 @@ impl std::fmt::Debug for PromptInput {
 
 impl EventEmitter<SubmitPrompt> for PromptInput {}
 impl EventEmitter<OpenImageRequested> for PromptInput {}
+impl EventEmitter<PromptFileActionRequested> for PromptInput {}
 
 impl Focusable for PromptInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -167,6 +206,7 @@ impl PromptInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this: &mut Self, cx| {
             this.image_cache.borrow_mut().clear(Some(cx));
+            this.inline_videos = None;
         })
         .detach();
         Self {
@@ -174,6 +214,7 @@ impl PromptInput {
             core: TextEditCore::new(placeholder),
             attachments: Vec::new(),
             image_cache: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
+            inline_videos: None,
             segment_layouts: Vec::new(),
             attachment_layouts: Vec::new(),
             segment_caches: Vec::new(),
@@ -187,6 +228,7 @@ impl PromptInput {
             inline_line_height: f32::NAN,
             top_padding: f32::NAN,
             context_menu: None,
+            attachment_menu: None,
             compact: false,
         }
     }
@@ -355,6 +397,7 @@ impl PromptInput {
                         name: file.name.to_string(),
                         is_dir: file.is_dir,
                         marker_index: Some(marker_ix),
+                        zoom: persisted_inline_zoom(file.zoom),
                     });
                 }
             }
@@ -433,6 +476,7 @@ impl PromptInput {
                 path,
                 name,
                 is_dir: f.is_dir,
+                zoom: f.zoom.map_or(1.0, sanitized_inline_zoom),
             };
             if let Some(m_ix) = f.marker_index {
                 files_by_marker.insert(m_ix, inline_file);
@@ -526,6 +570,11 @@ impl PromptInput {
         self.context_menu
     }
 
+    #[cfg(test)]
+    pub(crate) fn attachment_layouts_for_test(&self) -> Vec<Bounds<Pixels>> {
+        self.attachment_layouts.iter().map(|l| l.bounds).collect()
+    }
+
     #[inline]
     fn close_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.context_menu.take().is_some() {
@@ -593,6 +642,76 @@ impl PromptInput {
             }
         }
         let removed_timer = self.zoom_pill.clear_for(image_id);
+        if removed_zoom || removed_timer {
+            if removed_zoom {
+                self.zoom_revision = self.zoom_revision.wrapping_add(1);
+                self.layout_revision = self.layout_revision.wrapping_add(1);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn zoom_file_by(
+        &mut self,
+        file_id: u64,
+        factor: f32,
+        snap_threshold: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self
+            .attachments
+            .iter()
+            .position(|att| att.as_file().is_some_and(|f| f.id == file_id))
+        else {
+            return;
+        };
+        let avail_w = self.avail_image_width();
+        let (nat_w, nat_h) = self
+            .inline_videos
+            .as_ref()
+            .and_then(|s| s.views.get(&file_id))
+            .map_or(INLINE_IMAGE_FALLBACK_SIZE, |(_, ent, _)| {
+                ent.read(cx).natural_size()
+            });
+        let InlineAttachment::File(file) = &mut self.attachments[ix] else {
+            return;
+        };
+        let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
+        let cur = sanitized_inline_zoom(file.zoom);
+        let next = step_inline_zoom(
+            cur,
+            factor,
+            base_w,
+            base_h,
+            nat_w,
+            nat_h,
+            avail_w,
+            snap_threshold,
+        );
+        if (next - cur).abs() < 0.001 {
+            return;
+        }
+        file.zoom = sanitized_inline_zoom(next);
+        self.zoom_revision = self.zoom_revision.wrapping_add(1);
+        self.layout_revision = self.layout_revision.wrapping_add(1);
+        self.zoom_pill.flash(file_id, cx, |i| &mut i.zoom_pill);
+        cx.notify();
+    }
+
+    pub fn reset_file_zoom(&mut self, file_id: u64, cx: &mut Context<Self>) {
+        let mut removed_zoom = false;
+        if let Some(InlineAttachment::File(file)) = self
+            .attachments
+            .iter_mut()
+            .find(|att| att.as_file().is_some_and(|f| f.id == file_id))
+        {
+            let cur = sanitized_inline_zoom(file.zoom);
+            if (cur - 1.0).abs() >= 0.005 || !file.zoom.is_finite() {
+                file.zoom = 1.0;
+                removed_zoom = true;
+            }
+        }
+        let removed_timer = self.zoom_pill.clear_for(file_id);
         if removed_zoom || removed_timer {
             if removed_zoom {
                 self.zoom_revision = self.zoom_revision.wrapping_add(1);
@@ -1045,11 +1164,10 @@ impl PromptInput {
     }
 
     /// Attaches raster images from `paths` (ignoring non-images).
-    #[allow(clippy::unused_self)]
     pub fn insert_image_paths(
         &mut self,
         paths: &ExternalPaths,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let specs: Vec<(PathBuf, &'static str, ImageFormat)> = paths
@@ -1062,6 +1180,9 @@ impl PromptInput {
         if specs.is_empty() {
             return;
         }
+        self.mark_user_input();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let normalized = cx
                 .background_executor()
@@ -1116,7 +1237,7 @@ impl PromptInput {
         &mut self,
         paths: Vec<PathBuf>,
         fallback_text: Option<String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         enum ResolvedPath {
@@ -1130,6 +1251,9 @@ impl PromptInput {
             }
             return;
         }
+        self.mark_user_input();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let resolved = cx
                 .background_executor()
@@ -1196,6 +1320,8 @@ impl PromptInput {
             return;
         }
         self.insert_file(&entry.full_path, Some(entry.name.clone()), entry.is_dir, cx);
+        self.mark_user_input();
+        window.focus(&self.focus_handle, cx);
     }
 
     /// Inserts a file or directory pill at the current cursor position.
@@ -1225,6 +1351,7 @@ impl PromptInput {
             path,
             name,
             is_dir,
+            zoom: 1.0,
         };
         self.attachments.insert(
             insert_ix.min(self.attachments.len()),
@@ -1278,6 +1405,16 @@ impl PromptInput {
         cx: &mut Context<Self>,
     ) {
         let _ = window;
+        self.insert_image_bytes_headless(bytes, mime_type, format, cx);
+    }
+
+    pub fn insert_image_bytes_headless(
+        &mut self,
+        bytes: Vec<u8>,
+        mime_type: &str,
+        format: ImageFormat,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(normalized) = normalize_inline_image(bytes, mime_type, format) {
             self.insert_normalized_image(normalized, cx);
         }
@@ -1322,6 +1459,221 @@ impl PromptInput {
         self.context_menu = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
         cx.notify();
+    }
+
+    fn find_file_attachment_by_id(
+        &self,
+        file_id: u64,
+    ) -> Option<(usize, usize, String, bool, f32)> {
+        for seg in self.segments() {
+            if let Segment::File {
+                byte_offset,
+                attachment_ix,
+            } = seg
+                && let Some(InlineAttachment::File(file)) = self.attachments.get(attachment_ix)
+                && file.id == file_id
+            {
+                return Some((
+                    byte_offset,
+                    attachment_ix,
+                    file.path.to_string_lossy().into_owned(),
+                    file.is_dir,
+                    sanitized_inline_zoom(file.zoom),
+                ));
+            }
+        }
+        None
+    }
+
+    fn remove_attachment_by_file_id(&mut self, file_id: u64, cx: &mut Context<Self>) {
+        if let Some((byte_offset, attachment_ix, _, _, _)) =
+            self.find_file_attachment_by_id(file_id)
+        {
+            self.remove_attachment_at(byte_offset, attachment_ix, cx);
+        }
+    }
+
+    fn prune_stale_inline_videos(&mut self) {
+        let Some(state) = self.inline_videos.as_mut() else {
+            return;
+        };
+        if state.views.is_empty() && state.failed.is_empty() {
+            self.inline_videos = None;
+            return;
+        }
+        let active_ids: HashSet<u64> = self
+            .attachments
+            .iter()
+            .filter_map(|att| att.as_file().map(|f| f.id))
+            .collect();
+        state.views.retain(|id, _| active_ids.contains(id));
+        state.failed.retain(|id| active_ids.contains(id));
+        if state.views.is_empty() && state.failed.is_empty() {
+            self.inline_videos = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_inline_video(
+        &mut self,
+        file_id: u64,
+        path: &Path,
+        label: SharedString,
+        tooltip_path: Option<SharedString>,
+        max_width: Option<f32>,
+        zoom: f32,
+        show_zoom_pill: bool,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<InlineVideoView>> {
+        if self
+            .inline_videos
+            .as_ref()
+            .is_some_and(|s| s.failed.contains(&file_id))
+            || !is_inline_video_candidate(path, false, cx)
+        {
+            return None;
+        }
+        if let Some(state) = self.inline_videos.as_mut()
+            && let Some((existing_path, entity, _)) = state.views.get(&file_id)
+            && existing_path.as_path() == path
+        {
+            if entity.read(cx).is_failed() {
+                state.views.remove(&file_id);
+                state.failed.insert(file_id);
+                return None;
+            }
+            let entity = entity.clone();
+            entity.update(cx, |video, cx| {
+                video.sync_host_props(
+                    label,
+                    tooltip_path,
+                    max_width,
+                    zoom,
+                    show_zoom_pill,
+                    selected,
+                    cx,
+                );
+            });
+            return Some(entity);
+        }
+
+        let label_for_init = label.clone();
+        let tooltip_for_init = tooltip_path.clone();
+        let entity = cx.new(|cx| {
+            let mut v = InlineVideoView::new(
+                file_id,
+                path.to_path_buf(),
+                label_for_init,
+                tooltip_for_init,
+                max_width,
+                zoom,
+                true,
+                show_zoom_pill,
+                true,
+                "prompt-video",
+                cx,
+            );
+            if selected {
+                v.sync_host_props(
+                    label,
+                    tooltip_path,
+                    max_width,
+                    zoom,
+                    show_zoom_pill,
+                    true,
+                    cx,
+                );
+            }
+            v
+        });
+        if entity.read(cx).is_failed() {
+            self.inline_videos
+                .get_or_insert_with(Default::default)
+                .failed
+                .insert(file_id);
+            return None;
+        }
+        let sub = cx.subscribe(
+            &entity,
+            move |this, _, ev: &InlineVideoEvent, cx| match ev {
+                InlineVideoEvent::ProbeFinished { playable } => {
+                    if !playable {
+                        let state = this.inline_videos.get_or_insert_with(Default::default);
+                        state.views.remove(&file_id);
+                        state.failed.insert(file_id);
+                    }
+                    this.layout_revision = this.layout_revision.wrapping_add(1);
+                    cx.notify();
+                }
+                InlineVideoEvent::OpenFullscreen { path } => {
+                    this.close_attachment_menu(cx);
+                    cx.emit(PromptFileActionRequested::Open {
+                        path: path.to_string_lossy().into_owned(),
+                    });
+                }
+                InlineVideoEvent::RemoveRequested => {
+                    this.remove_attachment_by_file_id(file_id, cx);
+                }
+                InlineVideoEvent::ContextMenuRequested { anchor } => {
+                    if let Some((byte_offset, attachment_ix, ctx_path, is_dir, zoom)) =
+                        this.find_file_attachment_by_id(file_id)
+                    {
+                        this.context_menu = None;
+                        this.attachment_menu = Some(PromptAttachmentMenuState {
+                            target: PromptAttachmentMenuTarget::File {
+                                file_id,
+                                path: ctx_path,
+                                is_dir,
+                                zoom,
+                                byte_offset,
+                                attachment_ix,
+                            },
+                            anchor: *anchor,
+                        });
+                        cx.notify();
+                    }
+                }
+                InlineVideoEvent::ZoomBy {
+                    factor,
+                    snap_threshold,
+                } => {
+                    this.zoom_file_by(file_id, *factor, *snap_threshold, cx);
+                }
+                InlineVideoEvent::ResetZoom => {
+                    this.reset_file_zoom(file_id, cx);
+                }
+            },
+        );
+        self.inline_videos
+            .get_or_insert_with(Default::default)
+            .views
+            .insert(file_id, (path.to_path_buf(), entity.clone(), sub));
+        Some(entity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_first_inline_video(&self) -> Option<Entity<InlineVideoView>> {
+        self.inline_videos
+            .as_ref()?
+            .views
+            .values()
+            .next()
+            .map(|(_, entity, _)| entity.clone())
+    }
+
+    fn is_rendered_as_file_pill(&self, attachment_ix: usize, cx: &App) -> bool {
+        let Some(InlineAttachment::File(file)) = self.attachments.get(attachment_ix) else {
+            return false;
+        };
+        if self
+            .inline_videos
+            .as_ref()
+            .is_some_and(|s| s.failed.contains(&file.id))
+        {
+            return true;
+        }
+        !is_inline_video_candidate(file.path.as_ref(), file.is_dir, cx)
     }
 
     fn remove_attachment_at(
@@ -2253,6 +2605,226 @@ impl PromptInput {
         cx.notify();
     }
 
+    fn close_attachment_menu(&mut self, cx: &mut Context<Self>) {
+        if self.attachment_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn emit_open_image(&self, img_id: u64, cx: &mut Context<Self>) {
+        let label = SharedString::new_static("Prompt attachment");
+        let mut current_index = None;
+        let items: Arc<[ImageViewerItem]> = self
+            .image_iter()
+            .enumerate()
+            .map(|(ix, img)| {
+                if img.id == img_id {
+                    current_index = Some(ix);
+                }
+                ImageViewerItem {
+                    image: img.gpui_image.clone(),
+                    width: u32::from(img.width),
+                    height: u32::from(img.height),
+                    title: Some(label.clone()),
+                    source_path: None,
+                }
+            })
+            .collect();
+        let Some(current_index) = current_index else {
+            return;
+        };
+        let cur = &items[current_index];
+        cx.emit(OpenImageRequested {
+            image: cur.image.clone(),
+            width: cur.width,
+            height: cur.height,
+            label: Some(label),
+            items,
+            current_index,
+        });
+    }
+
+    fn render_attachment_menu(
+        menu: &PromptAttachmentMenuState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = ChatTheme::global(cx);
+        let mut card = context_menu_card("prompt-attachment-menu", &theme).on_mouse_down_out(
+            cx.listener(|this, _, _, cx| {
+                this.close_attachment_menu(cx);
+            }),
+        );
+
+        match &menu.target {
+            PromptAttachmentMenuTarget::File {
+                file_id,
+                path,
+                is_dir,
+                zoom,
+                byte_offset,
+                attachment_ix,
+            } => {
+                let file_id = *file_id;
+                let path = path.clone();
+                let is_dir = *is_dir;
+                let show_reset_zoom = (sanitized_inline_zoom(*zoom) - 1.0).abs() >= 0.005;
+                let byte_offset = *byte_offset;
+                let attachment_ix = *attachment_ix;
+                let show_open = !is_dir;
+                let show_preview = !is_dir && is_markdown_file_path(&path);
+
+                if show_open {
+                    let open_path = path.clone();
+                    card = card.child(
+                        context_menu_row("prompt-att-open", open_label_for_path(&path), "", &theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_attachment_menu(cx);
+                                cx.emit(PromptFileActionRequested::Open {
+                                    path: open_path.clone(),
+                                });
+                            })),
+                    );
+                }
+                if show_reset_zoom {
+                    card = card.child(
+                        context_menu_row("prompt-att-reset-zoom", "Reset Zoom", "", &theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_attachment_menu(cx);
+                                this.reset_file_zoom(file_id, cx);
+                            })),
+                    );
+                }
+                if show_preview {
+                    let preview_path = path.clone();
+                    card = card.child(
+                        context_menu_row("prompt-att-preview-md", "Preview Markdown", "", &theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_attachment_menu(cx);
+                                cx.emit(PromptFileActionRequested::PreviewMarkdown {
+                                    path: preview_path.clone(),
+                                });
+                            })),
+                    );
+                }
+                if show_open || show_preview {
+                    card = card.child(context_menu_divider(&theme));
+                }
+                if !is_dir {
+                    let sys_path = path.clone();
+                    card = card.child(
+                        context_menu_row(
+                            "prompt-att-open-system",
+                            "Open with Default App",
+                            "",
+                            &theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_attachment_menu(cx);
+                            cx.emit(PromptFileActionRequested::OpenWithSystem {
+                                path: sys_path.clone(),
+                            });
+                        })),
+                    );
+                }
+                let reveal_path = path.clone();
+                card = card
+                    .child(
+                        context_menu_row(
+                            "prompt-att-reveal",
+                            reveal_in_file_manager_label(),
+                            "",
+                            &theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_attachment_menu(cx);
+                            cx.emit(PromptFileActionRequested::RevealInFileManager {
+                                path: reveal_path.clone(),
+                            });
+                        })),
+                    )
+                    .child(context_menu_divider(&theme))
+                    .child(
+                        context_menu_row("prompt-att-copy-path", "Copy Path", "", &theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.write_clipboard(
+                                    gpui::ClipboardKind::Standard,
+                                    ClipboardItem::new_string(path.clone()),
+                                );
+                                this.close_attachment_menu(cx);
+                            }),
+                        ),
+                    )
+                    .child(context_menu_divider(&theme))
+                    .child(
+                        context_menu_row("prompt-att-remove", "Remove", "", &theme)
+                            .text_color(theme.danger)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_attachment_menu(cx);
+                                this.remove_attachment_at(byte_offset, attachment_ix, cx);
+                            })),
+                    );
+            }
+            PromptAttachmentMenuTarget::Image {
+                img_id,
+                image,
+                zoom,
+                byte_offset,
+                attachment_ix,
+            } => {
+                let img_id = *img_id;
+                let copy_image = Arc::clone(image);
+                let byte_offset = *byte_offset;
+                let attachment_ix = *attachment_ix;
+                let show_reset_zoom = (sanitized_inline_zoom(*zoom) - 1.0).abs() >= 0.005;
+
+                card = card
+                    .child(
+                        context_menu_row("prompt-att-open-image", "Open in Viewer", "", &theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_attachment_menu(cx);
+                                this.emit_open_image(img_id, cx);
+                            })),
+                    )
+                    .child(
+                        context_menu_row("prompt-att-copy-image", "Copy Image", "", &theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_clipboard(
+                                    gpui::ClipboardKind::Standard,
+                                    ClipboardItem::new_image(&copy_image),
+                                );
+                                this.close_attachment_menu(cx);
+                            })),
+                    );
+                if show_reset_zoom {
+                    card = card.child(
+                        context_menu_row("prompt-att-reset-zoom", "Reset Zoom", "", &theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_attachment_menu(cx);
+                                this.reset_image_zoom(img_id, cx);
+                            })),
+                    );
+                }
+                card = card.child(context_menu_divider(&theme)).child(
+                    context_menu_row("prompt-att-remove", "Remove", "", &theme)
+                        .text_color(theme.danger)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_attachment_menu(cx);
+                            this.remove_attachment_at(byte_offset, attachment_ix, cx);
+                        })),
+                );
+            }
+        }
+
+        deferred(
+            anchored()
+                .anchor(Anchor::TopLeft)
+                .position(menu.anchor)
+                .snap_to_window_with_margin(px(8.))
+                .child(card),
+        )
+        .into_any_element()
+    }
+
     fn on_right_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2261,6 +2833,7 @@ impl PromptInput {
     ) {
         window.focus(&self.focus_handle, cx);
         cx.stop_propagation();
+        self.attachment_menu = None;
         let idx = self.mouse_position_index(event.position, None);
         let keep_selection = !self.core.selected_range.is_empty()
             && idx >= self.core.selected_range.start
@@ -2733,6 +3306,17 @@ impl Render for PromptInput {
             .gap(px(if has_inline_lh { 0. } else { 6. }))
             .when_some(self.context_menu, |d, anchor| {
                 d.child(self.render_context_menu(anchor, cx))
+            })
+            .when_some(self.attachment_menu.as_ref(), |d, menu| {
+                d.child(Self::render_attachment_menu(menu, cx))
+            })
+            .when(self.attachment_menu.is_some(), |d| {
+                d.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.close_attachment_menu(cx);
+                        cx.stop_propagation();
+                    }
+                }))
             });
 
         let is_empty = self.core.content.is_empty();
@@ -2754,6 +3338,7 @@ impl Render for PromptInput {
         }
 
         let theme = ChatTheme::global(cx);
+        self.prune_stale_inline_videos();
         let segs = self.segments();
         let avail_w = self.avail_image_width();
         let file_label_map: Option<HashMap<u64, SharedString>> =
@@ -2826,8 +3411,12 @@ impl Render for PromptInput {
                         // When the caret sits between two consecutive file pills (without IME
                         // composition), render a narrow inline caret right inside the pill row
                         // so arrowing across pills does not cause them to jump to a new line.
-                        let next_is_file =
-                            matches!(segs.get(seg_idx + 1), Some(Segment::File { .. }));
+                        let next_is_file = match segs.get(seg_idx + 1) {
+                            Some(Segment::File { attachment_ix, .. }) => {
+                                self.is_rendered_as_file_pill(*attachment_ix, cx)
+                            }
+                            _ => false,
+                        };
                         if !pending_file_pills.is_empty()
                             && next_is_file
                             && !has_marked_here
@@ -2880,6 +3469,8 @@ impl Render for PromptInput {
                     if let Some(InlineAttachment::File(file)) = self.attachments.get(attachment_ix)
                     {
                         let file_id = file.id;
+                        let file_path = Arc::clone(&file.path);
+                        let file_zoom = sanitized_inline_zoom(file.zoom);
                         let label = file_label_map
                             .as_ref()
                             .and_then(|map| map.get(&file_id))
@@ -2888,7 +3479,7 @@ impl Render for PromptInput {
                         let icon_name = file.name.clone();
                         let is_dir = file.is_dir;
                         let tooltip_path: SharedString =
-                            file.path.to_string_lossy().into_owned().into();
+                            file_path.to_string_lossy().into_owned().into();
                         let cur_slot = att_slot;
                         att_slot += 1;
                         let pill_start = byte_offset;
@@ -2897,19 +3488,110 @@ impl Render for PromptInput {
                             && self.core.selected_range.start <= pill_start
                             && pill_end <= self.core.selected_range.end;
                         let input_entity = cx.entity();
+                        let pill_tooltip = (self.attachment_menu.is_none()
+                            && self.context_menu.is_none())
+                        .then_some(tooltip_path.clone());
+                        let show_video_zoom_pill = self.zoom_pill.is_visible(file_id);
+
+                        if !is_dir
+                            && let Some(video_entity) = self.ensure_inline_video(
+                                file_id,
+                                file_path.as_ref(),
+                                label.clone(),
+                                pill_tooltip.clone(),
+                                avail_w,
+                                file_zoom,
+                                show_video_zoom_pill,
+                                is_selected,
+                                cx,
+                            )
+                        {
+                            flush_file_pills(&mut pending_file_pills, &mut children);
+                            children.push(
+                                div()
+                                    .id(("prompt-video-wrap", file_id))
+                                    .relative()
+                                    .max_w_full()
+                                    .child(video_entity)
+                                    .child(
+                                        gpui::canvas(
+                                            move |bounds, _window, cx| {
+                                                input_entity.update(cx, |inp, _| {
+                                                    if inp.attachment_layouts.len() <= cur_slot {
+                                                        inp.attachment_layouts.resize(
+                                                            cur_slot + 1,
+                                                            AttachmentSegmentLayout {
+                                                                start: 0,
+                                                                end: 0,
+                                                                bounds: Bounds::default(),
+                                                            },
+                                                        );
+                                                    }
+                                                    inp.attachment_layouts[cur_slot] =
+                                                        AttachmentSegmentLayout {
+                                                            start: pill_start,
+                                                            end: pill_end,
+                                                            bounds,
+                                                        };
+                                                });
+                                            },
+                                            |_, (), _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .into_any_element(),
+                            );
+                            continue;
+                        }
+
                         let rm_handler = cx.listener(move |this, _, _, cx| {
                             this.remove_attachment_at(byte_offset, attachment_ix, cx);
                         });
+                        let ctx_path = tooltip_path.to_string();
+                        let open_handler: Option<crate::inline_file::FilePillClickHandler> =
+                            (!is_dir).then(|| {
+                                let open_path = ctx_path.clone();
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.close_attachment_menu(cx);
+                                    cx.emit(PromptFileActionRequested::Open {
+                                        path: open_path.clone(),
+                                    });
+                                }))
+                                    as crate::inline_file::FilePillClickHandler
+                            });
                         pending_file_pills.push(
                             render_file_pill(
                                 ("prompt-file", file_id),
                                 label,
                                 icon_name.as_ref(),
                                 is_dir,
-                                tooltip_path,
+                                pill_tooltip,
                                 is_selected,
                                 &theme,
+                                open_handler,
                                 Some((("prompt-file-rm", file_id).into(), Box::new(rm_handler))),
+                            )
+                            .debug_selector(|| "prompt-file-pill".to_string())
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    this.attachment_menu = Some(PromptAttachmentMenuState {
+                                        target: PromptAttachmentMenuTarget::File {
+                                            file_id,
+                                            path: ctx_path.clone(),
+                                            is_dir,
+                                            zoom: 1.0,
+                                            byte_offset,
+                                            attachment_ix,
+                                        },
+                                        anchor: ev.position,
+                                    });
+                                    cx.notify();
+                                }),
                             )
                             .relative()
                             .child(
@@ -2980,178 +3662,174 @@ impl Render for PromptInput {
                             && self.core.selected_range.start <= img_start
                             && img_end <= self.core.selected_range.end;
                         let input_entity = cx.entity();
+                        let gpui_image_id = inline_img.gpui_image.id();
+                        let ctx_image = Arc::clone(&inline_img.gpui_image);
                         let image_source = BoundedInlineImageCache::image_source(
                             Rc::clone(&self.image_cache),
                             inline_img.gpui_image.clone(),
                             crate::inline_image::InlineImageQuality::for_inline_zoom(zoom),
                         );
                         children.push(
-                            build_inline_image_container_with_source(image_source, disp_w, disp_h)
-                                .id(("prompt-img", img_id))
-                                .child(
-                                    gpui::canvas(
-                                        move |bounds, _window, cx| {
-                                            input_entity.update(cx, |inp, _| {
-                                                if inp.attachment_layouts.len() <= cur_slot {
-                                                    inp.attachment_layouts.resize(
-                                                        cur_slot + 1,
-                                                        AttachmentSegmentLayout {
-                                                            start: 0,
-                                                            end: 0,
-                                                            bounds: Bounds::default(),
-                                                        },
-                                                    );
-                                                }
-                                                inp.attachment_layouts[cur_slot] =
+                            build_inline_image_container_with_source(
+                                ("prompt-img-el", gpui_image_id),
+                                image_source,
+                                disp_w,
+                                disp_h,
+                            )
+                            .id(("prompt-img", img_id))
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _window, cx| {
+                                        input_entity.update(cx, |inp, _| {
+                                            if inp.attachment_layouts.len() <= cur_slot {
+                                                inp.attachment_layouts.resize(
+                                                    cur_slot + 1,
                                                     AttachmentSegmentLayout {
-                                                        start: img_start,
-                                                        end: img_end,
-                                                        bounds,
-                                                    };
-                                            });
-                                        },
-                                        |_, (), _, _| {},
-                                    )
-                                    .absolute()
-                                    .inset_0(),
+                                                        start: 0,
+                                                        end: 0,
+                                                        bounds: Bounds::default(),
+                                                    },
+                                                );
+                                            }
+                                            inp.attachment_layouts[cur_slot] =
+                                                AttachmentSegmentLayout {
+                                                    start: img_start,
+                                                    end: img_end,
+                                                    bounds,
+                                                };
+                                        });
+                                    },
+                                    |_, (), _, _| {},
                                 )
-                                .when(is_selected, |d| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .bg(theme.selection_bg)
-                                            .border_2()
-                                            .border_color(theme.accent),
-                                    )
-                                })
-                                .on_pinch(cx.listener(move |this, ev: &PinchEvent, _, cx| {
-                                    if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
-                                        cx.stop_propagation();
-                                        this.zoom_image_by(
-                                            img_id,
-                                            factor,
-                                            INLINE_ZOOM_SNAP_GESTURE,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
-                                    if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
-                                        cx.stop_propagation();
-                                        this.zoom_image_by(
-                                            img_id,
-                                            factor,
-                                            INLINE_ZOOM_SNAP_GESTURE,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .when(is_selected, |d| {
+                                d.child(
                                     div()
-                                        .id(("prompt-img-open", img_id))
                                         .absolute()
                                         .inset_0()
-                                        .cursor(CursorStyle::Arrow)
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let label =
-                                                SharedString::new_static("Prompt attachment");
-                                            let mut current_index = None;
-                                            let items: Arc<[ImageViewerItem]> = this
-                                                .image_iter()
-                                                .enumerate()
-                                                .map(|(ix, img)| {
-                                                    if img.id == img_id {
-                                                        current_index = Some(ix);
-                                                    }
-                                                    ImageViewerItem {
-                                                        image: img.gpui_image.clone(),
-                                                        width: u32::from(img.width),
-                                                        height: u32::from(img.height),
-                                                        title: Some(label.clone()),
-                                                    }
-                                                })
-                                                .collect();
-                                            let Some(current_index) = current_index else {
-                                                return;
-                                            };
-                                            let cur = &items[current_index];
-                                            cx.emit(OpenImageRequested {
-                                                image: cur.image.clone(),
-                                                width: cur.width,
-                                                height: cur.height,
-                                                label: Some(label),
-                                                items,
-                                                current_index,
-                                            });
-                                        })),
+                                        .bg(theme.selection_bg)
+                                        .border_2()
+                                        .border_color(theme.accent),
                                 )
-                                .when(disp_w >= 84.0, |d| {
-                                    d.child(render_inline_image_zoom_pill(
-                                        "prompt-img-zoom-pill",
+                            })
+                            .on_pinch(cx.listener(move |this, ev: &PinchEvent, _, cx| {
+                                if let Some(factor) = inline_zoom_factor_from_pinch(ev) {
+                                    cx.stop_propagation();
+                                    this.zoom_image_by(
                                         img_id,
-                                        show_pill,
-                                        zoom,
-                                        can_zoom_out,
-                                        can_zoom_in,
-                                        &theme,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.zoom_image_by(
-                                                img_id,
-                                                1.0 / INLINE_ZOOM_STEP,
-                                                INLINE_ZOOM_SNAP_CLICK,
-                                                cx,
-                                            );
-                                        }),
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.reset_image_zoom(img_id, cx);
-                                        }),
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.zoom_image_by(
-                                                img_id,
-                                                INLINE_ZOOM_STEP,
-                                                INLINE_ZOOM_SNAP_CLICK,
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                                })
-                                .child(
-                                    div()
-                                        .id(("prompt-img-rm", img_id))
-                                        .block_mouse_except_scroll()
-                                        .debug_selector(|| "prompt-img-rm".to_string())
-                                        .absolute()
-                                        .top(px(4.))
-                                        .right(px(4.))
-                                        .w(px(18.))
-                                        .h(px(18.))
-                                        .rounded_full()
-                                        .bg(theme.overlay_scrim)
-                                        .hover(|s| s.bg(theme.danger))
-                                        .cursor(CursorStyle::PointingHand)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(0xFFFFFF))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.remove_attachment_at(
-                                                byte_offset,
-                                                attachment_ix,
-                                                cx,
-                                            );
-                                        }))
-                                        .child("×"),
-                                )
-                                .into_any_element(),
+                                        factor,
+                                        INLINE_ZOOM_SNAP_GESTURE,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                                if let Some(factor) = inline_zoom_factor_from_scroll(ev) {
+                                    cx.stop_propagation();
+                                    this.zoom_image_by(
+                                        img_id,
+                                        factor,
+                                        INLINE_ZOOM_SNAP_GESTURE,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .id(("prompt-img-open", img_id))
+                                    .absolute()
+                                    .inset_0()
+                                    .cursor(CursorStyle::Arrow)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |this, ev: &MouseDownEvent, window, cx| {
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.stop_propagation();
+                                                this.context_menu = None;
+                                                this.attachment_menu =
+                                                    Some(PromptAttachmentMenuState {
+                                                        target: PromptAttachmentMenuTarget::Image {
+                                                            img_id,
+                                                            image: Arc::clone(&ctx_image),
+                                                            zoom,
+                                                            byte_offset,
+                                                            attachment_ix,
+                                                        },
+                                                        anchor: ev.position,
+                                                    });
+                                                cx.notify();
+                                            },
+                                        ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.emit_open_image(img_id, cx);
+                                    })),
+                            )
+                            .when(disp_w >= 84.0, |d| {
+                                d.child(render_inline_image_zoom_pill(
+                                    "prompt-img-zoom-pill",
+                                    img_id,
+                                    show_pill,
+                                    zoom,
+                                    can_zoom_out,
+                                    can_zoom_in,
+                                    &theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.zoom_image_by(
+                                            img_id,
+                                            1.0 / INLINE_ZOOM_STEP,
+                                            INLINE_ZOOM_SNAP_CLICK,
+                                            cx,
+                                        );
+                                    }),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.reset_image_zoom(img_id, cx);
+                                    }),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.zoom_image_by(
+                                            img_id,
+                                            INLINE_ZOOM_STEP,
+                                            INLINE_ZOOM_SNAP_CLICK,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .id(("prompt-img-rm", img_id))
+                                    .block_mouse_except_scroll()
+                                    .debug_selector(|| "prompt-img-rm".to_string())
+                                    .absolute()
+                                    .top(px(4.))
+                                    .right(px(4.))
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .rounded_full()
+                                    .bg(theme.overlay_scrim)
+                                    .hover(|s| s.bg(theme.danger))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_attachment_at(byte_offset, attachment_ix, cx);
+                                    }))
+                                    .child("×"),
+                            )
+                            .into_any_element(),
                         );
                     }
                 }
@@ -3170,7 +3848,6 @@ impl Render for PromptInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::AppContext as _;
     use std::io::Cursor;
 
     fn sample_png_bytes(w: u32, h: u32) -> Vec<u8> {

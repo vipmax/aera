@@ -2821,6 +2821,7 @@ fn restore_tool_diffs_clears_stale_body_blob_when_restoring_loaded_diffs() {
         badge: ToolBadge::Edit,
         status: ToolStatus::Completed,
         title: "Edit a.rs".into(),
+        file_path: None,
         detail: "updated detail from replay".to_string(),
         diffs: Vec::new(),
         body_blob: None,
@@ -2847,6 +2848,7 @@ fn restore_tool_diffs_clears_stale_body_blob_when_restoring_loaded_diffs() {
         badge: ToolBadge::Edit,
         status: ToolStatus::Completed,
         title: "Edit b.rs".into(),
+        file_path: None,
         detail: "replay detail".to_string(),
         diffs: Vec::new(),
         body_blob: None,
@@ -3141,4 +3143,245 @@ fn mock_stream_keywords_emit_compaction_and_notices() {
         .filter(|(_, n)| matches!(n.update, SessionUpdate::Notice(_)))
         .count();
     assert_eq!(notice_count, 3);
+}
+
+#[test]
+fn read_image_tool_extracts_preserves_upgrades_and_persists_file_path() {
+    use agent_client_protocol::v1::schema::{
+        SessionId, ToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+        ToolCallUpdateFields, ToolKind,
+    };
+
+    let sid = SessionId::new("img-read-test");
+    let mut model = ChatSessionModel::default();
+
+    // 1. Extraction from `locations`.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("r-loc", "read_file")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed)
+                .locations(vec![ToolCallLocation::new("/abs/dir/bust_loc.png")])
+                .raw_output(
+                    serde_json::json!({ "output": "Showing binary file of type image/png" }),
+                ),
+        ),
+    ));
+    // 2. Extraction from `raw_input` using capitalized `"Path"`.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("r-path", "read_file")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({ "Path": "/abs/dir/bust_side135.png" })),
+        ),
+    ));
+    // 3. Extraction from nested `arguments.file_path` with `file://` URI.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("r-nested", "read_file")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({
+                    "arguments": {
+                        "file_path": "file:///abs/dir/my%20shot.webp"
+                    }
+                })),
+        ),
+    ));
+    // 4. Plain filename preserved across update without path fields, then upgraded to abs path.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("r-upgrade", "Read bust_up.png")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::InProgress),
+        ),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "r-upgrade",
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .title("bust_up.png"),
+        )),
+    ));
+    // 5. Failed image read: readable_image_path() is Some, openable_image_path() is None.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("r-fail", "read_file")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Failed)
+                .raw_input(serde_json::json!({ "Path": "/abs/dir/missing.png" })),
+        ),
+    ));
+    // 6. Non-image reads (`main.rs`, `icon.svg`) return None.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("r-rs", "read_file")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({ "Path": "/abs/dir/main.rs" })),
+        ),
+    ));
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCall(
+            ToolCall::new("r-svg", "read_file")
+                .kind(ToolKind::Read)
+                .status(ToolCallStatus::Completed)
+                .raw_input(serde_json::json!({ "Path": "/abs/dir/icon.svg" })),
+        ),
+    ));
+
+    // Also verify nested `raw_input` produced the clean basename title and upgrade works.
+    let find_tool = |m: &ChatSessionModel, id: &str| -> ToolCallBlock {
+        m.items
+            .iter()
+            .chain(m.collapsed_groups.values().flatten())
+            .filter_map(ChatBlockItem::as_tool_call)
+            .find(|t| t.tool_id.as_ref() == id)
+            .cloned()
+            .expect("tool present")
+    };
+
+    assert_eq!(
+        find_tool(&model, "r-loc").openable_image_path(),
+        Some("/abs/dir/bust_loc.png")
+    );
+    assert_eq!(
+        find_tool(&model, "r-path").openable_image_path(),
+        Some("/abs/dir/bust_side135.png")
+    );
+    let nested = find_tool(&model, "r-nested");
+    assert_eq!(nested.title.as_ref(), "my shot.webp");
+    assert_eq!(nested.openable_image_path(), Some("/abs/dir/my shot.webp"));
+
+    // Preserve basename before upgrade.
+    assert_eq!(
+        find_tool(&model, "r-upgrade").openable_image_path(),
+        Some("bust_up.png")
+    );
+    // Upgrade basename -> absolute path.
+    model.apply_acp_notification(SessionNotification::new(
+        sid.clone(),
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "r-upgrade",
+            ToolCallUpdateFields::new()
+                .raw_input(serde_json::json!({ "Path": "/abs/dir/bust_up.png" })),
+        )),
+    ));
+    assert_eq!(
+        find_tool(&model, "r-upgrade").openable_image_path(),
+        Some("/abs/dir/bust_up.png")
+    );
+    // Subsequent update without path must NOT downgrade full path back to basename.
+    model.apply_acp_notification(SessionNotification::new(
+        sid,
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "r-upgrade",
+            ToolCallUpdateFields::new().title("bust_up.png"),
+        )),
+    ));
+    assert_eq!(
+        find_tool(&model, "r-upgrade").openable_image_path(),
+        Some("/abs/dir/bust_up.png")
+    );
+
+    let failed = find_tool(&model, "r-fail");
+    assert_eq!(failed.readable_image_path(), Some("/abs/dir/missing.png"));
+    assert_eq!(failed.openable_image_path(), None);
+
+    assert_eq!(find_tool(&model, "r-rs").readable_image_path(), None);
+    assert_eq!(find_tool(&model, "r-svg").readable_image_path(), None);
+
+    // 7. Legacy persisted session with `file_path: None` falls back to `title`.
+    let legacy = ToolCallBlock {
+        tool_id: "r-legacy".into(),
+        badge: ToolBadge::Read,
+        status: ToolStatus::Completed,
+        title: "Read `bust_legacy.heic`".into(),
+        file_path: None,
+        detail: String::new(),
+        diffs: Vec::new(),
+        body_blob: None,
+        content_revision: 0,
+    };
+    assert_eq!(legacy.openable_image_path(), Some("bust_legacy.heic"));
+
+    // 8. Persistence via `to_persisted_session` keeps `file_path` when `body_blob` is offloaded.
+    let prepared = model.prepare_completed_tools_for_persistence(None);
+    assert_ne!(prepared.len(), 0);
+    let persisted = model.to_persisted_session();
+    let json = serde_json::to_string(&persisted).expect("serialize persisted");
+    let reloaded = PersistedChatSession::from_json(&json).expect("deserialize persisted");
+    let reloaded_loc = reloaded
+        .items
+        .iter()
+        .chain(reloaded.collapsed_groups.values().flatten())
+        .filter_map(ChatBlockItem::as_tool_call)
+        .find(|t| t.tool_id.as_ref() == "r-loc")
+        .expect("reloaded r-loc");
+    assert!(reloaded_loc.is_body_offloaded());
+    assert_eq!(
+        reloaded_loc.openable_image_path(),
+        Some("/abs/dir/bust_loc.png")
+    );
+}
+
+#[test]
+fn video_path_helpers_and_tool_call_media_paths() {
+    use std::path::Path;
+
+    assert!(crate::is_video_path(Path::new(
+        "live_debug_option_right_slowmo.mp4"
+    )));
+    assert!(crate::is_video_path(Path::new("/tmp/CLIP.MOV")));
+    assert!(crate::is_video_path(Path::new("demo.webm")));
+    assert!(crate::is_video_path(Path::new("demo.mkv")));
+    assert!(!crate::is_video_path(Path::new("shot.png")));
+    assert!(!crate::is_video_path(Path::new("main.rs")));
+
+    assert!(crate::is_native_macos_video_path(Path::new("clip.mp4")));
+    assert!(crate::is_native_macos_video_path(Path::new("clip.MOV")));
+    assert!(crate::is_native_macos_video_path(Path::new("clip.m4v")));
+    assert!(!crate::is_native_macos_video_path(Path::new("clip.webm")));
+    assert!(!crate::is_native_macos_video_path(Path::new("clip.mkv")));
+
+    let completed_video = ToolCallBlock {
+        tool_id: "v-ok".into(),
+        badge: ToolBadge::Read,
+        status: ToolStatus::Completed,
+        title: "live_debug_option_right_slowmo.mp4".into(),
+        file_path: Some("/abs/dir/live_debug_option_right_slowmo.mp4".into()),
+        detail: "Showing binary file of type video/mp4".to_string(),
+        diffs: Vec::new(),
+        body_blob: None,
+        content_revision: 0,
+    };
+    assert_eq!(completed_video.readable_image_path(), None);
+    assert_eq!(
+        completed_video.readable_media_path(),
+        Some("/abs/dir/live_debug_option_right_slowmo.mp4")
+    );
+    assert_eq!(
+        completed_video.openable_media_path(),
+        Some("/abs/dir/live_debug_option_right_slowmo.mp4")
+    );
+
+    let failed_video = ToolCallBlock {
+        status: ToolStatus::Failed,
+        ..completed_video
+    };
+    assert_eq!(
+        failed_video.readable_media_path(),
+        Some("/abs/dir/live_debug_option_right_slowmo.mp4")
+    );
+    assert_eq!(failed_video.openable_media_path(), None);
 }

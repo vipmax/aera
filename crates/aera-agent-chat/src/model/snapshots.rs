@@ -45,6 +45,7 @@ fn clone_item_for_persistence(item: &ChatBlockItem) -> ChatBlockItem {
                 badge: tool.badge,
                 status: tool.status,
                 title: tool.title.clone(),
+                file_path: tool.file_path.clone(),
                 detail: String::new(),
                 diffs: stripped_diffs,
                 body_blob: tool.body_blob.clone(),
@@ -96,6 +97,13 @@ fn clone_item_for_persistence(item: &ChatBlockItem) -> ChatBlockItem {
     }
 }
 
+pub(crate) struct RestoredSessionParts {
+    pub(crate) list_op: ListOp,
+    pub(crate) composer_draft: Option<super::PersistedComposerDraft>,
+    pub(crate) queued_prompts: Vec<super::PersistedComposerDraft>,
+    pub(crate) subagents: Vec<super::PersistedSubagentSession>,
+}
+
 impl ChatSessionModel {
     /// Captures a structured persistence snapshot for background serialization on `aera-db`
     /// without running `serde_json::to_string` synchronously on the UI thread.
@@ -128,6 +136,7 @@ impl ChatSessionModel {
             collapsed_groups,
             active_msg_key,
             composer_draft: None,
+            queued_prompts: Vec::new(),
             subagents: Vec::new(),
         }
     }
@@ -153,19 +162,17 @@ impl ChatSessionModel {
     }
 
     pub fn restore_items(&mut self, json: &str) -> ListOp {
-        self.restore_session(json).0
+        self.restore_session(json).list_op
     }
 
-    pub(crate) fn restore_session(
-        &mut self,
-        json: &str,
-    ) -> (
-        ListOp,
-        Option<super::PersistedComposerDraft>,
-        Vec<super::PersistedSubagentSession>,
-    ) {
+    pub(crate) fn restore_session(&mut self, json: &str) -> RestoredSessionParts {
         let Some(session) = PersistedChatSession::from_json(json) else {
-            return (ListOp::Reset(self.items.len()), None, Vec::new());
+            return RestoredSessionParts {
+                list_op: ListOp::Reset(self.items.len()),
+                composer_draft: None,
+                queued_prompts: Vec::new(),
+                subagents: Vec::new(),
+            };
         };
         self.restore_persisted_session(session)
     }
@@ -173,12 +180,12 @@ impl ChatSessionModel {
     pub(crate) fn restore_persisted_session(
         &mut self,
         mut session: PersistedChatSession,
-    ) -> (
-        ListOp,
-        Option<super::PersistedComposerDraft>,
-        Vec<super::PersistedSubagentSession>,
-    ) {
+    ) -> RestoredSessionParts {
         let composer_draft = session.composer_draft.take().filter(|d| !d.is_empty());
+        let queued_prompts = std::mem::take(&mut session.queued_prompts)
+            .into_iter()
+            .filter(|d| !d.is_empty())
+            .collect();
         let subagents = std::mem::take(&mut session.subagents);
         session.items.retain_mut(|item| {
             if item.is_loading() {
@@ -313,7 +320,12 @@ impl ChatSessionModel {
         self.reset_turn_streaming_state();
         self.rebuild_tool_and_group_indices();
         self.resume_trailing_agent_turn_state(session.active_msg_key);
-        (ListOp::Reset(self.items.len()), composer_draft, subagents)
+        RestoredSessionParts {
+            list_op: ListOp::Reset(self.items.len()),
+            composer_draft,
+            queued_prompts,
+            subagents,
+        }
     }
 
     fn resume_trailing_agent_turn_state(&mut self, persisted_msg_key: Option<String>) {

@@ -2973,3 +2973,708 @@ fn test_chat_view_sends_attached_files_with_acp_embedded_context_negotiation(
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[gpui::test]
+fn test_clicking_video_file_attachment_pills_opens_from_composer_queue_and_sent_messages(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::chat_view::OpenFileRequested;
+
+    cx.update(crate::init);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "aera_video_att_click_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let sub_dir = tmp_dir.join("clips");
+    std::fs::create_dir_all(&sub_dir).expect("create test dirs");
+    let sent_video = tmp_dir.join("sent_demo.mp4");
+    let queued_video = tmp_dir.join("queued_demo.mov");
+    let draft_video = tmp_dir.join("draft_demo.mp4");
+    std::fs::write(&sent_video, b"fake mp4").expect("write sent video");
+    std::fs::write(&queued_video, b"fake mov").expect("write queued video");
+    std::fs::write(&draft_video, b"fake draft mp4").expect("write draft video");
+
+    let opened: Rc<RefCell<Vec<OpenFileRequested>>> = Rc::new(RefCell::new(Vec::new()));
+    let opened_cb = Rc::clone(&opened);
+    cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, ev: &OpenFileRequested, _| {
+            opened_cb.borrow_mut().push(ev.clone());
+        })
+        .detach();
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+
+    // 1. Send a user message with a video attachment + directory attachment (enters streaming).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| {
+                inp.insert_file(sent_video.clone(), None, false, cx);
+                inp.insert_file(sub_dir.clone(), None, true, cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // 2. Queue a follow-up message with a quote + video attachment while streaming so the
+    //    queued card renders its read-only preview (`QueuedPreviewBlock::Files`).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| {
+                inp.set_value("> quoted line\n", cx);
+                inp.insert_file(queued_video.clone(), None, false, cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // 3. Attach a video in the composer draft as well.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| {
+                inp.insert_file(draft_video.clone(), None, false, cx);
+            });
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let left_click = |cx: &mut gpui::VisualTestContext, pt: gpui::Point<gpui::Pixels>| {
+        cx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+
+    // Sent message: clicking video pill opens it; clicking directory pill does not.
+    let sent_video_pt = cx
+        .debug_bounds("chat-file-pill-0")
+        .expect("sent video pill bounds")
+        .center();
+    left_click(cx, sent_video_pt);
+    assert_eq!(
+        *opened.borrow(),
+        vec![OpenFileRequested {
+            path: sent_video.to_string_lossy().into_owned(),
+            line: None,
+        }]
+    );
+
+    let sent_dir_pt = cx
+        .debug_bounds("chat-file-pill-1")
+        .expect("sent dir pill bounds")
+        .center();
+    left_click(cx, sent_dir_pt);
+    assert_eq!(opened.borrow().len(), 1);
+
+    // Queued message preview: clicking video pill opens it without switching to edit mode.
+    let queued_video_pt = cx
+        .debug_bounds("queued-file-pill-0")
+        .expect("queued video pill bounds")
+        .center();
+    left_click(cx, queued_video_pt);
+    assert_eq!(
+        *opened.borrow(),
+        vec![
+            OpenFileRequested {
+                path: sent_video.to_string_lossy().into_owned(),
+                line: None,
+            },
+            OpenFileRequested {
+                path: queued_video.to_string_lossy().into_owned(),
+                line: None,
+            },
+        ]
+    );
+    assert!(
+        cx.update(|window, cx| {
+            let queued_input = &view.read(cx).queue.queued_prompts[0].input;
+            !queued_input.focus_handle(cx).is_focused(window)
+        }),
+        "clicking queued video pill should not focus queued prompt editor"
+    );
+
+    // Composer: clicking video pill body opens it; clicking its `×` button removes without opening.
+    let draft_pill_bounds = cx
+        .debug_bounds("prompt-file-pill")
+        .expect("composer video pill bounds");
+    let draft_pill_body = gpui::point(
+        draft_pill_bounds.origin.x + px(14.),
+        draft_pill_bounds.center().y,
+    );
+    left_click(cx, draft_pill_body);
+    assert_eq!(
+        *opened.borrow(),
+        vec![
+            OpenFileRequested {
+                path: sent_video.to_string_lossy().into_owned(),
+                line: None,
+            },
+            OpenFileRequested {
+                path: queued_video.to_string_lossy().into_owned(),
+                line: None,
+            },
+            OpenFileRequested {
+                path: draft_video.to_string_lossy().into_owned(),
+                line: None,
+            },
+        ]
+    );
+
+    let rm_pt = cx
+        .debug_bounds("prompt-file-rm")
+        .expect("composer video remove button bounds")
+        .center();
+    left_click(cx, rm_pt);
+    assert_eq!(
+        opened.borrow().len(),
+        3,
+        "clicking remove button must not emit OpenFileRequested"
+    );
+    assert!(
+        cx.update(|_, cx| view.read(cx).input_state.read(cx).files().is_empty()),
+        "clicking remove button must remove the video attachment"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[gpui::test]
+fn inline_video_cards_render_play_scrub_expand_and_fallback_when_backend_registered(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use gpui::{AnyElement, IntoElement as _, Styled as _, div, rgb};
+
+    use crate::chat_view::OpenFileRequested;
+    use crate::{
+        InlineVideoBackend, InlineVideoPlayer, InlineVideoPlayerStatus, InlineVideoProbeResult,
+        InlineVideoSnapshot, pause_active_inline_video, set_inline_video_backend,
+    };
+
+    #[derive(Debug)]
+    struct MockVideoPlayer {
+        duration_secs: f64,
+        current_secs: f64,
+        playing: bool,
+        muted: bool,
+    }
+
+    impl InlineVideoPlayer for MockVideoPlayer {
+        fn poll(&mut self) -> InlineVideoSnapshot {
+            if self.playing {
+                self.current_secs = (self.current_secs + 0.25).min(self.duration_secs);
+            }
+            InlineVideoSnapshot {
+                status: InlineVideoPlayerStatus::Ready,
+                current_secs: self.current_secs,
+                duration_secs: self.duration_secs,
+                is_playing: self.playing,
+                frame_updated: true,
+            }
+        }
+
+        fn render_frame(&self) -> Option<AnyElement> {
+            Some(div().size_full().bg(rgb(0x112233)).into_any_element())
+        }
+
+        fn is_playing(&self) -> bool {
+            self.playing
+        }
+
+        fn is_muted(&self) -> bool {
+            self.muted
+        }
+
+        fn play(&mut self) {
+            self.playing = true;
+        }
+
+        fn pause(&mut self) {
+            self.playing = false;
+        }
+
+        fn toggle_muted(&mut self) {
+            self.muted = !self.muted;
+        }
+
+        fn seek_to_seconds(&mut self, seconds: f64, _exact: bool) {
+            self.current_secs = seconds.clamp(0.0, self.duration_secs);
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockVideoBackend {
+        playable_paths: Mutex<Vec<PathBuf>>,
+    }
+
+    impl InlineVideoBackend for MockVideoBackend {
+        fn probe(&self, path: &Path) -> Option<InlineVideoProbeResult> {
+            let ok = self
+                .playable_paths
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|p| p == path);
+            if !ok {
+                return None;
+            }
+            // 4x2 BGRA8 solid frame.
+            let poster_bgra = vec![255u8; 4 * 2 * 4];
+            Some(InlineVideoProbeResult {
+                natural_width: 1920,
+                natural_height: 1080,
+                duration_secs: 12.0,
+                poster_width: 4,
+                poster_height: 2,
+                poster_bgra,
+            })
+        }
+
+        fn open_player(&self, path: &Path, autoplay: bool) -> Option<Box<dyn InlineVideoPlayer>> {
+            let ok = self
+                .playable_paths
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|p| p == path);
+            ok.then(|| {
+                Box::new(MockVideoPlayer {
+                    duration_secs: 12.0,
+                    current_secs: 0.0,
+                    playing: autoplay,
+                    muted: false,
+                }) as Box<dyn InlineVideoPlayer>
+            })
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "aera_inline_video_ui_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create test dir");
+    let sent_mov = tmp_dir.join("sent_clip.mov");
+    let queued_mp4 = tmp_dir.join("queued_clip.mp4");
+    let draft_mov = tmp_dir.join("draft_clip.mov");
+    let corrupt_mov = tmp_dir.join("corrupt.mov");
+    let webm_clip = tmp_dir.join("clip.webm");
+    for p in [&sent_mov, &queued_mp4, &draft_mov, &corrupt_mov, &webm_clip] {
+        std::fs::write(p, b"test-video-bytes").expect("write video stub");
+    }
+
+    let backend = Arc::new(MockVideoBackend {
+        playable_paths: Mutex::new(vec![
+            sent_mov.clone(),
+            queued_mp4.clone(),
+            draft_mov.clone(),
+        ]),
+    });
+
+    cx.update(|cx| {
+        crate::init(cx);
+        set_inline_video_backend(backend, cx);
+    });
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
+
+    let opened: Rc<RefCell<Vec<OpenFileRequested>>> = Rc::new(RefCell::new(Vec::new()));
+    let opened_cb = Rc::clone(&opened);
+    cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, ev: &OpenFileRequested, _| {
+            opened_cb.borrow_mut().push(ev.clone());
+        })
+        .detach();
+        window.activate_window();
+        window.draw(cx).clear(cx);
+    });
+
+    let left_click = |cx: &mut gpui::VisualTestContext, pt: gpui::Point<gpui::Pixels>| {
+        cx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+
+    // 1. Send a playable video message, queue another playable video, and attach a playable video
+    //    in the composer.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| {
+                inp.insert_file(sent_mov.clone(), None, false, cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| {
+                inp.set_value("> queued quote\n", cx);
+                inp.insert_file(queued_mp4.clone(), None, false, cx);
+            });
+            v.submit_input(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| {
+                inp.insert_file(draft_mov.clone(), None, false, cx);
+            });
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    // All three surfaces should render inline video cards with play buttons and scrubbers.
+    assert!(cx.debug_bounds("chat-video").is_some(), "sent video card");
+    assert!(
+        cx.debug_bounds("chat-video-play").is_some(),
+        "sent center play button"
+    );
+    assert!(
+        cx.debug_bounds("chat-video-scrubber").is_some(),
+        "sent timeline scrubber"
+    );
+    assert!(
+        cx.debug_bounds("queued-video").is_some(),
+        "queued video card"
+    );
+    assert!(
+        cx.debug_bounds("prompt-video").is_some(),
+        "composer video card"
+    );
+
+    // Clicking the composer center play button starts playback and hides the center play overlay.
+    let prompt_play_pt = cx
+        .debug_bounds("prompt-video-play")
+        .expect("composer play btn")
+        .center();
+    left_click(cx, prompt_play_pt);
+    assert!(
+        cx.debug_bounds("prompt-video-play").is_none(),
+        "center play button should hide while playing"
+    );
+
+    // Starting playback on the sent video automatically pauses the composer video.
+    let sent_play_pt = cx
+        .debug_bounds("chat-video-play")
+        .expect("sent play btn")
+        .center();
+    left_click(cx, sent_play_pt);
+    assert!(
+        cx.debug_bounds("chat-video-play").is_none(),
+        "sent video should now be playing"
+    );
+    assert!(
+        cx.debug_bounds("prompt-video-play").is_some(),
+        "composer video should have been paused when sent video started"
+    );
+
+    // Global pause helper (used when opening fullscreen viewer) pauses the active inline video.
+    cx.update(|window, cx| {
+        pause_active_inline_video(cx);
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds("chat-video-play").is_some(),
+        "pause_active_inline_video should pause active sent video"
+    );
+
+    // Clicking halfway across the composer timeline scrubber seeks to ~6.0s of the 12.0s clip.
+    let scrubber_bounds = cx
+        .debug_bounds("prompt-video-scrubber")
+        .expect("composer scrubber bounds");
+    let mid_scrubber = gpui::point(
+        scrubber_bounds.origin.x + scrubber_bounds.size.width * 0.5,
+        scrubber_bounds.center().y,
+    );
+    left_click(cx, mid_scrubber);
+    let (cur_secs, dur_secs, is_ready) = cx.update(|_, cx| {
+        let inp = view.read(cx).input_state.read(cx);
+        let video_ent = inp
+            .test_first_inline_video()
+            .expect("composer inline video entity");
+        let v = video_ent.read(cx);
+        (
+            v.test_current_secs(),
+            v.test_duration_secs(),
+            v.test_is_ready(),
+        )
+    });
+    assert!(is_ready, "composer video should be ready");
+    assert!((dur_secs - 12.0).abs() < 1e-3);
+    assert!(
+        (cur_secs - 6.0).abs() < 0.75,
+        "expected seek near 6.0s, got {cur_secs}"
+    );
+
+    // Clicking expand button emits OpenFileRequested for the composer video.
+    let expand_pt = cx
+        .debug_bounds("prompt-video-expand")
+        .expect("composer expand btn")
+        .center();
+    left_click(cx, expand_pt);
+    assert_eq!(
+        *opened.borrow(),
+        vec![OpenFileRequested {
+            path: draft_mov.to_string_lossy().into_owned(),
+            line: None,
+        }]
+    );
+
+    // Zoom pill `+` / `−` / `%` works on both sent chat videos and composer videos.
+    let base_chat_bounds = cx
+        .debug_bounds("chat-video")
+        .expect("sent video base bounds");
+    let chat_zoom_in_pt = cx
+        .debug_bounds("chat-video-zoom-in")
+        .expect("sent video zoom-in btn")
+        .center();
+    left_click(cx, chat_zoom_in_pt);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let zoomed_chat_bounds = cx
+        .debug_bounds("chat-video")
+        .expect("sent video zoomed bounds");
+    assert!(
+        zoomed_chat_bounds.size.width > base_chat_bounds.size.width + px(10.),
+        "sent inline video should grow after clicking zoom-in: {:?} -> {:?}",
+        base_chat_bounds.size,
+        zoomed_chat_bounds.size
+    );
+    let chat_zoom_reset_pt = cx
+        .debug_bounds("chat-video-zoom-reset")
+        .expect("sent video zoom-reset btn")
+        .center();
+    left_click(cx, chat_zoom_reset_pt);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let reset_chat_bounds = cx
+        .debug_bounds("chat-video")
+        .expect("sent video reset bounds");
+    assert!(
+        (f32::from(reset_chat_bounds.size.width) - f32::from(base_chat_bounds.size.width)).abs()
+            < 2.0,
+        "sent inline video should return to base size after reset"
+    );
+
+    // Composer inline video zoom-in grows bounds and updates persisted file zoom.
+    let base_prompt_bounds = cx
+        .debug_bounds("prompt-video")
+        .expect("composer video base bounds");
+    let prompt_zoom_in_pt = cx
+        .debug_bounds("prompt-video-zoom-in")
+        .expect("composer video zoom-in btn")
+        .center();
+    left_click(cx, prompt_zoom_in_pt);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let zoomed_prompt_bounds = cx
+        .debug_bounds("prompt-video")
+        .expect("composer video zoomed bounds");
+    assert!(
+        zoomed_prompt_bounds.size.width > base_prompt_bounds.size.width + px(10.),
+        "composer inline video should grow after zoom-in: {:?} -> {:?}",
+        base_prompt_bounds.size,
+        zoomed_prompt_bounds.size
+    );
+    let saved_zoom = cx.update(|_, cx| {
+        view.read(cx)
+            .input_state
+            .read(cx)
+            .to_persisted_draft()
+            .and_then(|d| d.files.first().and_then(|f| f.zoom))
+    });
+    assert!(
+        saved_zoom.is_some_and(|z| z > 1.1),
+        "composer draft should persist zoomed video scale, got {saved_zoom:?}"
+    );
+
+    // Clicking `×` removes the composer video without emitting another OpenFileRequested.
+    let rm_pt = cx
+        .debug_bounds("prompt-file-rm")
+        .expect("composer video remove btn")
+        .center();
+    left_click(cx, rm_pt);
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(cx.update(|_, cx| view.read(cx).input_state.read(cx).files().is_empty()));
+
+    // Corrupt `.mov` (probe returns None) and `.webm` (non-native macOS) both fall back to pills.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| {
+                inp.insert_file(corrupt_mov.clone(), None, false, cx);
+                inp.insert_file(webm_clip.clone(), None, false, cx);
+            });
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    assert!(
+        cx.debug_bounds("prompt-video").is_none(),
+        "corrupt/non-native videos must fall back to file pills"
+    );
+    assert!(
+        cx.debug_bounds("prompt-file-pill").is_some(),
+        "fallback file pills should be rendered"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[gpui::test]
+fn drop_focuses_prompt_input_with_cursor_after_inserted_attachment(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let (view, mut cx) = cx.add_window_view(ChatView::new);
+    let cx = &mut cx;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "aera_drop_focus_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create test dir");
+    let rs_path = tmp_dir.join("note.rs");
+    let md_path = tmp_dir.join("guide.md");
+    std::fs::write(&rs_path, "fn main() {}\n").expect("write rs");
+    std::fs::write(&md_path, "# guide\n").expect("write md");
+
+    // Start with cursor in the middle of existing text, then move focus away to ChatView.
+    let drop_pos = cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |v, cx| {
+            v.input_state.update(cx, |inp, cx| {
+                inp.set_value("hello world", cx);
+                inp.core.selected_range = 6..6;
+            });
+            let chat_focus = v.focus_handle.clone();
+            window.focus(&chat_focus, cx);
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+        let input_focused = view
+            .read(cx)
+            .input_state
+            .focus_handle(cx)
+            .is_focused(window);
+        assert!(
+            !input_focused,
+            "prompt input should start unfocused before drop"
+        );
+        view.read(cx).input_state.read(cx).segment_layouts[0]
+            .bounds
+            .center()
+    });
+
+    // 1. ExternalPaths drop focuses the input and leaves caret right after the inserted pill.
+    cx.simulate_mouse_move(drop_pos, None, Modifiers::default());
+    cx.simulate_event(FileDropEvent::Entered {
+        position: drop_pos,
+        paths: ExternalPaths(smallvec::smallvec![rs_path.clone()]),
+    });
+    cx.simulate_event(FileDropEvent::Submit { position: drop_pos });
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let input = view.read(cx).input_state.clone();
+        assert!(
+            input.focus_handle(cx).is_focused(window),
+            "ExternalPaths drop should focus prompt input"
+        );
+        let expected_cursor = "hello ".len() + crate::inline_image::INLINE_IMAGE_MARKER.len_utf8();
+        assert_eq!(
+            input.read(cx).core.selected_range,
+            expected_cursor..expected_cursor,
+            "cursor should sit right after the dropped file marker"
+        );
+    });
+    cx.simulate_input("!");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let expected = format!("hello {}!world", crate::inline_image::INLINE_IMAGE_MARKER);
+        assert_eq!(
+            view.read(cx).input_state.read(cx).core.content.as_ref(),
+            expected
+        );
+    });
+
+    // 2. DraggedFileEntry drop from outside focuses input and places caret after the inserted pill.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let chat_focus = v.focus_handle.clone();
+            window.focus(&chat_focus, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert!(
+            !view
+                .read(cx)
+                .input_state
+                .focus_handle(cx)
+                .is_focused(window),
+            "prompt input should be unfocused before DraggedFileEntry drop"
+        );
+        let input = view.read(cx).input_state.clone();
+        input.update(cx, |inp, cx| {
+            inp.insert_dragged_file(
+                &aera_ui::DraggedFileEntry {
+                    full_path: std::sync::Arc::from(md_path.as_path()),
+                    name: "guide.md".into(),
+                    is_dir: false,
+                },
+                window,
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+        assert!(
+            view.read(cx)
+                .input_state
+                .focus_handle(cx)
+                .is_focused(window),
+            "DraggedFileEntry drop should focus prompt input"
+        );
+    });
+    cx.simulate_input("?");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let marker = crate::inline_image::INLINE_IMAGE_MARKER;
+        let expected = format!("hello {marker}!{marker}?world");
+        assert_eq!(
+            view.read(cx).input_state.read(cx).core.content.as_ref(),
+            expected
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

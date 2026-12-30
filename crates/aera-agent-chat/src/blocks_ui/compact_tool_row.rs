@@ -18,11 +18,16 @@ use super::{
     clamp_char_boundary,
 };
 use crate::chat_view::{BoundedBlockCache, CachedToolHeader, CachedToolHeaderKind};
+use crate::model::ToolCallBlock;
 
 const PILL_WIDTH: Pixels = px(68.);
 const PILL_HEIGHT: Pixels = px(19.);
 const PILL_ICON_SIZE: Pixels = px(11.);
+const FILE_ICON_SIZE: f32 = 13.;
+const FILE_ICON_GAP: f32 = 5.;
 const CHEVRON_SIZE: Pixels = px(12.);
+const OPEN_LINK_ICON_SIZE: Pixels = px(11.);
+const OPEN_LINK_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11L11 5"/><path d="M6.2 5H11V9.8"/></svg>"#;
 const REVIEW_CHIP_HEIGHT: Pixels = px(18.);
 const HEADER_PREFIX_LIMIT: usize = 512;
 
@@ -46,6 +51,8 @@ pub(super) enum CompactToolRowKind {
         added_lines: usize,
         deleted_lines: usize,
         hovered_review: bool,
+        has_media_link: bool,
+        link_icon_color: Hsla,
     },
     Thought {
         badge_bg: Hsla,
@@ -240,18 +247,79 @@ impl Element for CompactToolRow {
                 badge_fg,
                 hover_bg,
                 hovered_review,
+                has_media_link,
+                link_icon_color,
                 ..
             } => {
                 self.paint_pill(inner_bounds, badge, badge_bg, badge_fg, window, cx);
 
-                let title_x = inner_bounds.origin.x + pill_width + px(8.);
+                let content_x = inner_bounds.origin.x + pill_width + px(8.);
                 let title_right = if let Some(rb) = prepaint.review_bounds {
                     rb.origin.x - px(8.)
                 } else {
                     inner_bounds.right() - px(2.)
                 };
-                let avail_w = (title_right - title_x).max(px(0.));
-                self.paint_cached_title(title_x, inner_bounds.origin.y, avail_w, window, cx);
+                let file_icon_path = self
+                    .header_cache
+                    .borrow()
+                    .get(self.item_id)
+                    .and_then(|cached| cached.file_icon_path.clone());
+                let title_x = if let Some(icon_path) = file_icon_path {
+                    let file_icon_size = px((FILE_ICON_SIZE * scale)
+                        .min(f32::from(self.row_height) - 4.0)
+                        .max(8.0));
+                    let file_icon_gap = px(FILE_ICON_GAP * scale);
+                    let icon_bounds = Bounds::new(
+                        point(
+                            content_x,
+                            inner_bounds.origin.y + (self.row_height - file_icon_size) * 0.5,
+                        ),
+                        size(file_icon_size, file_icon_size),
+                    );
+                    if icon_bounds.right() <= title_right {
+                        aera_file_icons::paint_file_icon(
+                            icon_path.as_ref(),
+                            icon_bounds,
+                            1.0,
+                            link_icon_color.into(),
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    content_x + file_icon_size + file_icon_gap
+                } else {
+                    content_x
+                };
+                let icon_size = OPEN_LINK_ICON_SIZE * scale;
+                let icon_gap = px(5. * scale);
+                let avail_w = if has_media_link {
+                    (title_right - title_x - icon_gap - icon_size).max(px(0.))
+                } else {
+                    (title_right - title_x).max(px(0.))
+                };
+                let painted_w =
+                    self.paint_cached_title(title_x, inner_bounds.origin.y, avail_w, window, cx);
+                if has_media_link && title_right - title_x >= icon_size {
+                    let icon_x = (title_x + painted_w + icon_gap)
+                        .min(title_right - icon_size)
+                        .max(title_x);
+                    let icon_bounds = Bounds::new(
+                        point(
+                            icon_x,
+                            inner_bounds.origin.y + (self.row_height - icon_size) * 0.5,
+                        ),
+                        size(icon_size, icon_size),
+                    );
+                    let _ = window.paint_svg(
+                        icon_bounds,
+                        SharedString::new_static("aera-tool-open-link"),
+                        Some(OPEN_LINK_ICON_SVG),
+                        TransformationMatrix::default(),
+                        link_icon_color,
+                        cx,
+                    );
+                }
 
                 if let Some(rb) = prepaint.review_bounds {
                     if hovered_review {
@@ -409,6 +477,7 @@ impl CompactToolRow {
                         flag: is_active,
                         elapsed_secs,
                         first_diff_path: Box::from(""),
+                        file_icon_path: None,
                         diff_count: 0,
                         added_lines: 0,
                         deleted_lines: 0,
@@ -445,12 +514,14 @@ impl CompactToolRow {
                         tool.title.as_ref()
                     };
                 let first_diff_path = tool.diffs.first().map_or("", |d| d.path.as_str());
+                let file_icon_path = resolve_tool_file_icon_path(tool, has_diffs);
                 let diff_count = tool.diffs.len();
                 if let Some(entry) = headers.get(self.item_id)
                     && entry.kind == CachedToolHeaderKind::ToolCall
                     && prefix_matches(entry, raw_src)
                     && entry.flag == has_diffs
                     && entry.first_diff_path.as_ref() == first_diff_path
+                    && entry.file_icon_path.as_deref() == file_icon_path
                     && entry.diff_count == diff_count
                     && entry.added_lines == added_lines
                     && entry.deleted_lines == deleted_lines
@@ -515,6 +586,7 @@ impl CompactToolRow {
                         flag: has_diffs,
                         elapsed_secs: None,
                         first_diff_path: Box::from(first_diff_path),
+                        file_icon_path: file_icon_path.map(SharedString::new),
                         diff_count,
                         added_lines,
                         deleted_lines,
@@ -570,6 +642,7 @@ impl CompactToolRow {
                         flag: false,
                         elapsed_secs: None,
                         first_diff_path: Box::from(""),
+                        file_icon_path: None,
                         diff_count: 0,
                         added_lines: 0,
                         deleted_lines: 0,
@@ -924,6 +997,106 @@ fn chevron_svg_spec(expanded: bool) -> (&'static str, &'static [u8]) {
     } else {
         ("aera-tool-chevron-right", CHEVRON_RIGHT_SVG)
     }
+}
+
+pub(super) fn resolve_tool_file_icon_path(tool: &ToolCallBlock, has_diffs: bool) -> Option<&str> {
+    if has_diffs
+        && let Some(diff_path) = tool
+            .diffs
+            .first()
+            .map(|d| strip_line_suffix(d.path.trim()))
+            .filter(|p| is_file_icon_path(p, true))
+    {
+        return Some(diff_path);
+    }
+    if !matches!(
+        tool.badge,
+        ToolBadge::Read | ToolBadge::Edit | ToolBadge::Delete | ToolBadge::Move
+    ) {
+        return None;
+    }
+    if let Some(fp) = tool
+        .file_path
+        .as_deref()
+        .map(|p| strip_line_suffix(p.trim()))
+        .filter(|p| is_file_icon_path(p, false))
+    {
+        return Some(fp);
+    }
+    extract_title_file_icon_path(&tool.title)
+}
+
+fn is_file_icon_path(path: &str, allow_generic_without_ext: bool) -> bool {
+    if path.is_empty() || path.ends_with('/') || path.ends_with('\\') {
+        return false;
+    }
+    let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return false;
+    }
+    if allow_generic_without_ext {
+        return true;
+    }
+    let has_ext = leaf
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty());
+    if has_ext {
+        return true;
+    }
+    !matches!(
+        aera_file_icons::resolve_file_icon(leaf).kind,
+        aera_file_icons::FileIconKind::Mono {
+            icon: aera_file_icons::MonoIcon::File,
+            color: None,
+        }
+    )
+}
+
+fn strip_line_suffix(path: &str) -> &str {
+    let Some((prefix, tail)) = path.rsplit_once(':') else {
+        return path;
+    };
+    if prefix.is_empty() || (prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic()) {
+        return path;
+    }
+    if is_line_or_range_suffix(tail) {
+        prefix
+    } else {
+        path
+    }
+}
+
+fn is_line_or_range_suffix(tail: &str) -> bool {
+    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let Some((start, end)) = tail.split_once('-') else {
+        return false;
+    };
+    !start.is_empty()
+        && !end.is_empty()
+        && start.bytes().all(|b| b.is_ascii_digit())
+        && end.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn extract_title_file_icon_path(raw_title: &str) -> Option<&str> {
+    let mut s = raw_title.trim();
+    for prefix in [
+        "read ", "view ", "open ", "edit ", "write ", "delete ", "move ",
+    ] {
+        if s.len() >= prefix.len()
+            && s.is_char_boundary(prefix.len())
+            && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            s = s[prefix.len()..].trim();
+            break;
+        }
+    }
+    let s = strip_line_suffix(s.trim_matches(|c| matches!(c, '`' | '\'' | '"')));
+    if s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    is_file_icon_path(s, false).then_some(s)
 }
 
 fn pill_svg_spec(badge: ToolBadge) -> (&'static str, &'static [u8]) {

@@ -170,6 +170,9 @@ pub struct InlineQuoteDraft {
     pub item_id: u64,
     pub source_label: SharedString,
     pub selected_range: Range<usize>,
+    /// Per-item highlight spans for earlier items in a multi-item chat selection.
+    /// Empty for single-item quotes (which highlight `(item_id, selected_range)` directly).
+    pub extra_highlights: Vec<(u64, Range<usize>)>,
     pub selected_text: String,
     pub context_text: String,
     pub input: Entity<PromptInput>,
@@ -191,6 +194,7 @@ impl std::fmt::Debug for InlineQuoteDraft {
             .field("id", &self.id)
             .field("item_id", &self.item_id)
             .field("selected_range", &self.selected_range)
+            .field("extra_highlights_len", &self.extra_highlights.len())
             .field("selected_text_len", &self.selected_text.len())
             .finish_non_exhaustive()
     }

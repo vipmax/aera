@@ -1263,6 +1263,7 @@ fn test_inline_quotes_and_input_survive_acp_connected_history_replay(cx: &mut Te
                     badge: ToolBadge::Edit,
                     status: ToolStatus::Completed,
                     title: "Edit src/lib.rs".into(),
+                    file_path: None,
                     detail: String::new(),
                     diffs: vec![ToolDiff::new(
                         "src/lib.rs",
@@ -2119,5 +2120,202 @@ fn test_jump_to_visible_inline_quote_at_bottom_does_not_teleport_sticky_avatar(
                 .is_focused(window),
             "jumping to origin must focus the inline quote input"
         );
+    });
+}
+
+#[gpui::test]
+fn test_multi_item_inline_quote_highlights_all_selected_items_and_skips_empty_end(
+    cx: &mut TestAppContext,
+) {
+    use crate::acp_client::AcpEvent;
+    use crate::selection::{ChatSelection, TextAnchor, plain_text_for_item};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
+    };
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.acp.cmd_tx = Some(cmd_tx);
+        v.acp.is_acp = true;
+        let op = v.model.clear_for_replay();
+        v.apply_ops(vec![op]);
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = v.model.session_id.clone();
+            v.input_state
+                .update(cx, |inp, cx| inp.set_value("plan", cx));
+            v.submit_input(cx);
+            let md = "Since the file matches, I can:\n\
+1. Remove temporary logs and timers.\n\
+2. Apply this fix to the fallback path.\n\
+3. Clean up the cache invalidation step.\n\
+4. Optionally cap the refresh rate at 60.";
+            v.handle_acp_event(
+                AcpEvent::Notification(SessionNotification::new(
+                    sid,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(md),
+                    ))),
+                )),
+                cx,
+            );
+            v.handle_acp_event(
+                AcpEvent::TurnFinished {
+                    stop_reason: "end_turn".to_string(),
+                },
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    let (p_id, p_len, i1_id, i1_len, i2_id, i2_len, i3_id, i3_len, i4_id) = cx.update(|_, cx| {
+        let v = view.read(cx);
+        let find = |needle: &str| {
+            let item = v
+                .model
+                .items
+                .iter()
+                .find(|b| b.raw_text().contains(needle))
+                .unwrap_or_else(|| panic!("missing item containing {needle}"));
+            let plain = plain_text_for_item(item).expect("plain text");
+            (item.id, plain.len())
+        };
+        let (p_id, p_len) = find("Since the file");
+        let (i1_id, i1_len) = find("Remove temporary logs");
+        let (i2_id, i2_len) = find("Apply this fix");
+        let (i3_id, i3_len) = find("Clean up the cache");
+        let (i4_id, _) = find("refresh rate");
+        (
+            p_id, p_len, i1_id, i1_len, i2_id, i2_len, i3_id, i3_len, i4_id,
+        )
+    });
+
+    // 1. Select from paragraph through item 3 -> paragraph, item 1, item 2, and item 3
+    //    must all be highlighted, while item 4 must not.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection_state.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id: p_id,
+                    offset: 0,
+                },
+                focus: TextAnchor {
+                    item_id: i3_id,
+                    offset: i3_len,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        let draft = &v.queue.inline_quote_drafts[0];
+        assert_eq!(draft.item_id, i3_id);
+        assert_eq!(draft.selected_range, 0..i3_len);
+        assert_eq!(
+            draft.extra_highlights,
+            vec![(p_id, 0..p_len), (i1_id, 0..i1_len), (i2_id, 0..i2_len)]
+        );
+        for id in [p_id, i1_id, i2_id, i3_id] {
+            assert!(
+                v.has_active_inline_quote_for_item(id, cx),
+                "expected item {id} to be marked active for highlight & row cache bypass"
+            );
+        }
+        assert!(!v.has_active_inline_quote_for_item(i4_id, cx));
+    });
+
+    // 2. Selecting only item 3 must NOT collide with the multi-item quote ending on item 3.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection_state.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id: i3_id,
+                    offset: 0,
+                },
+                focus: TextAnchor {
+                    item_id: i3_id,
+                    offset: i3_len,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+        });
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).queue.inline_quote_drafts.len(), 2);
+    });
+
+    // Dismiss both quotes and ensure active flags clear for every spanned item.
+    cx.update(|window, cx| {
+        let ids: Vec<u64> = view
+            .read(cx)
+            .queue
+            .inline_quote_drafts
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        view.update(cx, |v, cx| {
+            for id in ids {
+                v.dismiss_inline_quote(id, Some(window), cx);
+            }
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert!(v.queue.inline_quote_drafts.is_empty());
+        for id in [p_id, i1_id, i2_id, i3_id, i4_id] {
+            assert!(!v.has_active_inline_quote_for_item(id, cx));
+        }
+    });
+
+    // 3. Dragging from item 1 to offset 0 of item 4 must NOT include or highlight item 4.
+    cx.update(|window, cx| {
+        let i1_plain = plain_text_for_item(
+            view.read(cx)
+                .model
+                .items
+                .iter()
+                .find(|b| b.id == i1_id)
+                .expect("item 1"),
+        )
+        .expect("plain");
+        let start_off = i1_plain.find("temporary").expect("mid-item word");
+        view.update(cx, |v, cx| {
+            v.selection_state.selection = Some(ChatSelection {
+                anchor: TextAnchor {
+                    item_id: i1_id,
+                    offset: start_off,
+                },
+                focus: TextAnchor {
+                    item_id: i4_id,
+                    offset: 0,
+                },
+            });
+            v.open_inline_quote_from_selection(window, cx);
+        });
+        window.draw(cx).clear(cx);
+
+        let v = view.read(cx);
+        assert_eq!(v.queue.inline_quote_drafts.len(), 1);
+        let draft = &v.queue.inline_quote_drafts[0];
+        assert_eq!(draft.item_id, i3_id);
+        assert_eq!(draft.selected_range, 0..i3_len);
+        assert_eq!(
+            draft.extra_highlights,
+            vec![(i1_id, start_off..i1_len), (i2_id, 0..i2_len)]
+        );
+        assert!(!v.has_active_inline_quote_for_item(i4_id, cx));
+        assert!(v.has_active_inline_quote_for_item(i1_id, cx));
+        assert!(v.has_active_inline_quote_for_item(i2_id, cx));
+        assert!(v.has_active_inline_quote_for_item(i3_id, cx));
     });
 }

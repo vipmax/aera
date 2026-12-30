@@ -66,17 +66,24 @@ const NESTED_PAYLOAD_KEYS: &[&str] = &[
 
 const EXPLICIT_PATH_KEYS: &[&str] = &[
     "path",
+    "Path",
     "file_path",
     "filePath",
+    "FilePath",
     "TargetFile",
     "target_file",
     "target_path",
     "file",
+    "File",
     "AbsolutePath",
     "absolute_path",
     "filename",
     "fileName",
+    "Filename",
+    "FileName",
     "uri",
+    "Uri",
+    "URI",
     "directory_path",
     "directoryPath",
     "directory",
@@ -89,19 +96,48 @@ const EXPLICIT_PATH_KEYS: &[&str] = &[
     "searchPath",
 ];
 
-const ALL_PATH_KEYS: &[&str] = &[
+const FILE_PATH_KEYS: &[&str] = &[
     "path",
+    "Path",
     "file_path",
     "filePath",
+    "FilePath",
     "TargetFile",
     "target_file",
     "target_path",
     "file",
+    "File",
     "AbsolutePath",
     "absolute_path",
     "filename",
     "fileName",
+    "Filename",
+    "FileName",
     "uri",
+    "Uri",
+    "URI",
+];
+
+const ALL_PATH_KEYS: &[&str] = &[
+    "path",
+    "Path",
+    "file_path",
+    "filePath",
+    "FilePath",
+    "TargetFile",
+    "target_file",
+    "target_path",
+    "file",
+    "File",
+    "AbsolutePath",
+    "absolute_path",
+    "filename",
+    "fileName",
+    "Filename",
+    "FileName",
+    "uri",
+    "Uri",
+    "URI",
     "directory_path",
     "directoryPath",
     "directory",
@@ -128,24 +164,203 @@ pub(super) fn extract_full_path(
         return Some(loc.path.clone());
     }
     if let Some(serde_json::Value::Object(map)) = raw_input
-        && let Some(p) = first_non_empty_json_str(
-            map,
-            &[
-                "path",
-                "file_path",
-                "filePath",
-                "TargetFile",
-                "target_file",
-                "target_path",
-                "file",
-                "AbsolutePath",
-                "absolute_path",
-            ],
-        )
+        && let Some(p) = first_non_empty_json_str(map, FILE_PATH_KEYS)
     {
         return Some(std::path::PathBuf::from(p));
     }
     None
+}
+
+fn is_abs_or_tilde_path(p: &str) -> bool {
+    std::path::Path::new(p).is_absolute() || aera_ui::has_tilde_prefix(p)
+}
+
+fn normalize_extracted_file_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if starts_with_ignore_ascii_case(trimmed, "file://") {
+        return match crate::chat_selection::classify_chat_link(trimmed) {
+            Some(crate::chat_selection::ChatLinkTarget::File { path, .. })
+                if !path.trim().is_empty() =>
+            {
+                Some(path)
+            }
+            _ => None,
+        };
+    }
+    if starts_with_ignore_ascii_case(trimmed, "http://")
+        || starts_with_ignore_ascii_case(trimmed, "https://")
+        || starts_with_ignore_ascii_case(trimmed, "data:")
+        || trimmed.contains("://")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_file_path_from_json(val: &serde_json::Value, depth: u8) -> Option<String> {
+    if depth > 3 {
+        return None;
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(raw) = first_non_empty_json_str(map, FILE_PATH_KEYS)
+                && let Some(norm) = normalize_extracted_file_path(raw)
+            {
+                return Some(norm);
+            }
+            for &nested_key in NESTED_PAYLOAD_KEYS {
+                if let Some(nested) = map.get(nested_key)
+                    && let Some(found) = extract_file_path_from_json(nested, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{')
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+            {
+                return extract_file_path_from_json(&parsed, depth + 1);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_file_path_from_contents(contents: &[ToolCallContent]) -> Option<String> {
+    use agent_client_protocol::v1::schema::EmbeddedResourceResource;
+
+    for c in contents {
+        let ToolCallContent::Content(inner) = c else {
+            continue;
+        };
+        let found = match &inner.content {
+            ContentBlock::ResourceLink(link) => normalize_extracted_file_path(&link.uri),
+            ContentBlock::Resource(res) => match &res.resource {
+                EmbeddedResourceResource::TextResourceContents(tc) => {
+                    normalize_extracted_file_path(&tc.uri)
+                }
+                EmbeddedResourceResource::BlobResourceContents(bc) => {
+                    normalize_extracted_file_path(&bc.uri)
+                }
+                _ => None,
+            },
+            ContentBlock::Image(img) => img.uri.as_deref().and_then(normalize_extracted_file_path),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+fn is_line_or_range_suffix(tail: &str) -> bool {
+    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let Some((start, end)) = tail.split_once('-') else {
+        return false;
+    };
+    !start.is_empty()
+        && !end.is_empty()
+        && start.bytes().all(|b| b.is_ascii_digit())
+        && end.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn extract_path_from_tool_title(raw_title: &str) -> Option<String> {
+    let mut s = raw_title.trim();
+    for prefix in ["read ", "view ", "open "] {
+        if starts_with_ignore_ascii_case(s, prefix) {
+            s = s[prefix.len()..].trim();
+            break;
+        }
+    }
+    let s = s.trim_matches(|c| matches!(c, '`' | '\'' | '"'));
+    if s.is_empty() {
+        return None;
+    }
+    if starts_with_ignore_ascii_case(s, "file://") {
+        return normalize_extracted_file_path(s);
+    }
+    let candidate = match s.rsplit_once(':') {
+        Some((prefix, tail))
+            if !(prefix.is_empty()
+                || (prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic()))
+                && is_line_or_range_suffix(tail) =>
+        {
+            prefix
+        }
+        _ => s,
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    let looks_like_path = candidate.starts_with('/')
+        || candidate.starts_with("~/")
+        || candidate.starts_with("./")
+        || candidate.starts_with("../")
+        || candidate.contains('/')
+        || candidate.contains('\\')
+        || (!candidate.chars().any(char::is_whitespace)
+            && std::path::Path::new(candidate)
+                .extension()
+                .is_some_and(|e| !e.is_empty()));
+    looks_like_path
+        .then(|| normalize_extracted_file_path(candidate))
+        .flatten()
+}
+
+pub(super) fn extract_tool_file_path(
+    badge: ToolBadge,
+    raw_title: &str,
+    contents: &[ToolCallContent],
+    locations: &[ToolCallLocation],
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+) -> Option<String> {
+    if !matches!(
+        badge,
+        ToolBadge::Read | ToolBadge::Edit | ToolBadge::Delete | ToolBadge::Move
+    ) {
+        return None;
+    }
+    locations
+        .first()
+        .and_then(|l| normalize_extracted_file_path(&l.path.to_string_lossy()))
+        .or_else(|| raw_input.and_then(|v| extract_file_path_from_json(v, 0)))
+        .or_else(|| raw_output.and_then(|v| extract_file_path_from_json(v, 0)))
+        .or_else(|| extract_file_path_from_contents(contents))
+        .or_else(|| extract_path_from_tool_title(raw_title))
+}
+
+pub(super) fn merge_tool_file_path(existing: &mut Option<Box<str>>, incoming: Option<String>) {
+    let Some(inc) = incoming
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let should_replace = match existing.as_deref() {
+        None => true,
+        Some(cur) if cur.trim().is_empty() => true,
+        Some(cur) => {
+            let cur_is_abs = is_abs_or_tilde_path(cur);
+            let inc_is_abs = is_abs_or_tilde_path(&inc);
+            let cur_has_sep = cur.contains('/') || cur.contains('\\');
+            let inc_has_sep = inc.contains('/') || inc.contains('\\');
+            (!cur_is_abs && inc_is_abs) || (!cur_has_sep && inc_has_sep)
+        }
+    };
+    if should_replace {
+        *existing = Some(inc.into_boxed_str());
+    }
 }
 
 pub(super) fn apply_snapshot_diff(
@@ -202,6 +417,15 @@ pub(super) fn apply_tool_update_fields(item: &mut ChatBlockItem, fields: ToolCal
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
+    let updated_file_path = extract_tool_file_path(
+        tool.badge,
+        incoming_title.unwrap_or(""),
+        content_slice,
+        loc_slice,
+        fields.raw_input.as_ref(),
+        fields.raw_output.as_ref(),
+    );
+    merge_tool_file_path(&mut tool.file_path, updated_file_path);
     let prev_title = tool.title.as_ref();
     let prev_concrete = !is_generic_tool_title(prev_title);
 
@@ -359,6 +583,14 @@ fn extract_path_and_lines_with_keys(
                 && !is_http_url(path)
             {
                 let label = short_file_label(path);
+                if !label.is_empty() {
+                    name = Some(label);
+                }
+            }
+            if name.is_none()
+                && let Some(nested_path) = extract_file_path_from_json(payload, 0)
+            {
+                let label = short_file_label(&nested_path);
                 if !label.is_empty() {
                     name = Some(label);
                 }

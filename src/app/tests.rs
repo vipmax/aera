@@ -1818,6 +1818,143 @@ fn unsupported_files_open_with_system_without_opening_empty_editor(cx: &mut gpui
 }
 
 #[gpui::test]
+fn video_files_route_to_player_or_system_fallback_without_opening_editor(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-video-open-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    let media_dir = dir.join("recordings");
+    std::fs::create_dir_all(&media_dir).expect("temp dir");
+
+    let mkv_path = media_dir.join("capture.mkv");
+    std::fs::write(&mkv_path, b"\x1a\x45\xdf\xa3fake-mkv").expect("write mkv");
+    let bad_mp4_path = media_dir.join("broken.mp4");
+    std::fs::write(&bad_mp4_path, b"not a valid mp4").expect("write bad mp4");
+
+    let window = cx.add_window(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Files, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+        app.workspace.clear_content(PanelId::Right);
+        if app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        app
+    });
+    cx.run_until_parked();
+
+    let assert_no_editor_opened = |cx: &mut gpui::TestAppContext| {
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    PanelId::ALL
+                        .into_iter()
+                        .all(|id| app.workspace.panel(id).content != Some(PanelContent::Editor)),
+                    "video files must never open an empty Editor panel"
+                );
+                assert!(app.multi_buffer.excerpts.is_empty());
+            })
+            .expect("read window");
+    };
+
+    // 1. Missing video file does nothing.
+    let missing_mp4 = media_dir.join("missing.mp4");
+    window
+        .update(cx, |app, _, cx| {
+            app.open_file_in_multibuffer(&missing_mp4, "recordings/missing.mp4", cx);
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(cx.platform().opened_path(), None);
+    assert_no_editor_opened(cx);
+
+    // 2. Non-native video container (.mkv) opens directly via system app from Agent chat.
+    let mkv_str = mkv_path.to_string_lossy().to_string();
+    window
+        .update(cx, |app, _, cx| {
+            app.agent_store.update(cx, |_, cx| {
+                cx.emit(aera_agent_chat::OpenFileRequested {
+                    path: mkv_str.clone(),
+                    line: None,
+                });
+            });
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(cx.platform().opened_path(), Some(mkv_path));
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.has_video_viewer());
+        })
+        .expect("read window");
+    assert_no_editor_opened(cx);
+
+    // 3. Undecodable .mp4 falls back directly to the system app without opening an empty viewer
+    //    or an empty Editor panel.
+    let mp4_str = bad_mp4_path.to_string_lossy().to_string();
+    window
+        .update(cx, |app, _, cx| {
+            app.agent_store.update(cx, |_, cx| {
+                cx.emit(aera_agent_chat::OpenFileRequested {
+                    path: mp4_str.clone(),
+                    line: None,
+                });
+            });
+        })
+        .expect("update window");
+    cx.run_until_parked();
+    assert_eq!(cx.platform().opened_path(), Some(bad_mp4_path.clone()));
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.has_video_viewer());
+        })
+        .expect("read window");
+    assert_no_editor_opened(cx);
+
+    // 4. On macOS, opening the VideoViewerModal directly renders cleanly and closes on Escape.
+    #[cfg(target_os = "macos")]
+    {
+        window
+            .update(cx, |app, _, cx| {
+                app.open_video_viewer(bad_mp4_path.clone(), cx);
+            })
+            .expect("open video viewer");
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let (vp_size, modal_bounds) = vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            (
+                window.viewport_size(),
+                window.debug_bounds("video-viewer-modal"),
+            )
+        });
+        let modal_bounds = modal_bounds.expect("video-viewer-modal bounds");
+        assert!(
+            f32::from(modal_bounds.size.width) >= f32::from(vp_size.width) - 1.0
+                && f32::from(modal_bounds.size.height) >= f32::from(vp_size.height) - 1.0,
+            "VideoViewerModal must cover the full window viewport (got {modal_bounds:?}, vp={vp_size:?})"
+        );
+        vcx.update(|window, cx| {
+            let root = window.root::<AeraApp>().flatten().expect("root app");
+            assert!(root.read(cx).has_video_viewer());
+            root.update(cx, |app, cx| {
+                app.close_video_viewer(Some(window), cx);
+            });
+            assert!(!root.read(cx).has_video_viewer());
+        });
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn file_context_menu_shows_reveal_and_system_open_actions(cx: &mut gpui::TestAppContext) {
     use super::{AeraApp, PanelContent, PanelId, init};
     use gpui::{Modifiers, point, px};
@@ -5959,4 +6096,451 @@ fn conversations_appear_in_lists_and_open_lazily(cx: &mut gpui::TestAppContext) 
         .expect("read conversations state");
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[gpui::test]
+fn settings_popup_occludes_underlying_chat_tool_row_hover(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, point, px};
+
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-settings-occlude-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.disable_live_file_watcher = true;
+        app.disable_terminal_pty = true;
+        if app.workspace.panel(PanelId::Left).visible {
+            app.workspace.toggle(PanelId::Left);
+        }
+        if app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        app
+    });
+    let cx = &mut cx;
+    cx.run_until_parked();
+
+    let chat = app.update_in(cx, |app, window, cx| {
+        let agent_panel = app.slots[PanelId::Center.index()]
+            .agent
+            .clone()
+            .expect("agent panel");
+        agent_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let sid = agent_panel
+            .read(cx)
+            .active_session_id()
+            .expect("launched mock session");
+        let chat = app
+            .agent_store
+            .read(cx)
+            .get(sid)
+            .expect("mock session")
+            .chat
+            .clone();
+        chat.update(cx, |v, _| {
+            v.model.items = vec![
+                aera_agent_chat::ChatBlockItem::tool_call(
+                    401,
+                    1,
+                    aera_agent_chat::ToolCallBlock {
+                        tool_id: "settings-pop-hover".into(),
+                        badge: aera_agent_chat::ToolBadge::Read,
+                        status: aera_agent_chat::ToolStatus::Completed,
+                        title: "app.rs".into(),
+                        file_path: Some("/abs/app.rs".into()),
+                        detail: "pub fn run() {}".to_string(),
+                        diffs: Vec::new(),
+                        body_blob: None,
+                        content_revision: 0,
+                    },
+                )
+                .with_turn_bounds(true, true),
+            ];
+            v.list_state.reset(v.model.items.len() + 1);
+        });
+        chat
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (tool_pt, backdrop_pt) = cx.update(|_, cx| {
+        let b = chat.read(cx).row_bounds(0).expect("tool row bounds");
+        (
+            point(b.origin.x + px(140.), b.center().y),
+            point(b.right() - px(24.), b.center().y),
+        )
+    });
+
+    cx.simulate_mouse_move(tool_pt, None, Modifiers::default());
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(chat.read(cx).list_state.is_viewport_hovered(window));
+        assert_eq!(chat.read(cx).hovered_tool_row(), Some(401));
+    });
+
+    app.update_in(cx, |app, window, cx| {
+        app.toggle_settings_popup(Some(window), cx);
+        assert!(app.settings_ui.popup_open);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    for pt in [tool_pt, backdrop_pt] {
+        cx.simulate_mouse_move(pt, None, Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = chat.read(cx);
+            assert!(!v.list_state.is_viewport_hovered(window));
+            assert_eq!(v.hovered_tool_row(), None);
+        });
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn clicking_toolbar_project_picker_closes_open_agent_model_and_sessions_popovers(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton};
+
+    use super::{AeraApp, PanelContent, PanelId, init};
+
+    cx.update(init);
+
+    let dir = std::env::temp_dir().join(format!(
+        "aera-app-toolbar-dismiss-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let (app, mut cx) = cx.add_window_view(|window, cx| {
+        let mut app = AeraApp::new_for_test(dir.clone(), window, cx);
+        app.disable_live_file_watcher = true;
+        app.disable_terminal_pty = true;
+        if app.workspace.panel(PanelId::Left).visible {
+            app.workspace.toggle(PanelId::Left);
+        }
+        if app.workspace.panel(PanelId::Right).visible {
+            app.workspace.toggle(PanelId::Right);
+        }
+        app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        app
+    });
+    let cx = &mut cx;
+    cx.run_until_parked();
+
+    let chat = app.update_in(cx, |app, window, cx| {
+        let agent_panel = app.slots[PanelId::Center.index()]
+            .agent
+            .clone()
+            .expect("agent panel");
+        agent_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let sid = agent_panel
+            .read(cx)
+            .active_session_id()
+            .expect("launched mock session");
+        let chat = app
+            .agent_store
+            .read(cx)
+            .get(sid)
+            .expect("mock session")
+            .chat
+            .clone();
+        chat.update(cx, |v, _| {
+            v.model.config_options = vec![aera_agent_chat::SessionConfigOption {
+                id: "model".to_string(),
+                name: "Model".to_string(),
+                category: "model".to_string(),
+                current_value: "a".to_string(),
+                options: vec![
+                    aera_agent_chat::ConfigOptionValue {
+                        value: "a".to_string(),
+                        name: "Alpha".to_string(),
+                    },
+                    aera_agent_chat::ConfigOptionValue {
+                        value: "b".to_string(),
+                        name: "Beta".to_string(),
+                    },
+                ],
+            }];
+        });
+        chat
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let click_selector = |cx: &mut gpui::VisualTestContext, sel: &'static str| {
+        let bounds = cx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("expected bounds for {sel}"));
+        let pt = bounds.center();
+        cx.simulate_mouse_move(pt, None, Modifiers::default());
+        cx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+    };
+
+    // 1. Model selector opens and toggles closed on repeated click.
+    click_selector(cx, "header-model-selector");
+    assert!(cx.debug_bounds("config-menu-popover").is_some());
+    click_selector(cx, "header-model-selector");
+    assert!(cx.debug_bounds("config-menu-popover").is_none());
+
+    // 2. Clicking toolbar project picker closes open model selector and opens project popover.
+    click_selector(cx, "header-model-selector");
+    assert!(cx.debug_bounds("config-menu-popover").is_some());
+    click_selector(cx, "toolbar-project-picker");
+    app.read_with(cx, |app, _| {
+        assert!(app.project_popover.open);
+    });
+    assert!(cx.debug_bounds("config-menu-popover").is_none());
+
+    // Close project popover before testing sessions popover.
+    app.update(cx, AeraApp::close_project_popover);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 3. Sessions popover opens and toggles closed on repeated click.
+    click_selector(cx, "panel-title-1");
+    assert!(cx.debug_bounds("sessions-popover-card").is_some());
+    click_selector(cx, "panel-title-1");
+    assert!(cx.debug_bounds("sessions-popover-card").is_none());
+
+    // 4. Clicking toolbar project picker closes open sessions popover and opens project popover.
+    click_selector(cx, "panel-title-1");
+    assert!(cx.debug_bounds("sessions-popover-card").is_some());
+    click_selector(cx, "toolbar-project-picker");
+    app.read_with(cx, |app, _| {
+        assert!(app.project_popover.open);
+    });
+    assert!(cx.debug_bounds("sessions-popover-card").is_none());
+
+    let _ = chat;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn clicking_already_open_session_scrolls_to_bottom_and_focuses_input(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{AeraApp, PanelContent, PanelId, init};
+    use gpui::Modifiers;
+
+    cx.update(init);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("aera-session-click-autoscroll-{stamp}"));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let canonical = aera_ui::canonicalize_path(&dir).unwrap_or_else(|_| dir.clone());
+
+    let (app, mut cx) =
+        cx.add_window_view(|window, cx| AeraApp::new_for_test(canonical.clone(), window, cx));
+    let cx = &mut cx;
+    cx.run_until_parked();
+
+    let (sid_one, chat_one, chat_two) = app.update_in(cx, |app, window, cx| {
+        app.open_project(canonical.clone(), cx);
+        app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+        app.select_panel_content(PanelId::Center, PanelContent::Agent, cx);
+        if !app.workspace.panel(PanelId::Left).visible {
+            app.workspace.toggle(PanelId::Left);
+        }
+        if !app.workspace.panel(PanelId::Center).visible {
+            app.workspace.toggle(PanelId::Center);
+        }
+        let agent_panel = app.slots[PanelId::Center.index()]
+            .agent
+            .clone()
+            .expect("agent panel");
+
+        agent_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let sid_one = agent_panel
+            .read(cx)
+            .active_session_id()
+            .expect("first mock session");
+        let chat_one = app
+            .agent_store
+            .read(cx)
+            .get(sid_one)
+            .expect("first session")
+            .chat
+            .clone();
+        chat_one.update(cx, |v, cx| {
+            v.append_stress_history(cx);
+        });
+
+        agent_panel.update(cx, |panel, cx| panel.launch_mock_agent(window, cx));
+        let sid_two = agent_panel
+            .read(cx)
+            .active_session_id()
+            .expect("second mock session");
+        let chat_two = app
+            .agent_store
+            .read(cx)
+            .get(sid_two)
+            .expect("second session")
+            .chat
+            .clone();
+        chat_two.update(cx, |v, cx| {
+            v.append_stress_history(cx);
+        });
+
+        (sid_one, chat_one, chat_two)
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+
+    // Scroll session two (currently active) to the top, then switch back to session one
+    // and scroll session one to the top as well.
+    cx.update(|window, cx| {
+        chat_two.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: gpui::px(0.0),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        let agent_panel = app.read(cx).slots[PanelId::Center.index()]
+            .agent
+            .clone()
+            .expect("agent panel");
+        agent_panel.update(cx, |panel, cx| panel.open_session(sid_one, window, cx));
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+
+        chat_one.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: gpui::px(0.0),
+            });
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    app.read_with(cx, |_, cx| {
+        assert!(!chat_one.read(cx).is_at_bottom());
+        assert!(!chat_two.read(cx).is_at_bottom());
+    });
+
+    // 1. Clicking the project folder row must NOT autoscroll the open chat.
+    let project_bounds = cx
+        .debug_bounds("project-tree-row-0")
+        .expect("project row bounds");
+    let project_pt = gpui::point(
+        project_bounds.origin.x + gpui::px(24.0),
+        project_bounds.origin.y + gpui::px(12.0),
+    );
+    cx.simulate_click(project_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    app.read_with(cx, |_, cx| {
+        assert!(
+            !chat_one.read(cx).is_at_bottom(),
+            "clicking project folder row must not autoscroll open chat"
+        );
+    });
+    // Re-expand project folder.
+    cx.simulate_click(project_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // 2. Clicking a DIFFERENT session (session two, newest = row 0) must switch to it
+    // without forcing autoscroll.
+    let row0_bounds = cx
+        .debug_bounds("project-agent-row-0")
+        .expect("session row 0 bounds");
+    let row0_pt = gpui::point(
+        row0_bounds.origin.x + gpui::px(24.0),
+        row0_bounds.origin.y + gpui::px(10.0),
+    );
+    cx.simulate_click(row0_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    app.read_with(cx, |_, cx| {
+        assert!(
+            !chat_two.read(cx).is_at_bottom(),
+            "switching to a different session must preserve its scroll position"
+        );
+    });
+
+    // Blur focus away from the chat input, then click the ALREADY OPEN session (row 0) again.
+    cx.update(|window, cx| {
+        let root_focus = app.read(cx).focus_handle.clone();
+        window.focus(&root_focus, cx);
+        window.draw(cx).clear(cx);
+        assert!(!chat_two.read(cx).input_focus_handle(cx).is_focused(window));
+    });
+
+    cx.simulate_click(row0_pt, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    app.read_with(cx, |_, cx| {
+        assert!(
+            chat_two.read(cx).is_at_bottom(),
+            "clicking an already-open session must scroll it to the bottom"
+        );
+    });
+    cx.update(|window, cx| {
+        assert!(
+            chat_two.read(cx).input_focus_handle(cx).is_focused(window),
+            "clicking an already-open session must focus its input"
+        );
+    });
+    cx.simulate_keystrokes("h i");
+    cx.run_until_parked();
+    app.read_with(cx, |_, cx| {
+        assert_eq!(chat_two.read(cx).input_state.read(cx).value(), "hi");
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

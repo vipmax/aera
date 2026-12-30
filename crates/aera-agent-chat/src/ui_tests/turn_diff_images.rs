@@ -1249,6 +1249,46 @@ fn test_image_viewer_modal_from_prompt_input_zoom_pan_copy_and_remove_button(
         );
     });
 
+    // Two-finger trackpad scroll (pixel deltas) pans the zoomed image without changing zoom.
+    let before_pan_scale = viewer.read_with(cx, |m, _| m.current_scale());
+    let before_pan = viewer.read_with(cx, |m, _| m.pan());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(px(380.), px(320.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-24.0), px(-18.0))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    viewer.read_with(cx, |m, _| {
+        assert!(
+            (m.current_scale() - before_pan_scale).abs() < 0.0001,
+            "two-finger trackpad scroll must pan instead of zooming"
+        );
+        assert!(
+            m.pan().x < before_pan.x - 1.0 || m.pan().y < before_pan.y - 1.0,
+            "two-finger trackpad scroll should pan zoomed image"
+        );
+    });
+
+    // Cmd/Ctrl + pixel scroll still zooms around cursor.
+    let before_mod_scroll_scale = viewer.read_with(cx, |m, _| m.current_scale());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(px(380.), px(320.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(40.0))),
+        modifiers: gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        },
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    viewer.read_with(cx, |m, _| {
+        assert!(
+            m.current_scale() > before_mod_scroll_scale,
+            "primary-modifier trackpad scroll should zoom in"
+        );
+    });
+
     // Scroll wheel zooms around cursor.
     let before_scroll_scale = viewer.read_with(cx, |m, _| m.current_scale());
     cx.simulate_event(gpui::ScrollEvent {
@@ -3328,6 +3368,7 @@ fn test_think_tool_call_and_thought_block_render_in_multibuffer(cx: &mut TestApp
                     badge: ToolBadge::Think,
                     status: ToolStatus::Completed,
                     title: "Inspecting diff".into(),
+                    file_path: None,
                     detail: "Line one of reasoning\nLine two of reasoning".to_string(),
                     diffs: Vec::new(),
                     body_blob: None,
@@ -3520,4 +3561,287 @@ fn test_markdown_local_jpeg_renders_and_opens_image_viewer(cx: &mut TestAppConte
     });
     let reset_zoom = view.read_with(cx, |v, _| v.inline_image_zoom(img_item_id));
     assert!((reset_zoom - 1.0).abs() < 0.001);
+}
+
+#[gpui::test]
+fn test_inline_image_zoom_while_streaming_does_not_scroll_to_tail_or_jump_avatar(
+    cx: &mut TestAppContext,
+) {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+    let cx = &mut cx;
+
+    // Resize window so the initial 100% image + short streaming reply fits comfortably
+    // (`is_top_aligned == true`), while zooming the image in overflows the viewport height.
+    cx.simulate_resize(gpui::size(px(1000.), px(620.)));
+
+    let img = image::RgbaImage::from_pixel(1200, 750, image::Rgba([60, 140, 220, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    let img_item_id = cx.update(|window, cx| {
+        let img_id = view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::PNG,
+                    window,
+                    cx,
+                );
+                input.insert_text_at_cursor("question below screenshot", cx);
+            });
+            v.submit_input(cx);
+            // Keep the agent turn actively streaming (like "Working 10s...").
+            let ops = v.model.apply_acp_notification(SessionNotification::new(
+                SessionId::new("s-zoom-stream"),
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("Thinking while user zooms image"),
+                ))),
+            ));
+            v.apply_ops(ops);
+            assert!(v.model.is_streaming);
+            v.model
+                .items
+                .iter()
+                .find(|b| b.kind() == crate::model::BlockKind::Image)
+                .expect("image item")
+                .id
+        });
+        window.draw(cx).clear(cx);
+        img_id
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.scroll.is_top_aligned,
+            "initial short streaming chat should fit in viewport (top-aligned)"
+        );
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds");
+        assert!((f32::from(row0.origin.y - vp.origin.y)).abs() < 1.0);
+        assert!(!v.scroll.last_render_sticky.is_sticking);
+    });
+
+    // Zoom image IN so total content height overflows the viewport while agent is streaming.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.zoom_inline_image_by(img_item_id, 2.0, 0.0, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        assert!(
+            v.list_state.max_offset_for_scrollbar().y > px(10.),
+            "zoomed image should overflow viewport height"
+        );
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds after overflow");
+        assert!(
+            (f32::from(row0.origin.y - vp.origin.y)).abs() < 1.0,
+            "zooming an inline image while streaming must not yank row 0 upward to tail (row0={:?}, vp={:?})",
+            row0.origin.y,
+            vp.origin.y
+        );
+        assert!(
+            !v.scroll.last_render_sticky.is_sticking,
+            "avatar must remain inline at top instead of jumping into sticky mode"
+        );
+        assert_eq!(v.scroll.last_render_sticky, v.compute_sticky_avatar());
+    });
+
+    // Reset zoom back to 100%: row 0 and avatar must stay steady with zero jump.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.reset_inline_image_zoom(img_item_id, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds after reset");
+        assert!((f32::from(row0.origin.y - vp.origin.y)).abs() < 1.0);
+        assert!(!v.scroll.last_render_sticky.is_sticking);
+        assert_eq!(v.scroll.last_render_sticky, v.compute_sticky_avatar());
+    });
+}
+
+#[gpui::test]
+fn test_sticky_avatar_updates_same_frame_on_inline_image_zoom_overflow_and_underflow(
+    cx: &mut TestAppContext,
+) {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+    use std::io::Cursor;
+
+    cx.update(text_input::bind_keys);
+    cx.update(crate::chat_view::bind_chat_keys);
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items.clear();
+        v.apply_ops(vec![crate::model::ListOp::Reset(0)]);
+        v
+    });
+    let cx = &mut cx;
+
+    // Choose a viewport height where the conversation slightly overflows at 1.0x
+    // (`max_offset ~ 1-4px`, so `inline_y = row0_y + 14px >= 8px`, not sticking yet),
+    // and zooming the image in pushes row 0 above `sticky_top` (`inline_y < 8px`) in one frame.
+    let img = image::RgbaImage::from_pixel(1200, 750, image::Rgba([80, 160, 200, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode png");
+
+    cx.simulate_resize(gpui::size(px(1000.), px(520.)));
+
+    let img_item_id = cx.update(|window, cx| {
+        let img_id = view.update(cx, |v, cx| {
+            v.input_state.update(cx, |input, cx| {
+                input.insert_image_bytes(
+                    png_bytes.clone(),
+                    "image/png",
+                    gpui::ImageFormat::PNG,
+                    window,
+                    cx,
+                );
+                input.insert_text_at_cursor("caption line 1\ncaption line 2", cx);
+            });
+            v.submit_input(cx);
+            let ops = v.model.apply_acp_notification(SessionNotification::new(
+                SessionId::new("s-sticky-sync"),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("Reply line 1\nReply line 2\nReply line 3\nReply line 4"),
+                ))),
+            ));
+            v.apply_ops(ops);
+            let finish_ops = v.model.finish_acp_turn("end_turn");
+            v.apply_ops(finish_ops);
+            v.model
+                .items
+                .iter()
+                .find(|b| b.kind() == crate::model::BlockKind::Image)
+                .expect("image item")
+                .id
+        });
+        window.draw(cx).clear(cx);
+        img_id
+    });
+    cx.run_until_parked();
+
+    // Measure natural total height at 1.0x, then set viewport height to `total_h - 2px`
+    // so the list is bottom-pinned (`alignment == Bottom`, `scroll_anchor == None`) with
+    // row 0 at `y = -2px` -> `inline_y = 12px >= sticky_top (8px)` (non-sticky).
+    let total_h = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let composer_b = v
+            .row_bounds(v.model.items.len())
+            .expect("composer row bounds");
+        let row0_b = v.row_bounds(0).expect("row 0 bounds");
+        let content_h = f32::from(composer_b.bottom() - row0_b.top());
+        let chrome_h = f32::from(window.viewport_size().height - vp.size.height);
+        content_h + chrome_h
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px((total_h - 2.0).max(200.0))));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.scroll_to_end();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds before zoom");
+        let inline_y = row0.origin.y - vp.origin.y + px(14.);
+        assert!(
+            !v.scroll.is_top_aligned && inline_y >= px(8.),
+            "setup requires bottom-pinned list with inline_y >= 8px (is_top_aligned={}, inline_y={inline_y:?})",
+            v.scroll.is_top_aligned
+        );
+        assert!(!v.scroll.last_render_sticky.is_sticking);
+    });
+
+    // Frame 1 of zoom IN (single draw, no follow-up notify):
+    // ChatList shifts row 0 upward past sticky_top; sticky overlay + InlineAvatarSlot
+    // must flip in lockstep on THIS exact frame (zero 1-frame avatar jump above 8px).
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.zoom_inline_image_by(img_item_id, 1.5, 0.0, cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds on zoom frame 1");
+        let inline_y = row0.origin.y - vp.origin.y + px(14.);
+        assert!(
+            inline_y < px(8.),
+            "zoomed image should push row 0 inline_y below sticky_top on frame 1 (got {inline_y:?})"
+        );
+        let post_sticky = v.compute_sticky_avatar();
+        assert!(post_sticky.is_sticking);
+        assert_eq!(
+            v.scroll.last_render_sticky, post_sticky,
+            "sticky avatar must engage on frame 1 with zero lag"
+        );
+        assert_eq!(
+            *v.scroll.frame_sticky.borrow(),
+            post_sticky,
+            "InlineAvatarSlot must observe updated sticky state before paint on frame 1"
+        );
+    });
+
+    // Frame 1 of zoom reset (single draw, no follow-up notify):
+    // Row 0 drops back below sticky_top; sticky overlay must disengage and InlineAvatarSlot
+    // must resume painting the inline avatar on THIS exact frame.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.reset_inline_image_zoom(img_item_id, cx);
+        });
+        window.draw(cx).clear(cx);
+        let v = view.read(cx);
+        let vp = v.list_state.viewport_bounds();
+        let row0 = v.row_bounds(0).expect("row 0 bounds on reset frame 1");
+        let inline_y = row0.origin.y - vp.origin.y + px(14.);
+        assert!(
+            inline_y >= px(8.),
+            "resetting image zoom should restore inline_y >= sticky_top on frame 1 (got {inline_y:?})"
+        );
+        let post_sticky = v.compute_sticky_avatar();
+        assert!(!post_sticky.is_sticking);
+        assert_eq!(
+            v.scroll.last_render_sticky, post_sticky,
+            "sticky avatar must disengage on frame 1 with zero lag"
+        );
+        assert_eq!(
+            *v.scroll.frame_sticky.borrow(),
+            post_sticky,
+            "InlineAvatarSlot must resume painting inline avatar on frame 1"
+        );
+    });
 }

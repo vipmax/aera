@@ -176,6 +176,7 @@ impl AeraApp {
                     this.close_project_popover(cx);
                     this.close_branch_popover(cx);
                     this.close_settings_popup(cx);
+                    this.close_all_agent_popovers(cx);
                 }),
             )
             .when_some(linux_left_controls, gpui::ParentElement::child)
@@ -192,6 +193,7 @@ impl AeraApp {
                                 cx.listener(|this, _, _, cx| {
                                     this.close_project_popover(cx);
                                     this.close_branch_popover(cx);
+                                    this.close_all_agent_popovers(cx);
                                     cx.stop_propagation();
                                 }),
                             )
@@ -308,6 +310,7 @@ impl AeraApp {
                             .child(
                                 div()
                                     .id("toolbar-project-picker")
+                                    .debug_selector(|| "toolbar-project-picker".to_string())
                                     .h(aera_ui::rem_px(26.0))
                                     .px(px(6.0))
                                     .rounded(px(7.0))
@@ -1069,6 +1072,8 @@ impl AeraApp {
         req: aera_agent_chat::OpenImageViewerRequested,
         cx: &mut Context<Self>,
     ) {
+        self.close_all_agent_popovers(cx);
+        self.close_video_viewer(None, cx);
         let chat_theme = self.agent_store.read(cx).theme().clone();
         let viewer = cx.new(|cx| aera_agent_chat::ImageViewerModal::new(req, chat_theme, cx));
         let sub = cx.subscribe(
@@ -1100,6 +1105,143 @@ impl AeraApp {
             }
         }
         cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_video_viewer(&self) -> bool {
+        self.video_viewer.is_some()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn has_video_viewer(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn open_video_viewer(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        aera_agent_chat::pause_active_inline_video(cx);
+        self.close_all_agent_popovers(cx);
+        self.close_image_viewer(None, cx);
+        self.close_video_viewer(None, cx);
+        let Some(player) = crate::video_player::MacVideoPlayer::open(&path) else {
+            cx.open_with_system(&path);
+            return;
+        };
+        let chat_theme = self.agent_store.read(cx).theme().clone();
+        let modal_entity =
+            cx.new(|cx| crate::video_viewer::VideoViewerModal::new(path, player, chat_theme, cx));
+        let sub = cx.subscribe(
+            &modal_entity,
+            |this, _, ev: &crate::video_viewer::VideoViewerEvent, cx| match ev {
+                crate::video_viewer::VideoViewerEvent::Closed => {
+                    this.video_viewer = None;
+                    this.video_viewer_sub = None;
+                    cx.notify();
+                }
+                crate::video_viewer::VideoViewerEvent::OpenWithSystem(fallback_path) => {
+                    this.video_viewer = None;
+                    this.video_viewer_sub = None;
+                    cx.open_with_system(fallback_path);
+                    cx.notify();
+                }
+                crate::video_viewer::VideoViewerEvent::RevealInFileManager(reveal_path) => {
+                    if this.active_remote_project.is_none() && reveal_path.exists() {
+                        cx.reveal_path(reveal_path);
+                    }
+                }
+                crate::video_viewer::VideoViewerEvent::SendFrameToChat(png_bytes) => {
+                    if let Some(chat) = this.active_chat_view(cx) {
+                        let bytes = png_bytes.clone();
+                        chat.update(cx, |cv, cx| {
+                            cv.input_state.update(cx, |input, cx| {
+                                input.insert_image_bytes_headless(
+                                    bytes,
+                                    "image/png",
+                                    gpui::ImageFormat::PNG,
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                }
+            },
+        );
+        self.video_viewer = Some(modal_entity);
+        self.video_viewer_sub = Some(sub);
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn close_video_viewer(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(viewer) = self.video_viewer.take() else {
+            return;
+        };
+        self.video_viewer_sub = None;
+        let prev = viewer.update(cx, |v, _| {
+            v.pause_playback();
+            v.previous_focus.take()
+        });
+        if let (Some(win), Some(prev)) = (window, prev) {
+            win.focus(&prev, cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn close_video_viewer(
+        &mut self,
+        _window: Option<&mut Window>,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn zoom_video_viewer_in(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(viewer) = &self.video_viewer {
+            viewer.update(cx, crate::video_viewer::VideoViewerModal::zoom_in);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn zoom_video_viewer_in(&mut self, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn zoom_video_viewer_out(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(viewer) = &self.video_viewer {
+            viewer.update(cx, crate::video_viewer::VideoViewerModal::zoom_out);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn zoom_video_viewer_out(&mut self, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn reset_video_viewer_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(viewer) = &self.video_viewer {
+            viewer.update(cx, crate::video_viewer::VideoViewerModal::set_fit);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn reset_video_viewer_zoom(&mut self, _cx: &mut Context<Self>) -> bool {
+        false
     }
 
     pub(super) fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -27,6 +27,9 @@ mod settings_view;
 mod storage;
 mod theme;
 mod update;
+#[cfg(target_os = "macos")]
+mod video_player;
+mod video_viewer;
 mod watcher;
 mod widgets;
 mod workspace;

@@ -724,7 +724,7 @@ impl ChatView {
         let drafts = self.inline_drafts_for_item(item_id, cx);
 
         let body: AnyElement = if showing_code {
-            self.render_mermaid_code_body(idx, item, &drafts, resolved_sel)
+            self.render_mermaid_code_body(idx, item, &drafts, resolved_sel, cx)
         } else {
             match status {
                 Some(
@@ -848,7 +848,7 @@ impl ChatView {
                             .text_color(t.danger)
                             .child(format!("Mermaid render error: {err}")),
                     )
-                    .child(self.render_mermaid_code_body(idx, item, &drafts, resolved_sel))
+                    .child(self.render_mermaid_code_body(idx, item, &drafts, resolved_sel, cx))
                     .into_any_element(),
             }
         };
@@ -901,14 +901,16 @@ impl ChatView {
         item: &ChatBlockItem,
         drafts: &[super::RenderableInlineDraft],
         resolved_sel: Option<ResolvedSelection>,
+        cx: &gpui::App,
     ) -> AnyElement {
         let super::CachedCodeRender {
             raw,
             highlights: base_hl,
             ..
         } = self.cached_code_render(item);
-        let quote_ranges: Vec<Range<usize>> =
+        let mut quote_ranges: Vec<Range<usize>> =
             drafts.iter().map(|d| d.selected_range.clone()).collect();
+        quote_ranges.extend(self.extra_quote_highlights_for_item(item.id, cx));
         let sel_range = resolved_sel.and_then(|s| s.range_for_index(idx, raw.len()));
         let selectable = SelectableText::new(
             item.id,

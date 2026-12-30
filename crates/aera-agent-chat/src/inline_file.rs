@@ -27,12 +27,13 @@ pub const MAX_EMBEDDED_FILE_BYTES: u64 = 256 * 1024;
 pub(crate) const FOLDER_PILL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.35 1.5h5.15A1.25 1.25 0 0 1 14 5.75v6A1.25 1.25 0 0 1 12.75 13H3.25A1.25 1.25 0 0 1 2 11.75z"/></svg>"#;
 pub(crate) const PAPERCLIP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 7.45 7.45 13.2a3.3 3.3 0 0 1-4.67-4.67l6.1-6.1a2.15 2.15 0 0 1 3.04 3.04L5.9 11.5a1.05 1.05 0 0 1-1.48-1.48l5.35-5.35"/></svg>"#;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InlineFile {
     pub id: u64,
     pub path: Arc<Path>,
     pub name: SharedString,
     pub is_dir: bool,
+    pub zoom: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<InlineFile>() <= 56);
@@ -47,6 +48,7 @@ impl InlineFile {
             path,
             name,
             is_dir,
+            zoom: 1.0,
         }
     }
 
@@ -281,23 +283,27 @@ pub fn file_to_acp_content_block(
     ContentBlock::ResourceLink(ResourceLink::new(name.to_string(), uri))
 }
 
+pub(crate) type FilePillClickHandler =
+    Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>;
+
 /// Renders a compact inline file/directory pill.
 ///
-/// When `on_remove` is `Some`, a trailing `×` button is rendered for removing the pill in the
-/// composer. Clicking the pill itself does not open a viewer (pills are lightweight labels).
+/// When `on_open` is `Some`, left-clicking the pill opens the attachment (videos/audio in the
+/// player, images in the viewer, files in the editor), while `Shift+Click` still allows text
+/// selection to extend in editable inputs.
+/// When `remove_btn` is `Some`, a trailing `×` button is rendered for removing the pill in the
+/// composer without triggering `on_open`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_file_pill(
     id: impl Into<ElementId>,
     label: SharedString,
     icon_name: &str,
     is_dir: bool,
-    tooltip_path: SharedString,
+    tooltip_path: Option<SharedString>,
     is_selected: bool,
     theme: &ChatTheme,
-    remove_btn: Option<(
-        ElementId,
-        Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>,
-    )>,
+    on_open: Option<FilePillClickHandler>,
+    remove_btn: Option<(ElementId, FilePillClickHandler)>,
 ) -> gpui::Stateful<gpui::Div> {
     let icon_size = 13.0 * aera_ui::icon_scale();
     let icon_el: AnyElement = if is_dir {
@@ -314,16 +320,12 @@ pub(crate) fn render_file_pill(
     let bg = if is_selected {
         theme.selection_bg
     } else {
-        theme.surface
-    };
-    let border = if is_selected {
-        theme.accent
-    } else {
-        theme.border
+        theme.control
     };
     let hover_bg = theme.hover;
     let danger = theme.danger;
     let muted = theme.muted;
+    let is_clickable = on_open.is_some();
 
     div()
         .id(id)
@@ -334,13 +336,33 @@ pub(crate) fn render_file_pill(
         .pr(if remove_btn.is_some() { px(3.) } else { px(7.) })
         .rounded(px(6.))
         .bg(bg)
-        .border_1()
-        .border_color(border)
-        .cursor(CursorStyle::Arrow)
+        .cursor(if is_clickable {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::Arrow
+        })
+        .when(is_clickable && !is_selected, |d| {
+            d.hover(move |s| s.bg(hover_bg))
+        })
+        .when_some(on_open, |d, open| {
+            d.on_mouse_down(MouseButton::Left, |ev, _, cx| {
+                if !ev.modifiers.shift {
+                    cx.stop_propagation();
+                }
+            })
+            .on_click(move |ev, window, cx| {
+                if !ev.modifiers().shift {
+                    cx.stop_propagation();
+                    open(ev, window, cx);
+                }
+            })
+        })
         .flex()
         .items_center()
         .gap(px(5.))
-        .tooltip(move |_, cx| HeaderTooltip::new(tooltip_path.clone(), cx))
+        .when_some(tooltip_path, |d, tip| {
+            d.tooltip(move |_, cx| HeaderTooltip::new(tip.clone(), cx))
+        })
         .child(icon_el)
         .child(
             div()

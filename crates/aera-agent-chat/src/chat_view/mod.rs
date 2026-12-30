@@ -31,7 +31,6 @@ use crate::acp_client::{
 };
 #[cfg(debug_assertions)]
 use crate::acp_mock;
-use crate::blocks_ui::AuraState;
 use crate::chat_list::{ChatListState, chat_list_with_metrics};
 use crate::chat_search::{
     ChatSearchMatch, ChatSearchResults, ChatSearchState, recompute_matches_incremental_with_cache,
@@ -65,8 +64,8 @@ use crate::text_input::{
 use crate::theme::{CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, ChatTheme, SEARCH_ICON_SVG};
 use crate::turn_diff::{EditedFilesSummary, TurnCheckpoint, TurnDiffBackend, TurnDiffSnapshot};
 pub(crate) use tracking::{
-    ChatCaretOverlay, MarkComposerMounted, OffscreenComposerBridge, PostListSync, PrepaintReset,
-    QuoteBoundsRegistry, TrackQuoteBounds, TrackRowBounds,
+    ChatCaretOverlay, InlineAvatarSlot, MarkComposerMounted, OffscreenComposerBridge, PostListSync,
+    PrepaintReset, QuoteBoundsRegistry, StickyAvatarOverlay, TrackQuoteBounds, TrackRowBounds,
 };
 
 actions!(
@@ -132,7 +131,6 @@ pub fn bind_chat_keys(cx: &mut App) {
             RevertEditedFiles,
             Some("ChatView"),
         ),
-        aera_ui::key_binding(cx, "secondary-.", OpenConfigMenu, Some("ChatView")),
         aera_ui::key_binding(cx, "secondary-shift-m", OpenConfigMenu, Some("ChatView")),
         aera_ui::key_binding(
             cx,
@@ -218,6 +216,7 @@ pub(crate) struct StickyAvatarState {
 #[derive(Clone, Debug)]
 pub(crate) struct ConfigMenuState {
     pub anchor: Point<Pixels>,
+    pub trigger_bounds: Option<Bounds<Pixels>>,
     pub active_option_id: Option<String>,
     pub scroll_handle: ScrollHandle,
     pub search_open: bool,
@@ -303,6 +302,12 @@ pub struct WorkingTreeChanged;
 
 impl EventEmitter<WorkingTreeChanged> for ChatView {}
 
+pub use self::context_menu::{FilePathAction, FilePathActionRequested, PromptFileActionRequested};
+pub(crate) use self::context_menu::{
+    LinkContextMenuState, context_menu_card, context_menu_divider, context_menu_row,
+    is_markdown_file_path, open_label_for_path, reveal_in_file_manager_label,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewMarkdownRequested {
     pub path: String,
@@ -317,6 +322,8 @@ pub struct OpenFileRequested {
 }
 
 impl EventEmitter<OpenFileRequested> for ChatView {}
+
+impl EventEmitter<FilePathActionRequested> for ChatView {}
 
 impl EventEmitter<OpenImageViewerRequested> for ChatView {}
 
@@ -582,6 +589,7 @@ pub(crate) struct CachedToolHeader {
     pub(crate) flag: bool,
     pub(crate) elapsed_secs: Option<u32>,
     pub(crate) first_diff_path: Box<str>,
+    pub(crate) file_icon_path: Option<SharedString>,
     pub(crate) diff_count: usize,
     pub(crate) added_lines: usize,
     pub(crate) deleted_lines: usize,
@@ -618,11 +626,13 @@ pub(crate) struct CachedEditedFilesCard {
 pub(crate) struct ChatScrollState {
     pub(crate) autoscroll_active: bool,
     pub(crate) last_render_sticky: StickyAvatarState,
+    pub(crate) frame_sticky: Rc<RefCell<StickyAvatarState>>,
     pub(crate) last_render_scrolled_up: bool,
     pub(crate) is_top_aligned: bool,
     pub(crate) follow_tail_on_overflow: bool,
     /// Prevents `sync_after_list_prepaint` from jumping to tail when a user expands
-    /// a `ToolGroup` (`working` / `worked`) that causes a short chat to overflow.
+    /// a `ToolGroup` (`working` / `worked`) or zooms an inline image / diagram that
+    /// causes a short chat to overflow.
     pub(crate) suppress_follow_tail_on_overflow: bool,
     pub(crate) pending_restore_focus: bool,
     pub(crate) pending_restore_focus_from: Vec<FocusHandle>,
@@ -697,6 +707,7 @@ pub(crate) struct ChatUiOverlays {
     pub(crate) checkpoint_menu: Option<CheckpointMenuState>,
     pub(crate) checkpoint_menu_focus: FocusHandle,
     pub(crate) selection_menu: Option<Point<Pixels>>,
+    pub(crate) link_menu: Option<LinkContextMenuState>,
     pub(crate) saved_config_options: BTreeMap<String, String>,
 }
 
@@ -721,6 +732,18 @@ pub(crate) struct ChatRenderCache {
     pub(crate) last_pruned_image_state: Cell<(usize, usize, usize, usize)>,
     pub(crate) tool_mb_theme: Arc<aera_multibuffer::MultiBufferTheme>,
     pub(crate) inline_images: Rc<RefCell<BoundedInlineImageCache>>,
+    pub(crate) inline_videos: RefCell<
+        HashMap<
+            crate::inline_video::InlineVideoSlotKey,
+            (
+                PathBuf,
+                Entity<crate::inline_video::InlineVideoView>,
+                Subscription,
+            ),
+        >,
+    >,
+    pub(crate) failed_inline_videos:
+        RefCell<HashSet<(crate::inline_video::InlineVideoSlotKey, PathBuf)>>,
     pub(crate) markdown_images: RefCell<crate::blocks_ui::MarkdownImageCache>,
     pub(crate) text: RefCell<BoundedBlockCache<CachedTextBlock>>,
     pub(crate) code: RefCell<BoundedBlockCache<CachedCodeBlock>>,
@@ -777,6 +800,8 @@ impl ChatRenderCache {
         self.table_scrolls.borrow_mut().clear();
         self.mermaid.borrow_mut().clear(cx);
         self.inline_images.borrow_mut().clear(Some(cx));
+        self.inline_videos.borrow_mut().clear();
+        self.failed_inline_videos.borrow_mut().clear();
         self.markdown_images.borrow_mut().clear();
         self.mermaid_states.borrow_mut().clear();
         self.pending_mermaid_retain.set(false);
@@ -912,6 +937,8 @@ pub(crate) struct ComposerQueueState {
     pub(crate) next_notice_id: u64,
     pub(crate) queued_prompts: Vec<QueuedPrompt>,
     pub(crate) next_queued_id: u64,
+    pub(crate) queue_revision: u64,
+    pub(crate) dispatch_on_connect: bool,
     pub(crate) inline_quote_drafts: Vec<InlineQuoteDraft>,
     pub(crate) next_inline_quote_id: u64,
 }
@@ -941,6 +968,7 @@ pub struct ChatView {
     pub theme: ChatTheme,
     pub layout_widths: ChatLayoutWidths,
     pub smooth_scroll_enabled: bool,
+    pub(crate) is_remote_session: bool,
     pub notifications_enabled: bool,
     show_titlebar: bool,
     pub(crate) scroll: ChatScrollState,
@@ -982,6 +1010,7 @@ pub(super) fn tool_multibuffer_theme(chat_theme: &ChatTheme) -> aera_multibuffer
 
 mod acp;
 mod auth;
+mod context_menu;
 mod elicitation_ui;
 mod inline_quotes;
 pub(crate) mod popovers;
@@ -1123,17 +1152,43 @@ impl ChatView {
         self.schedule_live_turn_diff(cx);
     }
 
-    pub fn draft_revision(&self, cx: &App) -> (u64, u64) {
-        self.input_state.read(cx).draft_revision()
+    pub fn draft_revision(&self, cx: &App) -> (u64, u64, u64) {
+        let (content_rev, zoom_rev) = self.input_state.read(cx).draft_revision();
+        let mut queue_rev = self.queue.queue_revision;
+        for queued in &self.queue.queued_prompts {
+            let (q_content_rev, q_zoom_rev) = queued.input.read(cx).draft_revision();
+            queue_rev = queue_rev
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(queued.id)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(q_content_rev)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(q_zoom_rev);
+        }
+        if !self.queue.queued_prompts.is_empty() && queue_rev == 0 {
+            queue_rev = 1;
+        }
+        (content_rev, zoom_rev, queue_rev)
     }
 
     pub fn has_composer_draft(&self, cx: &App) -> bool {
         self.input_state.read(cx).has_draft_content()
+            || self
+                .queue
+                .queued_prompts
+                .iter()
+                .any(|q| q.input.read(cx).has_draft_content())
     }
 
     pub fn to_persisted_session(&self, cx: &App) -> crate::model::PersistedChatSession {
         let mut session = self.to_persisted_session_with_subagents(cx);
         session.composer_draft = self.input_state.read(cx).to_persisted_draft();
+        session.queued_prompts = self
+            .queue
+            .queued_prompts
+            .iter()
+            .filter_map(|q| q.input.read(cx).to_persisted_draft())
+            .collect();
         session
     }
 
@@ -1145,8 +1200,8 @@ impl ChatView {
     ) -> Self {
         self.model.session_id =
             agent_client_protocol::v1::schema::SessionId::new(session_id.to_string());
-        let (op, composer_draft, persisted_subagents) = self.model.restore_session(items_json);
-        self.apply_ops(vec![op]);
+        let restored = self.model.restore_session(items_json);
+        self.apply_ops(vec![restored.list_op]);
         if !self.model.items.is_empty() {
             let total = self.model.items.len() + 1;
             self.list_state = ChatListState::new(total, ListAlignment::Bottom, CHAT_LIST_OVERDRAW)
@@ -1155,14 +1210,22 @@ impl ChatView {
                 .set_smooth_scroll_enabled(self.smooth_scroll_enabled);
             self.scroll.is_top_aligned = false;
         }
-        if let Some(draft) = composer_draft {
+        let mut restored_composer = false;
+        if let Some(draft) = restored.composer_draft {
             self.input_state.update(cx, |input, cx| {
                 input.restore_persisted_draft(&draft, cx);
             });
+            restored_composer = true;
+        }
+        if !restored.queued_prompts.is_empty() {
+            self.restore_persisted_queued_prompts(&restored.queued_prompts, cx);
+            restored_composer = true;
+        }
+        if restored_composer {
             self.remeasure_composer_row();
         }
-        if !persisted_subagents.is_empty() {
-            self.restore_persisted_subagents(persisted_subagents, cx);
+        if !restored.subagents.is_empty() {
+            self.restore_persisted_subagents(restored.subagents, cx);
         }
         self
     }
@@ -1312,6 +1375,11 @@ impl ChatView {
         self
     }
 
+    pub fn with_remote_session(mut self, is_remote: bool) -> Self {
+        self.is_remote_session = is_remote;
+        self
+    }
+
     pub fn set_smooth_scroll(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.smooth_scroll_enabled == enabled
             && self.list_state.smooth_scroll_enabled() == enabled
@@ -1342,6 +1410,28 @@ impl ChatView {
         }
     }
 
+    pub fn dismiss_popovers(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_config_menu(cx);
+        let mut changed = false;
+        if self.overlays.checkpoint_menu.take().is_some() {
+            if self.scroll.pending_focus_handle.as_ref()
+                == Some(&self.overlays.checkpoint_menu_focus)
+            {
+                self.scroll.pending_focus_handle = None;
+            }
+            changed = true;
+        }
+        changed |= self.overlays.selection_menu.take().is_some();
+        changed |= self.overlays.link_menu.take().is_some();
+        changed |= self.avatars.popover.take().is_some();
+        if changed {
+            cx.notify();
+        }
+        for child in self.subagents.views.values() {
+            child.update(cx, Self::dismiss_popovers);
+        }
+    }
+
     pub fn open_image_viewer(
         &mut self,
         req: OpenImageViewerRequested,
@@ -1349,6 +1439,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         cx.emit(req.clone());
+        self.clear_hover_state();
         if self.overlays.external_image_viewer {
             return;
         }
@@ -1388,6 +1479,7 @@ impl ChatView {
                 width,
                 height,
                 title: Some(title),
+                source_path: None,
             });
         }
         if let Some(req) = OpenImageViewerRequested::gallery(items, current_index.unwrap_or(0)) {
@@ -1512,6 +1604,8 @@ impl ChatView {
             img_mut.zoom = crate::inline_image::persisted_inline_zoom(next);
             self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
         }
+        self.scroll.suppress_follow_tail_on_overflow = true;
+        self.scroll.follow_tail_on_overflow = false;
         self.apply_ops(vec![ListOp::Remeasure(ix..ix + 1)]);
         self.overlays
             .zoom_pill
@@ -1531,9 +1625,110 @@ impl ChatView {
         {
             removed_zoom = true;
             self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
+            self.scroll.suppress_follow_tail_on_overflow = true;
+            self.scroll.follow_tail_on_overflow = false;
             self.apply_ops(vec![ListOp::Remeasure(ix..ix + 1)]);
         }
         let removed_timer = self.overlays.zoom_pill.clear_for(item_id);
+        if removed_zoom || removed_timer {
+            cx.notify();
+        }
+    }
+
+    pub fn zoom_inline_video_by(
+        &mut self,
+        item_id: u64,
+        file_ix: usize,
+        factor: f32,
+        snap_threshold: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.id == item_id && b.kind() == BlockKind::Files)
+        else {
+            return;
+        };
+        let Some(file) = self.model.items[ix]
+            .as_files()
+            .and_then(|f| f.files.get(file_ix))
+        else {
+            return;
+        };
+        let cur = file
+            .zoom
+            .and_then(crate::inline_image::persisted_inline_zoom)
+            .unwrap_or(1.0);
+        let key = crate::inline_video::InlineVideoSlotKey::Sent { item_id, file_ix };
+        let (nat_w, nat_h) = self
+            .render_cache
+            .inline_videos
+            .borrow()
+            .get(&key)
+            .map_or(INLINE_IMAGE_FALLBACK_SIZE, |(_, ent, _)| {
+                ent.read(cx).natural_size()
+            });
+        let (base_w, base_h) = fit_inline_image_size(nat_w, nat_h);
+        let avail_w = self.inline_image_avail_width();
+        let next = step_inline_zoom(
+            cur,
+            factor,
+            base_w,
+            base_h,
+            nat_w,
+            nat_h,
+            avail_w,
+            snap_threshold,
+        );
+        if (next - cur).abs() < 0.001 {
+            return;
+        }
+        if let Some(file_mut) = self.model.items[ix]
+            .as_files_mut()
+            .and_then(|f| f.files.get_mut(file_ix))
+        {
+            file_mut.zoom = crate::inline_image::persisted_inline_zoom(next);
+            self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
+        }
+        let pill_key = item_id.wrapping_mul(1024).wrapping_add(file_ix as u64);
+        self.scroll.suppress_follow_tail_on_overflow = true;
+        self.scroll.follow_tail_on_overflow = false;
+        self.render_cache.row_cache.remove(item_id);
+        self.apply_ops(vec![ListOp::Remeasure(ix..ix + 1)]);
+        self.overlays
+            .zoom_pill
+            .flash(pill_key, cx, |v| &mut v.overlays.zoom_pill);
+        cx.notify();
+    }
+
+    pub fn reset_inline_video_zoom(
+        &mut self,
+        item_id: u64,
+        file_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut removed_zoom = false;
+        if let Some(ix) = self
+            .model
+            .items
+            .iter()
+            .rposition(|b| b.id == item_id && b.kind() == BlockKind::Files)
+            && let Some(file) = self.model.items[ix]
+                .as_files_mut()
+                .and_then(|f| f.files.get_mut(file_ix))
+            && file.zoom.take().is_some()
+        {
+            removed_zoom = true;
+            self.model.metadata_revision = self.model.metadata_revision.wrapping_add(1);
+            self.scroll.suppress_follow_tail_on_overflow = true;
+            self.scroll.follow_tail_on_overflow = false;
+            self.render_cache.row_cache.remove(item_id);
+            self.apply_ops(vec![ListOp::Remeasure(ix..ix + 1)]);
+        }
+        let pill_key = item_id.wrapping_mul(1024).wrapping_add(file_ix as u64);
+        let removed_timer = self.overlays.zoom_pill.clear_for(pill_key);
         if removed_zoom || removed_timer {
             cx.notify();
         }
@@ -1813,6 +2008,10 @@ impl ChatView {
         let sub_img = cx.subscribe(&input_state, |this, _, ev: &OpenImageRequested, cx| {
             this.open_prompt_image_viewer(ev, cx);
         });
+        let sub_file_act =
+            cx.subscribe(&input_state, |_, _, ev: &PromptFileActionRequested, cx| {
+                Self::handle_prompt_file_action(ev, cx);
+            });
         let mut last_input_layout_rev = input_state.read(cx).layout_revision();
         let mut last_input_draft_rev = input_state.read(cx).draft_revision();
         let mut last_input_user_rev = input_state.read(cx).user_input_revision();
@@ -1880,6 +2079,7 @@ impl ChatView {
             theme,
             layout_widths: ChatLayoutWidths::default(),
             smooth_scroll_enabled: true,
+            is_remote_session: false,
             notifications_enabled: false,
             show_titlebar: init.show_titlebar,
             scroll: ChatScrollState {
@@ -1890,6 +2090,12 @@ impl ChatView {
                     is_sticking: false,
                     sticky_y: px(8.),
                 },
+                frame_sticky: Rc::new(RefCell::new(StickyAvatarState {
+                    active_turn_id: None,
+                    active_role: AuthorRole::Agent,
+                    is_sticking: false,
+                    sticky_y: px(8.),
+                })),
                 last_render_scrolled_up: false,
                 is_top_aligned: init.list_alignment == ListAlignment::Top,
                 follow_tail_on_overflow: false,
@@ -1950,6 +2156,7 @@ impl ChatView {
                 checkpoint_menu: None,
                 checkpoint_menu_focus: cx.focus_handle(),
                 selection_menu: None,
+                link_menu: None,
                 saved_config_options: BTreeMap::new(),
             },
             render_cache: ChatRenderCache {
@@ -1962,6 +2169,8 @@ impl ChatView {
                 last_pruned_image_state: Cell::new((0, 0, 0, 0)),
                 tool_mb_theme,
                 inline_images: Rc::new(RefCell::new(BoundedInlineImageCache::new())),
+                inline_videos: RefCell::new(HashMap::new()),
+                failed_inline_videos: RefCell::new(HashSet::new()),
                 markdown_images: RefCell::new(crate::blocks_ui::MarkdownImageCache::default()),
                 text: RefCell::new(BoundedBlockCache::new()),
                 code: RefCell::new(BoundedBlockCache::new()),
@@ -2013,6 +2222,8 @@ impl ChatView {
                 next_notice_id: 1,
                 queued_prompts: Vec::new(),
                 next_queued_id: 1,
+                queue_revision: 0,
+                dispatch_on_connect: false,
                 inline_quote_drafts: Vec::new(),
                 next_inline_quote_id: 1,
             },
@@ -2023,6 +2234,7 @@ impl ChatView {
             _subscriptions: vec![
                 sub_submit,
                 sub_img,
+                sub_file_act,
                 sub_input,
                 sub_search,
                 sub_config_filter,
@@ -2060,6 +2272,10 @@ impl ChatView {
                 .find(|(row_ix, _)| *row_ix == ix)
                 .map(|(_, bounds)| *bounds)
         })
+    }
+
+    pub fn hovered_tool_row(&self) -> Option<u64> {
+        self.render_cache.hovered_tool_row.get()
     }
 
     pub(crate) fn is_composer_visible_in_viewport(&self) -> bool {
@@ -2144,6 +2360,9 @@ impl Render for ChatView {
         {
             self.overlays.selection_menu = None;
         }
+        if self.overlays.link_menu.is_some() && !chat_focused {
+            self.overlays.link_menu = None;
+        }
         let resolved_sel = self.selection_state.selection.and_then(|sel| {
             let (resolved, hint) = sel.resolve_with_hint(
                 &self.model.items,
@@ -2183,17 +2402,16 @@ impl Render for ChatView {
                     })
             })
             .flatten();
-        self.scroll.last_render_sticky = sticky.clone();
+        *self.scroll.frame_sticky.borrow_mut() = sticky.clone();
+        self.scroll.last_render_sticky = sticky;
         self.scroll.last_render_scrolled_up = scrolled_up;
 
         let entity = cx.entity().clone();
-        let sticky_for_list = sticky.clone();
         let chat_list =
             chat_list_with_metrics(self.list_state.clone(), move |metrics, window, cx| {
                 entity.update(cx, |this, cx| {
                     this.render_list_row_with_metrics(
                         metrics,
-                        &sticky_for_list,
                         resolved_sel,
                         interactive_caret,
                         window,
@@ -2202,34 +2420,7 @@ impl Render for ChatView {
                 })
             });
 
-        let sticky_aura_state = if sticky.is_sticking && sticky.active_role == AuthorRole::Agent {
-            if self.model.active_streaming_turn_id().is_some()
-                && sticky.active_turn_id == self.model.active_streaming_turn_id()
-            {
-                AuraState::Active
-            } else if self.overlays.fading_aura_turn.is_some()
-                && sticky.active_turn_id == self.overlays.fading_aura_turn
-            {
-                AuraState::Fading
-            } else {
-                AuraState::Hidden
-            }
-        } else {
-            AuraState::Hidden
-        };
-        let sticky_avatar_el = if sticky.is_sticking {
-            Some(div().absolute().left(px(18.)).top(sticky.sticky_y).child(
-                self.render_avatar_with_aura_for_turn(
-                    sticky.active_role,
-                    sticky.active_turn_id,
-                    sticky_aura_state,
-                    "chat-sticky-aura",
-                    cx,
-                ),
-            ))
-        } else {
-            None
-        };
+        let sticky_avatar_overlay = StickyAvatarOverlay::new(cx.weak_entity());
 
         let auth_empty_el = if has_messages_or_queue {
             None
@@ -2325,6 +2516,7 @@ impl Render for ChatView {
                         ))
                     },
                 )
+                .child(sticky_avatar_overlay)
                 .child({
                     let weak_sync = cx.weak_entity();
                     let weak_down = cx.weak_entity();
@@ -2382,7 +2574,6 @@ impl Render for ChatView {
                             .set_offset_from_scrollbar(Point::new(px(0.), target_y));
                     })
                 })
-                .when_some(sticky_avatar_el, gpui::ParentElement::child)
                 .when(self.search.open, |d| d.child(self.render_search_bar(cx)))
                 .when_some(toast_overlay, gpui::ParentElement::child)
                 .when(scrolled_up, |d| {
@@ -2396,6 +2587,7 @@ impl Render for ChatView {
                             .h(px(26.))
                             .rounded_full()
                             .bg(self.theme.control)
+                            .occlude()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2422,6 +2614,9 @@ impl Render for ChatView {
                 })
                 .when_some(self.overlays.selection_menu, |d, anchor| {
                     d.child(self.render_selection_menu(anchor, cx))
+                })
+                .when_some(self.overlays.link_menu.as_ref(), |d, menu| {
+                    d.child(self.render_link_context_menu(menu, cx))
                 })
                 .when_some(self.avatars.popover.as_ref(), |d, pop| {
                     d.child(self.render_avatar_popover(pop, cx))
@@ -2523,6 +2718,15 @@ impl Render for ChatView {
                         if ev.keystroke.key == "escape" {
                             this.overlays.last_escape_at = None;
                             this.close_selection_menu(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                })
+                .when(self.overlays.link_menu.is_some(), |d| {
+                    d.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.overlays.last_escape_at = None;
+                            this.close_link_context_menu(cx);
                             cx.stop_propagation();
                         }
                     }))

@@ -862,6 +862,7 @@ impl ChatView {
                 &drafts,
                 resolved_sel,
                 text_registry,
+                cx,
             ));
 
         if drafts.is_empty() {
@@ -892,11 +893,13 @@ impl ChatView {
         drafts: &[RenderableInlineDraft],
         resolved_sel: Option<ResolvedSelection>,
         text_registry: &Rc<RefCell<Vec<RenderedTextBlock>>>,
+        cx: &gpui::App,
     ) -> AnyElement {
         let t = &self.theme;
         if cached.parts.is_empty() {
             return div().into_any_element();
         }
+        let extra_quote_ranges = self.extra_quote_highlights_for_item(item_id, cx);
         let search_results = self.active_search_results();
         let item_sel = resolved_sel.and_then(|s| s.range_for_index(idx, cached.plain_len));
         let mut children: Vec<AnyElement> = Vec::with_capacity(cached.parts.len());
@@ -909,12 +912,17 @@ impl ChatView {
             let part_end = base_offset + plain.len();
             let part_range = base_offset..part_end;
             let part_sel = slice_range_for_segment(item_sel.clone(), &part_range);
-            let part_quotes: Vec<Range<usize>> = drafts
+            let mut part_quotes: Vec<Range<usize>> = drafts
                 .iter()
                 .filter_map(|d| {
                     slice_range_for_segment(Some(d.selected_range.clone()), &part_range)
                 })
                 .collect();
+            part_quotes.extend(
+                extra_quote_ranges
+                    .iter()
+                    .filter_map(|r| slice_range_for_segment(Some(r.clone()), &part_range)),
+            );
             SelectableText::new(
                 item_id,
                 idx,

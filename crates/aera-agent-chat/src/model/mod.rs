@@ -433,6 +433,8 @@ pub struct ToolCallBlock {
     pub status: ToolStatus,
     #[serde(default, skip_serializing_if = "str::is_empty")]
     pub title: Box<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -447,6 +449,68 @@ impl ToolCallBlock {
     #[inline]
     pub fn bump_revision(&mut self) {
         self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    /// Returns the target path when this is a `Read` tool call targeting a binary image file.
+    fn read_candidate_path(&self) -> Option<&str> {
+        if self.badge != ToolBadge::Read {
+            return None;
+        }
+        self.file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                let raw = self.title.trim();
+                let stripped = if raw
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("read "))
+                {
+                    raw[5..].trim()
+                } else {
+                    raw
+                };
+                let cleaned = stripped.trim_matches(|c| matches!(c, '`' | '\'' | '"'));
+                (!cleaned.is_empty()).then_some(cleaned)
+            })
+    }
+
+    #[must_use]
+    pub fn readable_image_path(&self) -> Option<&str> {
+        let candidate = self.read_candidate_path()?;
+        crate::inline_image::is_binary_image_path(std::path::Path::new(candidate))
+            .then_some(candidate)
+    }
+
+    /// Returns the target path when clicking this tool call should open an image file directly
+    /// (excludes failed reads so users can still inspect the error output inline).
+    #[must_use]
+    pub fn openable_image_path(&self) -> Option<&str> {
+        if self.status == ToolStatus::Failed {
+            return None;
+        }
+        self.readable_image_path()
+    }
+
+    /// Returns the target path when this `Read` tool call points to a binary image, video, or audio file.
+    #[must_use]
+    pub fn readable_media_path(&self) -> Option<&str> {
+        let candidate = self.read_candidate_path()?;
+        let path = std::path::Path::new(candidate);
+        (crate::inline_image::is_binary_image_path(path)
+            || crate::inline_image::is_video_path(path)
+            || crate::inline_image::is_audio_path(path))
+        .then_some(candidate)
+    }
+
+    /// Returns the target path when clicking this tool call should open an image or video directly
+    /// (excludes failed reads so users can still inspect the error output inline).
+    #[must_use]
+    pub fn openable_media_path(&self) -> Option<&str> {
+        if self.status == ToolStatus::Failed {
+            return None;
+        }
+        self.readable_media_path()
     }
 
     #[must_use]
@@ -594,15 +658,17 @@ impl ImageBlock {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileAttachment {
     pub path: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileAttachmentsBlock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileAttachment>,
@@ -1348,7 +1414,7 @@ pub struct PersistedDraftImage {
     pub zoom: Option<f32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedDraftFile {
     pub path: String,
     pub name: String,
@@ -1357,6 +1423,8 @@ pub struct PersistedDraftFile {
     /// Zero-based index among all `\u{FFFC}` attachment markers in `PersistedComposerDraft::text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
 }
 
 /// Persisted child subagent session stored inside the parent's [`PersistedChatSession`].
@@ -1396,6 +1464,8 @@ pub struct PersistedChatSession {
     pub active_msg_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer_draft: Option<PersistedComposerDraft>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_prompts: Vec<PersistedComposerDraft>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<PersistedSubagentSession>,
 }
@@ -1670,9 +1740,9 @@ pub use subagents::{
 
 use tool_extract::{
     apply_snapshot_diff, apply_tool_update_fields, extract_full_path, extract_text_from_block,
-    extract_tool_diffs, format_tool_detail, is_image_mime, is_raster_image_uri,
-    pluralize_group_category, push_text_from_block, resolve_tool_title, short_file_label,
-    tool_kind_group_label,
+    extract_tool_diffs, extract_tool_file_path, format_tool_detail, is_image_mime,
+    is_raster_image_uri, merge_tool_file_path, pluralize_group_category, push_text_from_block,
+    resolve_tool_title, short_file_label, tool_kind_group_label,
 };
 
 impl ChatSessionModel {

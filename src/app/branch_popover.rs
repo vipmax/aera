@@ -121,6 +121,7 @@ impl AeraApp {
         self.branch_popover.open = !self.branch_popover.open;
         self.branch_popover.worktree_error = None;
         if self.branch_popover.open {
+            self.close_all_agent_popovers(cx);
             self.branch_popover.new_worktree_open = false;
             self.branch_popover
                 .filter_input

@@ -491,6 +491,7 @@ fn compact_tool_row_falls_back_to_detail_when_persisted_search_title_is_empty(
                     badge: ToolBadge::Search,
                     status: ToolStatus::Completed,
                     title: "".into(),
+                    file_path: None,
                     detail: "### Overview: Automated GUI App Demo Recording\nMore text".to_string(),
                     diffs: Vec::new(),
                     body_blob: None,
@@ -759,6 +760,7 @@ fn tool_group_and_tool_call_hover_highlights_and_suppresses_on_scroll(
                 badge: ToolBadge::Read,
                 status: ToolStatus::Completed,
                 title: "Read src/main.rs".into(),
+                file_path: None,
                 detail: "fn main() {}".to_string(),
                 diffs: Vec::new(),
                 body_blob: None,
@@ -830,4 +832,664 @@ fn tool_group_and_tool_call_hover_highlights_and_suppresses_on_scroll(
         !cx.update(|_, cx| view.read(cx).list_state.is_hover_suppressed_on_scroll()),
         "deliberate pointer move must restore tool row hover"
     );
+}
+
+#[gpui::test]
+fn read_image_tool_row_click_context_menu_and_keyboard_actions(cx: &mut gpui::TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{Modifiers, MouseButton, point, px};
+
+    use crate::chat_view::{ChatView, OpenFileRequested, bind_chat_keys};
+    use crate::model::{ChatBlockItem, ListOp, ToolBadge, ToolCallBlock, ToolStatus};
+    use crate::selection::{ChatSelection, TextAnchor};
+    use crate::text_input;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    cx.update(aera_multibuffer::init);
+
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        let img_tool = ChatBlockItem::tool_call(
+            101,
+            1,
+            ToolCallBlock {
+                tool_id: "img-read".into(),
+                badge: ToolBadge::Read,
+                status: ToolStatus::Completed,
+                title: "bust_side135.png".into(),
+                file_path: Some("/abs/dir/bust_side135.png".into()),
+                detail: "Showing binary file of type image/png (MediaResolution=high)".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        )
+        .with_turn_bounds(true, false);
+        let rs_tool = ChatBlockItem::tool_call(
+            102,
+            1,
+            ToolCallBlock {
+                tool_id: "rs-read".into(),
+                badge: ToolBadge::Read,
+                status: ToolStatus::Completed,
+                title: "main.rs".into(),
+                file_path: Some("/abs/dir/main.rs".into()),
+                detail: "fn main() {}".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        )
+        .with_turn_bounds(false, false);
+        let failed_img_tool = ChatBlockItem::tool_call(
+            103,
+            1,
+            ToolCallBlock {
+                tool_id: "fail-img-read".into(),
+                badge: ToolBadge::Read,
+                status: ToolStatus::Failed,
+                title: "missing.png".into(),
+                file_path: Some("/abs/dir/missing.png".into()),
+                detail: "file not found".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        )
+        .with_turn_bounds(false, true);
+        v.model.items = vec![img_tool, rs_tool, failed_img_tool];
+        v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
+        v
+    });
+    let cx = &mut cx;
+
+    let opened: Rc<RefCell<Vec<OpenFileRequested>>> = Rc::new(RefCell::new(Vec::new()));
+    let opened_sub = Rc::clone(&opened);
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &OpenFileRequested, _| {
+            opened_sub.borrow_mut().push(ev.clone());
+        })
+    });
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let row_center = |cx: &mut gpui::VisualTestContext, idx: usize| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let b = view.read(cx).row_bounds(idx).expect("row bounds");
+            point(b.origin.x + px(140.), b.center().y)
+        })
+    };
+
+    // 1. Left-clicking completed `[Read] bust_side135.png` emits OpenFileRequested without expanding.
+    let img_pt = row_center(cx, 0);
+    cx.simulate_mouse_move(img_pt, None, Modifiers::default());
+    cx.simulate_mouse_down(img_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(img_pt, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        *opened.borrow(),
+        vec![OpenFileRequested {
+            path: "/abs/dir/bust_side135.png".to_string(),
+            line: None,
+        }]
+    );
+    assert!(!cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+
+    // 2. Left-clicking non-image `[Read] main.rs` toggles expansion without emitting OpenFileRequested.
+    let rs_pt = row_center(cx, 1);
+    cx.simulate_mouse_down(rs_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(rs_pt, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(cx.update(|_, cx| view.read(cx).model.items[1].expanded));
+
+    // 3. Left-clicking failed `[Read] missing.png` toggles expansion without emitting OpenFileRequested.
+    let fail_pt = row_center(cx, 2);
+    cx.simulate_mouse_down(fail_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(fail_pt, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(cx.update(|_, cx| view.read(cx).model.items[2].expanded));
+
+    // 4. Right-clicking `[Read] bust_side135.png` opens context menu with Open in Viewer + Show Output.
+    cx.simulate_mouse_down(img_pt, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(img_pt, MouseButton::Right, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("chat-link-menu").is_some());
+    let open_bounds = cx
+        .debug_bounds("link-ctx-open")
+        .expect("Open in Viewer menu row");
+    assert!(cx.debug_bounds("link-ctx-toggle-tool-output").is_some());
+    cx.simulate_mouse_down(
+        open_bounds.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        open_bounds.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 2);
+    assert!(!cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+
+    // Right-click again and click Show Output -> expands tool output.
+    cx.simulate_mouse_down(img_pt, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(img_pt, MouseButton::Right, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let toggle_bounds = cx
+        .debug_bounds("link-ctx-toggle-tool-output")
+        .expect("Show Output menu row");
+    cx.simulate_mouse_down(
+        toggle_bounds.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        toggle_bounds.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+    assert_eq!(opened.borrow().len(), 2);
+
+    // 5. Keyboard on `[Read] bust_side135.png`: Enter and Cmd+Enter open image; Space toggles output.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.model.items[0].expanded = false;
+            v.selection_state.selection = Some(ChatSelection::caret(TextAnchor {
+                item_id: 101,
+                offset: 0,
+            }));
+            window.focus(&v.focus_handle, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 3);
+    assert!(!cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+
+    cx.simulate_keystrokes(&aera_ui::adapt_test_keystrokes("cmd-enter"));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 4);
+    assert!(!cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+
+    cx.simulate_keystrokes("space");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 4);
+    assert!(cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+}
+
+#[gpui::test]
+fn read_video_tool_row_click_context_menu_and_keyboard_actions(cx: &mut gpui::TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{Modifiers, MouseButton, point, px};
+
+    use crate::chat_view::{ChatView, OpenFileRequested, bind_chat_keys};
+    use crate::model::{ChatBlockItem, ListOp, ToolBadge, ToolCallBlock, ToolStatus};
+    use crate::selection::{ChatSelection, TextAnchor};
+    use crate::text_input;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+    cx.update(aera_multibuffer::init);
+
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        let video_tool = ChatBlockItem::tool_call(
+            201,
+            1,
+            ToolCallBlock {
+                tool_id: "vid-read".into(),
+                badge: ToolBadge::Read,
+                status: ToolStatus::Completed,
+                title: "live_debug_option_right_slowmo.mp4".into(),
+                file_path: Some("/abs/dir/live_debug_option_right_slowmo.mp4".into()),
+                detail: "Showing binary file of type video/mp4".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        )
+        .with_turn_bounds(true, false);
+        let failed_video_tool = ChatBlockItem::tool_call(
+            202,
+            1,
+            ToolCallBlock {
+                tool_id: "vid-fail".into(),
+                badge: ToolBadge::Read,
+                status: ToolStatus::Failed,
+                title: "missing.mp4".into(),
+                file_path: Some("/abs/dir/missing.mp4".into()),
+                detail: "file not found".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 0,
+            },
+        )
+        .with_turn_bounds(false, true);
+        v.model.items = vec![video_tool, failed_video_tool];
+        v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
+        v
+    });
+    let cx = &mut cx;
+
+    let opened: Rc<RefCell<Vec<OpenFileRequested>>> = Rc::new(RefCell::new(Vec::new()));
+    let opened_sub = Rc::clone(&opened);
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &OpenFileRequested, _| {
+            opened_sub.borrow_mut().push(ev.clone());
+        })
+    });
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let row_center = |cx: &mut gpui::VisualTestContext, idx: usize| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let b = view.read(cx).row_bounds(idx).expect("row bounds");
+            point(b.origin.x + px(140.), b.center().y)
+        })
+    };
+
+    // 1. Left-clicking completed `[Read] live_debug_option_right_slowmo.mp4` emits OpenFileRequested.
+    let vid_pt = row_center(cx, 0);
+    cx.simulate_mouse_move(vid_pt, None, Modifiers::default());
+    cx.simulate_mouse_down(vid_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(vid_pt, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        *opened.borrow(),
+        vec![OpenFileRequested {
+            path: "/abs/dir/live_debug_option_right_slowmo.mp4".to_string(),
+            line: None,
+        }]
+    );
+    assert!(!cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+
+    // 2. Left-clicking failed `[Read] missing.mp4` expands error output instead of opening.
+    let fail_pt = row_center(cx, 1);
+    cx.simulate_mouse_down(fail_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(fail_pt, MouseButton::Left, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(cx.update(|_, cx| view.read(cx).model.items[1].expanded));
+
+    // 3. Right-clicking `[Read] *.mp4` opens context menu with Open + Show Output.
+    cx.simulate_mouse_down(vid_pt, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(vid_pt, MouseButton::Right, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("chat-link-menu").is_some());
+    assert!(cx.debug_bounds("link-ctx-open").is_some());
+    let toggle_bounds = cx
+        .debug_bounds("link-ctx-toggle-tool-output")
+        .expect("Show Output menu row");
+    cx.simulate_mouse_down(
+        toggle_bounds.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        toggle_bounds.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+
+    // 4. Keyboard Enter opens video; Space toggles output.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.model.items[0].expanded = false;
+            v.selection_state.selection = Some(ChatSelection::caret(TextAnchor {
+                item_id: 201,
+                offset: 0,
+            }));
+            window.focus(&v.focus_handle, cx);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 2);
+    assert!(!cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+
+    cx.simulate_keystrokes("space");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(opened.borrow().len(), 2);
+    assert!(cx.update(|_, cx| view.read(cx).model.items[0].expanded));
+}
+
+#[gpui::test]
+fn config_menu_overlay_clears_and_blocks_underlying_tool_row_hover(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, point, px};
+
+    use crate::chat_view::{ChatView, bind_chat_keys};
+    use crate::model::{
+        ChatBlockItem, ConfigOptionValue, ListOp, SessionConfigOption, ToolBadge, ToolCallBlock,
+        ToolStatus,
+    };
+    use crate::text_input;
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.config_options = vec![SessionConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            category: "model".to_string(),
+            current_value: "a".to_string(),
+            options: vec![
+                ConfigOptionValue {
+                    value: "a".to_string(),
+                    name: "Alpha".to_string(),
+                },
+                ConfigOptionValue {
+                    value: "b".to_string(),
+                    name: "Beta".to_string(),
+                },
+            ],
+        }];
+        v.model.items = vec![
+            ChatBlockItem::tool_call(
+                201,
+                1,
+                ToolCallBlock {
+                    tool_id: "cfg-hover-read".into(),
+                    badge: ToolBadge::Read,
+                    status: ToolStatus::Completed,
+                    title: "main.rs".into(),
+                    file_path: Some("/abs/main.rs".into()),
+                    detail: "fn main() {}".to_string(),
+                    diffs: Vec::new(),
+                    body_blob: None,
+                    content_revision: 0,
+                },
+            )
+            .with_turn_bounds(true, true),
+        ];
+        v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
+        v
+    });
+    let cx = &mut cx;
+
+    cx.update(|window, cx| {
+        window.activate_window();
+        window.draw(cx).clear(cx);
+        window.draw(cx).clear(cx);
+    });
+
+    let (tool_pt, backdrop_pt) = cx.update(|_, cx| {
+        let b = view.read(cx).row_bounds(0).expect("tool row bounds");
+        (
+            point(b.origin.x + px(120.), b.center().y),
+            point(b.right() - px(24.), b.center().y),
+        )
+    });
+
+    cx.simulate_mouse_move(tool_pt, None, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).render_cache.hovered_tool_row.get()),
+        Some(201)
+    );
+
+    // Opening config menu clears existing hover state immediately.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_config_menu(point(px(20.), px(20.)), cx);
+        });
+        window.draw(cx).clear(cx);
+        assert_eq!(view.read(cx).render_cache.hovered_tool_row.get(), None);
+    });
+
+    // Moving over both the popover card and the full-screen backdrop keeps the underlying
+    // list viewport unhovered and tool row hover cleared.
+    for pt in [tool_pt, backdrop_pt] {
+        cx.simulate_mouse_move(pt, None, Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let v = view.read(cx);
+            assert!(!v.list_state.is_viewport_hovered(window));
+            assert_eq!(v.render_cache.hovered_tool_row.get(), None);
+        });
+    }
+}
+
+#[test]
+fn resolve_tool_file_icon_path_handles_code_images_diffs_and_non_files() {
+    use super::compact_tool_row::resolve_tool_file_icon_path;
+    use crate::model::{ToolBadge, ToolCallBlock, ToolDiff, ToolStatus};
+
+    let make = |badge, title: &str, file_path: Option<&str>, diffs: Vec<ToolDiff>| ToolCallBlock {
+        tool_id: "t".into(),
+        badge,
+        status: ToolStatus::Completed,
+        title: title.into(),
+        file_path: file_path.map(Into::into),
+        detail: String::new(),
+        diffs,
+        body_blob: None,
+        content_revision: 0,
+    };
+
+    // Image read with file_path.
+    let img = make(
+        ToolBadge::Read,
+        "cross_side_v1.png",
+        Some("/abs/dir/cross_side_v1.png"),
+        Vec::new(),
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(&img, false),
+        Some("/abs/dir/cross_side_v1.png")
+    );
+
+    // Code edit with diff takes precedence over title.
+    let edit_diff = make(
+        ToolBadge::Edit,
+        "Edited 1 file",
+        None,
+        vec![ToolDiff {
+            path: "/abs/src/g9IdlePoses.js".to_string(),
+            old_text: None,
+            new_text: "export {}".to_string(),
+            hunks: Vec::new(),
+            added_lines: 1,
+            deleted_lines: 0,
+        }],
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(&edit_diff, true),
+        Some("/abs/src/g9IdlePoses.js")
+    );
+
+    // Extensionless file with diff still gets an icon.
+    let bin_diff = make(
+        ToolBadge::Tool,
+        "Edited script",
+        None,
+        vec![ToolDiff {
+            path: "bin/deploy".to_string(),
+            old_text: None,
+            new_text: "#!/bin/sh".to_string(),
+            hunks: Vec::new(),
+            added_lines: 1,
+            deleted_lines: 0,
+        }],
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(&bin_diff, true),
+        Some("bin/deploy")
+    );
+
+    // Legacy title-only fallbacks strip verb prefix and :line-range suffix.
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Read, "Read src/main.rs:10-20", None, vec![]),
+            false
+        ),
+        Some("src/main.rs")
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Edit, "g9WalkAvatar.js", None, vec![]),
+            false
+        ),
+        Some("g9WalkAvatar.js")
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(&make(ToolBadge::Read, "Makefile", None, vec![]), false),
+        Some("Makefile")
+    );
+
+    // Directories and prose titles do not get file icons.
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Read, "src/app/", Some("src/app/"), vec![]),
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Read, "src/app", Some("src/app"), vec![]),
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Read, "Read files in workspace", None, vec![]),
+            false
+        ),
+        None
+    );
+
+    // Non-file tools never get file icons unless they carry diffs.
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Run, "node g9IdlePoses.js", None, vec![]),
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Search, "cross_side_v1.png", None, vec![]),
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Think, "Initial rendering", None, vec![]),
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_tool_file_icon_path(
+            &make(ToolBadge::Fetch, "https://example.com/a.png", None, vec![]),
+            false
+        ),
+        None
+    );
+}
+
+#[gpui::test]
+fn compact_tool_row_caches_file_icons_for_code_and_images(cx: &mut gpui::TestAppContext) {
+    use crate::chat_view::ChatView;
+    use crate::model::{
+        AuthorRole, BlockPayload, ChatBlockItem, ListOp, ThoughtBlock, ToolBadge, ToolCallBlock,
+        ToolStatus,
+    };
+
+    let (view, mut cx) = cx.add_window_view(|window, cx| {
+        let mut v = ChatView::new(window, cx);
+        v.model.items = vec![
+            ChatBlockItem::tool_call(
+                301,
+                1,
+                ToolCallBlock {
+                    tool_id: "img".into(),
+                    badge: ToolBadge::Read,
+                    status: ToolStatus::Completed,
+                    title: "cross_side_v1.png".into(),
+                    file_path: Some("/abs/cross_side_v1.png".into()),
+                    detail: "image".to_string(),
+                    diffs: Vec::new(),
+                    body_blob: None,
+                    content_revision: 0,
+                },
+            )
+            .with_turn_bounds(true, false),
+            ChatBlockItem::new(
+                302,
+                1,
+                AuthorRole::Agent,
+                BlockPayload::Thought(Box::new(ThoughtBlock {
+                    title: "Thought Process".into(),
+                    detail: "Initial rendering cross_side_v1.png".into(),
+                })),
+            )
+            .with_turn_bounds(false, false),
+            ChatBlockItem::tool_call(
+                303,
+                1,
+                ToolCallBlock {
+                    tool_id: "js".into(),
+                    badge: ToolBadge::Edit,
+                    status: ToolStatus::Completed,
+                    title: "g9IdlePoses.js".into(),
+                    file_path: Some("/abs/g9IdlePoses.js".into()),
+                    detail: String::new(),
+                    diffs: Vec::new(),
+                    body_blob: None,
+                    content_revision: 0,
+                },
+            )
+            .with_turn_bounds(false, true),
+        ];
+        v.apply_ops(vec![ListOp::Reset(v.model.items.len())]);
+        v
+    });
+
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let headers = view.read(cx).render_cache.tool_headers.borrow();
+        assert_eq!(
+            headers.peek(301).and_then(|h| h.file_icon_path.as_deref()),
+            Some("/abs/cross_side_v1.png")
+        );
+        assert_eq!(
+            headers.peek(302).and_then(|h| h.file_icon_path.as_deref()),
+            None
+        );
+        assert_eq!(
+            headers.peek(303).and_then(|h| h.file_icon_path.as_deref()),
+            Some("/abs/g9IdlePoses.js")
+        );
+    });
 }

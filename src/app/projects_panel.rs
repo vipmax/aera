@@ -1200,6 +1200,7 @@ impl AeraApp {
     ) {
         self.file_context_menu = None;
         self.history.context_menu = None;
+        self.close_all_agent_popovers(cx);
         self.projects_panel.context_menu = Some(ProjectSessionContextMenu {
             project_kind,
             target: ProjectContextMenuTarget::Project { key: project_key },
@@ -1224,6 +1225,7 @@ impl AeraApp {
     ) {
         self.file_context_menu = None;
         self.history.context_menu = None;
+        self.close_all_agent_popovers(cx);
         self.projects_panel.context_menu = Some(ProjectSessionContextMenu {
             project_kind,
             target: ProjectContextMenuTarget::Session {

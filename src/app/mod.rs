@@ -105,6 +105,11 @@ fn toolbar_height(window: &Window) -> f32 {
 pub fn init(cx: &mut App) {
     aera_ui::init(cx);
     aera_agent_chat::init(cx);
+    #[cfg(target_os = "macos")]
+    aera_agent_chat::set_inline_video_backend(
+        Arc::new(crate::video_player::MacInlineVideoBackend),
+        cx,
+    );
     aera_multibuffer::init(cx);
     aera_markdown_preview::init(cx);
     aera_terminal::init(cx);
@@ -453,6 +458,10 @@ pub struct AeraApp {
     review_state: Option<ReviewState>,
     image_viewer: Option<Entity<aera_agent_chat::ImageViewerModal>>,
     image_viewer_sub: Option<gpui::Subscription>,
+    #[cfg(target_os = "macos")]
+    video_viewer: Option<Entity<crate::video_viewer::VideoViewerModal>>,
+    #[cfg(target_os = "macos")]
+    video_viewer_sub: Option<gpui::Subscription>,
     commit_diff: Option<CommitDiffState>,
     commit_diff_generation: u64,
     history: HistoryState,
@@ -787,6 +796,13 @@ impl AeraApp {
             &agent_store,
             |this, _, ev: &aera_agent_chat::OpenFileRequested, cx| {
                 this.open_chat_file_link_in_multibuffer(&ev.path, ev.line, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
+            |this, _, ev: &aera_agent_chat::FilePathActionRequested, cx| {
+                this.handle_chat_file_path_action(&ev.path, ev.action, cx);
             },
         )
         .detach();
@@ -1286,6 +1302,10 @@ impl AeraApp {
             review_state: None,
             image_viewer: None,
             image_viewer_sub: None,
+            #[cfg(target_os = "macos")]
+            video_viewer: None,
+            #[cfg(target_os = "macos")]
+            video_viewer_sub: None,
             commit_diff: None,
             commit_diff_generation: 0,
             history,
@@ -1462,6 +1482,13 @@ impl AeraApp {
         .detach();
         cx.subscribe(
             &agent_store,
+            |this, _, ev: &aera_agent_chat::FilePathActionRequested, cx| {
+                this.handle_chat_file_path_action(&ev.path, ev.action, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &agent_store,
             |this, _, ev: &aera_agent_chat::AgentAttentionRequested, cx| {
                 this.handle_agent_attention_requested(*ev, cx);
             },
@@ -1615,6 +1642,10 @@ impl AeraApp {
             review_state: None,
             image_viewer: None,
             image_viewer_sub: None,
+            #[cfg(target_os = "macos")]
+            video_viewer: None,
+            #[cfg(target_os = "macos")]
+            video_viewer_sub: None,
             commit_diff: None,
             commit_diff_generation: 0,
             history,
@@ -1830,12 +1861,18 @@ impl AeraApp {
                     agent_panel.update(cx, AgentPanel::go_back);
                 }
             }
-            PanelEvent::TitleClick { panel, anchor } => {
+            PanelEvent::TitleClick {
+                panel,
+                anchor,
+                trigger_bounds,
+            } => {
                 if self.workspace.panel(panel).content == Some(PanelContent::Agent)
                     && let Some(agent_panel) = &self.slots[panel.index()].agent
                 {
                     self.last_focused_agent_panel = Some(panel);
-                    agent_panel.update(cx, |agent, cx| agent.toggle_sessions_popover(anchor, cx));
+                    agent_panel.update(cx, |agent, cx| {
+                        agent.toggle_sessions_popover_with_trigger(anchor, trigger_bounds, cx);
+                    });
                 }
             }
             PanelEvent::Focus(panel) => {
@@ -1852,6 +1889,18 @@ impl AeraApp {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn close_all_agent_popovers(&mut self, cx: &mut Context<Self>) {
+        for slot in self.slots.iter() {
+            if let Some(agent) = &slot.agent {
+                agent.update(cx, aera_agent_chat::AgentPanel::close_all_popovers);
+            }
+        }
+        self.agent_store.update(
+            cx,
+            aera_agent_chat::AgentSessionStore::dismiss_all_chat_popovers,
+        );
     }
 
     pub(crate) fn select_panel_content(
@@ -2147,6 +2196,9 @@ impl Render for AeraApp {
                     if this.image_viewer.is_some() {
                         this.close_image_viewer(Some(window), cx);
                         cx.stop_propagation();
+                    } else if this.has_video_viewer() {
+                        this.close_video_viewer(Some(window), cx);
+                        cx.stop_propagation();
                     } else if this.projects_panel.context_menu.is_some() {
                         this.close_project_session_context_menu(cx);
                         cx.stop_propagation();
@@ -2329,21 +2381,21 @@ impl Render for AeraApp {
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
                 if let Some(viewer) = &this.image_viewer {
                     viewer.update(cx, aera_agent_chat::ImageViewerModal::zoom_in);
-                } else {
+                } else if !this.zoom_video_viewer_in(cx) {
                     this.step_ui_zoom(UI_ZOOM_STEP, Some(window), cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
                 if let Some(viewer) = &this.image_viewer {
                     viewer.update(cx, aera_agent_chat::ImageViewerModal::zoom_out);
-                } else {
+                } else if !this.zoom_video_viewer_out(cx) {
                     this.step_ui_zoom(-UI_ZOOM_STEP, Some(window), cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ResetZoom, window, cx| {
                 if let Some(viewer) = &this.image_viewer {
                     viewer.update(cx, aera_agent_chat::ImageViewerModal::set_fit);
-                } else {
+                } else if !this.reset_video_viewer_zoom(cx) {
                     this.reset_ui_zoom(Some(window), cx);
                 }
             }))
@@ -2407,6 +2459,10 @@ impl Render for AeraApp {
             .when_some(self.image_viewer.as_ref(), |root, viewer| {
                 root.child(viewer.clone())
             });
+        #[cfg(target_os = "macos")]
+        let root = root.when_some(self.video_viewer.as_ref(), |root, viewer| {
+            root.child(viewer.clone())
+        });
 
         csd::wrap_window_decorations(root, self.theme.header_border, window)
     }

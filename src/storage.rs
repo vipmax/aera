@@ -2078,7 +2078,11 @@ fn extract_session_blobs_recursive(
         }
     }
 
-    if let Some(ref mut draft) = session.composer_draft {
+    for draft in session
+        .composer_draft
+        .iter_mut()
+        .chain(session.queued_prompts.iter_mut())
+    {
         for draft_img in &mut draft.images {
             let persisted = &mut draft_img.data;
             if let Some(ref hash) = persisted.hash
@@ -2237,7 +2241,11 @@ fn rehydrate_session_images_recursive(
         }
     }
 
-    if let Some(ref mut draft) = session.composer_draft {
+    for draft in session
+        .composer_draft
+        .iter_mut()
+        .chain(session.queued_prompts.iter_mut())
+    {
         for draft_img in &mut draft.images {
             let persisted = &mut draft_img.data;
             if persisted.data.is_empty()
@@ -3027,6 +3035,7 @@ mod tests {
                         badge: ToolBadge::Read,
                         status: ToolStatus::Completed,
                         title: "Read hidden.rs".into(),
+                        file_path: None,
                         detail: group_detail.to_string(),
                         diffs: Vec::new(),
                         body_blob: None,
@@ -3044,6 +3053,7 @@ mod tests {
                             badge: ToolBadge::Edit,
                             status: ToolStatus::Completed,
                             title: "Edit src/shared.rs".into(),
+                            file_path: None,
                             detail: "top-level unique token".to_string(),
                             diffs: vec![shared_diff.clone()],
                             body_blob: None,
@@ -3158,6 +3168,7 @@ mod tests {
             badge: ToolBadge::Run,
             status: ToolStatus::Completed,
             title: "Run cargo test".into(),
+            file_path: None,
             detail: "all tests passed".to_string(),
             diffs: Vec::new(),
             body_blob: None,
@@ -3230,6 +3241,7 @@ mod tests {
                         badge: ToolBadge::Run,
                         status: ToolStatus::Completed,
                         title: "Run cmd".into(),
+                        file_path: None,
                         detail: "hidden_tool_detail_needle".to_string(),
                         diffs: Vec::new(),
                         body_blob: None,
@@ -3304,6 +3316,7 @@ mod tests {
             badge: ToolBadge::Run,
             status: ToolStatus::Completed,
             title: "Run build".into(),
+            file_path: None,
             detail: "unique_coalesced_tool_output".to_string(),
             diffs: Vec::new(),
             body_blob: None,
@@ -3466,6 +3479,7 @@ mod tests {
                         badge: ToolBadge::Run,
                         status: ToolStatus::Completed,
                         title: "secret_tool_title".into(),
+                        file_path: None,
                         detail: "secret_tool_output_blob".to_string(),
                         diffs: Vec::new(),
                         body_blob: None,
@@ -3719,6 +3733,103 @@ mod tests {
     }
 
     #[test]
+    fn deduplicates_rehydrates_and_prunes_queued_prompt_images() {
+        use std::sync::Arc;
+
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let raw = b"\x89PNG\r\n\x1a\nQUEUED_IMAGE_BYTES".to_vec();
+        let expected_hash = sha256_hex(&raw);
+        let gpui_img = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNG, raw.clone()));
+        let meta = SavedAgentSession {
+            id: "queued-img-sess".to_string(),
+            agent_id: "mock".to_string(),
+            agent_name: "Mock".to_string(),
+            profile: "Default".to_string(),
+            cwd: "/tmp/queued".to_string(),
+            title: "Queued prompt".to_string(),
+            message_count: 1,
+            prompt_count: 1,
+            items_json: String::new(),
+            created_at: 10,
+            updated_at: 20,
+            remote_host_id: None,
+            last_seq: 0,
+            role_id: None,
+            role_name: None,
+            custom_title: None,
+            subagents: Vec::new(),
+        };
+        let session = PersistedChatSession {
+            items: Vec::new(),
+            queued_prompts: vec![aera_agent_chat::PersistedComposerDraft {
+                text: "queued \u{FFFC} with \u{FFFC}".to_string(),
+                images: vec![aera_agent_chat::PersistedDraftImage {
+                    image: Some(gpui_img),
+                    data: PersistedImage {
+                        data: String::new(),
+                        mime_type: "image/png".to_string(),
+                        hash: None,
+                    },
+                    size: Some((16, 8)),
+                    zoom: Some(1.5),
+                }],
+                files: vec![aera_agent_chat::PersistedDraftFile {
+                    path: "/tmp/queued/file.rs".to_string(),
+                    name: "file.rs".to_string(),
+                    is_dir: false,
+                    marker_index: Some(1),
+                    zoom: None,
+                }],
+            }],
+            ..Default::default()
+        };
+
+        db.upsert_agent_session_with_payload(&meta, session)
+            .expect("upsert queued prompt with image");
+
+        let blob_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_session_images WHERE hash = ?1",
+                params![&expected_hash],
+                |r| r.get(0),
+            )
+            .expect("blob count");
+        assert_eq!(blob_count, 1);
+
+        let loaded = db
+            .load_agent_session_items("queued-img-sess")
+            .expect("load")
+            .expect("present");
+        let parsed = PersistedChatSession::from_json(&loaded).expect("parse");
+        assert_eq!(parsed.queued_prompts.len(), 1);
+        let queued = &parsed.queued_prompts[0];
+        assert_eq!(queued.text, "queued \u{FFFC} with \u{FFFC}");
+        assert_eq!(queued.images.len(), 1);
+        assert_eq!(queued.images[0].data.data, encode_base64(&raw));
+        assert_eq!(queued.images[0].size, Some((16, 8)));
+        assert_eq!(queued.images[0].zoom, Some(1.5));
+        assert_eq!(queued.files.len(), 1);
+        assert_eq!(queued.files[0].path, "/tmp/queued/file.rs");
+        assert_eq!(queued.files[0].name, "file.rs");
+        assert!(!queued.files[0].is_dir);
+        assert_eq!(queued.files[0].marker_index, Some(1));
+
+        let cleared = PersistedChatSession::default();
+        db.upsert_agent_session_with_payload(&meta, cleared)
+            .expect("upsert cleared queued prompts");
+        let blob_count_after: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_session_images WHERE hash = ?1",
+                params![&expected_hash],
+                |r| r.get(0),
+            )
+            .expect("blob count after");
+        assert_eq!(blob_count_after, 0);
+    }
+
+    #[test]
     fn saved_agent_session_subagents_summaries_roundtrip_and_normalize_live_state() {
         let mut db = Database::open_in_memory().expect("in-memory db");
         let meta = SavedAgentSession {
@@ -3837,6 +3948,7 @@ mod tests {
                 badge: aera_agent_chat::ToolBadge::Run,
                 status: aera_agent_chat::ToolStatus::Completed,
                 title: "cargo test subagent_blob".into(),
+                file_path: None,
                 detail: "unique_subagent_tool_output_marker_77".to_string(),
                 diffs: Vec::new(),
                 body_blob: None,

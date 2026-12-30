@@ -21,6 +21,7 @@ pub mod elicitation;
 mod image_viewer;
 mod inline_file;
 mod inline_image;
+mod inline_video;
 mod markdown;
 pub mod model;
 mod quote;
@@ -54,10 +55,10 @@ pub use aura::{AURA_BREATHE_DURATION_MS, next_synced_pulse_delta};
 pub use blocks_ui::{SUBAGENT_ROBOT_SVG, build_review_display_map};
 pub use chat_view::{
     AgentAttentionReason, AgentAttentionRequested, CHAT_CONTENT_WIDTH_STEP, ChatLayoutWidths,
-    ChatView, DEFAULT_CUSTOM_CHAT_TEXT_WIDTH, DEFAULT_CUSTOM_CHAT_TOOL_WIDTH,
-    MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH, OpenFileRequested, PreviewMarkdownRequested,
-    RenderFileIconFn, ReviewDiffsRequested, SubagentNavigateRequested, SubagentRoleState,
-    WorkingTreeChanged, clamp_optional_chat_width,
+    ChatView, DEFAULT_CUSTOM_CHAT_TEXT_WIDTH, DEFAULT_CUSTOM_CHAT_TOOL_WIDTH, FilePathAction,
+    FilePathActionRequested, MAX_CHAT_CONTENT_WIDTH, MIN_CHAT_CONTENT_WIDTH, OpenFileRequested,
+    PreviewMarkdownRequested, RenderFileIconFn, ReviewDiffsRequested, SubagentNavigateRequested,
+    SubagentRoleState, WorkingTreeChanged, clamp_optional_chat_width,
 };
 pub use elicitation::{
     ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldGroup,
@@ -76,7 +77,14 @@ pub use inline_file::{
     file_to_acp_content_block, file_uri_from_path, path_from_file_uri, read_embedded_file_text,
 };
 pub use inline_image::{
-    MAX_MARKDOWN_IMAGE_BYTES, decode_image_bytes, is_raster_image_path, load_local_image,
+    MAX_MARKDOWN_IMAGE_BYTES, decode_image_bytes, encode_rgba_to_png, is_audio_path,
+    is_native_macos_audio_path, is_native_macos_video_path, is_raster_image_path, is_video_path,
+    load_local_image,
+};
+pub use inline_video::{
+    InlineVideoBackend, InlineVideoPlayer, InlineVideoPlayerStatus, InlineVideoProbeResult,
+    InlineVideoSnapshot, has_inline_video_backend, pause_active_inline_video,
+    set_inline_video_backend,
 };
 pub use model::{
     AuthorRole, BlockKind, BlockPayload, ChatBlockItem, CodeBlock, ConfigOptionValue,

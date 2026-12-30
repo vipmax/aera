@@ -204,10 +204,22 @@ impl ChatView {
         let sub_img = cx.subscribe(&input, |this, _, ev: &OpenImageRequested, cx| {
             this.open_prompt_image_viewer(ev, cx);
         });
+        let sub_file_act = cx.subscribe(
+            &input,
+            |_, _, ev: &crate::chat_view::PromptFileActionRequested, cx| {
+                Self::handle_prompt_file_action(ev, cx);
+            },
+        );
         let sub_composer_img =
             cx.subscribe(&composer_input, |this, _, ev: &OpenImageRequested, cx| {
                 this.open_prompt_image_viewer(ev, cx);
             });
+        let sub_composer_file_act = cx.subscribe(
+            &composer_input,
+            |_, _, ev: &crate::chat_view::PromptFileActionRequested, cx| {
+                Self::handle_prompt_file_action(ev, cx);
+            },
+        );
         let sub_obs = Self::observe_quote_peer(
             draft_id,
             QuoteInputRole::Inline,
@@ -230,7 +242,9 @@ impl ChatView {
                 sub_submit,
                 sub_composer_submit,
                 sub_img,
+                sub_file_act,
                 sub_composer_img,
+                sub_composer_file_act,
                 sub_obs,
                 sub_composer_obs,
             ],
@@ -253,7 +267,8 @@ impl ChatView {
                     d.subagent.as_ref().is_some_and(|sub| {
                         !sub.detached
                             && sub.subagent_session_id == role.session_id
-                            && sub.child_item_id == item_id
+                            && (sub.child_item_id == item_id
+                                || d.extra_highlights.iter().any(|(id, _)| *id == item_id))
                     })
                 })
             });
@@ -263,7 +278,7 @@ impl ChatView {
                 && d.terminal.is_none()
                 && d.markdown.is_none()
                 && d.subagent.is_none()
-                && d.item_id == item_id
+                && (d.item_id == item_id || d.extra_highlights.iter().any(|(id, _)| *id == item_id))
         })
     }
 
@@ -362,6 +377,7 @@ impl ChatView {
             || self.overlays.config_menu.is_some()
             || self.overlays.checkpoint_menu.is_some()
             || self.overlays.selection_menu.is_some()
+            || self.overlays.link_menu.is_some()
             || self.overlays.image_viewer.is_some()
             || self.avatars.popover.is_some()
         {
@@ -465,65 +481,86 @@ impl ChatView {
         let sel = self.selection_state.selection?;
         let (start_ix, end_ix, start, end) = sel.ordered(&self.model.items)?;
 
-        let (target_ix, selected_range, selected_text, context_text) = if start_ix == end_ix {
-            let item = &self.model.items[start_ix];
-            if self.is_interactive_block_nav_item(item) {
-                return None;
-            }
-            let plain = plain_text_for_item(item)?;
-            let (s, e) = if sel.is_empty() {
-                let off = clamp_char_boundary(&plain, start.offset);
-                let line_start = plain[..off].rfind('\n').map_or(0, |i| i + 1);
-                let line_end = plain[off..].find('\n').map_or(plain.len(), |rel| off + rel);
-                let adjusted_start = if item.kind() == BlockKind::ListItem && line_start == 0 {
-                    crate::markdown::split_list_marker_prefix(&plain)
-                        .map_or(0, |(_, body_off)| body_off.min(line_end))
+        let (target_ix, selected_range, extra_highlights, selected_text, context_text) =
+            if start_ix == end_ix {
+                let item = &self.model.items[start_ix];
+                if self.is_interactive_block_nav_item(item) {
+                    return None;
+                }
+                let plain = plain_text_for_item(item)?;
+                let (s, e) = if sel.is_empty() {
+                    let off = clamp_char_boundary(&plain, start.offset);
+                    let line_start = plain[..off].rfind('\n').map_or(0, |i| i + 1);
+                    let line_end = plain[off..].find('\n').map_or(plain.len(), |rel| off + rel);
+                    let adjusted_start = if item.kind() == BlockKind::ListItem && line_start == 0 {
+                        crate::markdown::split_list_marker_prefix(&plain)
+                            .map_or(0, |(_, body_off)| body_off.min(line_end))
+                    } else {
+                        line_start
+                    };
+                    (adjusted_start, line_end)
                 } else {
-                    line_start
+                    (
+                        clamp_char_boundary(&plain, start.offset),
+                        clamp_char_boundary(&plain, end.offset),
+                    )
                 };
-                (adjusted_start, line_end)
+                if s >= e {
+                    return None;
+                }
+                let selected = plain[s..e].trim().to_string();
+                if selected.is_empty() {
+                    return None;
+                }
+                let context = if sel.is_empty() {
+                    selected.clone()
+                } else {
+                    extract_context_for_selection(&plain, s..e)
+                };
+                (start_ix, s..e, Vec::new(), selected, context)
             } else {
+                let full_selected = sel.extract_text(&self.model.items);
+                let selected = full_selected.trim().to_string();
+                if selected.is_empty() {
+                    return None;
+                }
+                let mut spanned: Vec<(usize, u64, std::ops::Range<usize>)> = Vec::new();
+                for (ix, item) in self
+                    .model
+                    .items
+                    .iter()
+                    .enumerate()
+                    .take(end_ix + 1)
+                    .skip(start_ix)
+                {
+                    let Some(plain) = plain_text_for_item(item) else {
+                        continue;
+                    };
+                    let s = if ix == start_ix {
+                        clamp_char_boundary(&plain, start.offset)
+                    } else {
+                        0
+                    };
+                    let e = if ix == end_ix {
+                        clamp_char_boundary(&plain, end.offset)
+                    } else {
+                        plain.len()
+                    };
+                    if s < e {
+                        spanned.push((ix, item.id, s..e));
+                    }
+                }
+                let (target_ix, _, range) = spanned.pop()?;
+                let extra_highlights: Vec<(u64, std::ops::Range<usize>)> =
+                    spanned.into_iter().map(|(_, id, r)| (id, r)).collect();
                 (
-                    clamp_char_boundary(&plain, start.offset),
-                    clamp_char_boundary(&plain, end.offset),
+                    target_ix,
+                    range,
+                    extra_highlights,
+                    selected.clone(),
+                    selected,
                 )
             };
-            if s >= e {
-                return None;
-            }
-            let selected = plain[s..e].trim().to_string();
-            if selected.is_empty() {
-                return None;
-            }
-            let context = if sel.is_empty() {
-                selected.clone()
-            } else {
-                extract_context_for_selection(&plain, s..e)
-            };
-            (start_ix, s..e, selected, context)
-        } else {
-            let full_selected = sel.extract_text(&self.model.items);
-            let selected = full_selected.trim().to_string();
-            if selected.is_empty() {
-                return None;
-            }
-            let target_ix = (start_ix..=end_ix)
-                .rev()
-                .find(|&ix| plain_text_for_item(&self.model.items[ix]).is_some())?;
-            let plain = plain_text_for_item(&self.model.items[target_ix]).unwrap_or_default();
-            let s = if target_ix == start_ix {
-                clamp_char_boundary(&plain, start.offset)
-            } else {
-                0
-            };
-            let e = if target_ix == end_ix {
-                clamp_char_boundary(&plain, end.offset)
-            } else {
-                plain.len()
-            };
-            let range = if s < e { s..e } else { 0..plain.len() };
-            (target_ix, range, selected.clone(), selected)
-        };
 
         let item_id = self.model.items[target_ix].id;
         self.overlays.selection_menu = None;
@@ -543,6 +580,7 @@ impl ChatView {
                     role.title,
                     item_id,
                     selected_range,
+                    extra_highlights,
                     selected_text,
                     context_text,
                     window,
@@ -559,12 +597,11 @@ impl ChatView {
             return Some(input);
         }
 
-        if let Some(existing) = self
-            .queue
-            .inline_quote_drafts
-            .iter()
-            .find(|d| d.item_id == item_id && d.selected_range == selected_range)
-        {
+        if let Some(existing) = self.queue.inline_quote_drafts.iter().find(|d| {
+            d.item_id == item_id
+                && d.selected_range == selected_range
+                && d.extra_highlights == extra_highlights
+        }) {
             let focus = existing.input.focus_handle(cx);
             let input = existing.input.clone();
             window.focus(&focus, cx);
@@ -589,6 +626,7 @@ impl ChatView {
             item_id,
             source_label,
             selected_range,
+            extra_highlights,
             selected_text,
             context_text,
             input,
@@ -623,6 +661,7 @@ impl ChatView {
         subagent_title: String,
         child_item_id: u64,
         selected_range: std::ops::Range<usize>,
+        extra_highlights: Vec<(u64, std::ops::Range<usize>)>,
         selected_text: String,
         context_text: String,
         window: &mut Window,
@@ -634,6 +673,7 @@ impl ChatView {
                     && sub.subagent_session_id == subagent_session_id
                     && sub.child_item_id == child_item_id
             }) && d.selected_range == selected_range
+                && d.extra_highlights == extra_highlights
         }) {
             let focus = existing.input.focus_handle(cx);
             let id = existing.id;
@@ -661,6 +701,7 @@ impl ChatView {
             item_id: u64::MAX,
             source_label,
             selected_range,
+            extra_highlights,
             selected_text,
             context_text,
             input,
@@ -1081,6 +1122,7 @@ impl ChatView {
             item_id: u64::MAX,
             source_label,
             selected_range: req.start_offset..req.end_offset,
+            extra_highlights: Vec::new(),
             selected_text: req.selected_text,
             context_text: req.context_text,
             input,
@@ -1156,6 +1198,7 @@ impl ChatView {
             item_id: u64::MAX,
             source_label,
             selected_range: req.start_col..req.end_col,
+            extra_highlights: Vec::new(),
             selected_text: req.selected_text,
             context_text: req.context_text,
             input,
@@ -1368,6 +1411,7 @@ impl ChatView {
             item_id: item_id.unwrap_or(u64::MAX),
             source_label,
             selected_range: *start_col..*end_col,
+            extra_highlights: Vec::new(),
             selected_text: selected_text.clone(),
             context_text: context_text.clone(),
             input,
@@ -1487,6 +1531,7 @@ impl ChatView {
         let d = &mut self.queue.inline_quote_drafts[pos];
         let old_item_id = d.item_id;
         d.item_id = u64::MAX;
+        d.extra_highlights.clear();
         if let Some(ref mut mb) = d.multibuffer {
             mb.detached = true;
             mb.item_id = None;

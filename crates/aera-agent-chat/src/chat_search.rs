@@ -423,6 +423,8 @@ mod tests {
             inline_images: Rc::new(RefCell::new(
                 crate::inline_image::BoundedInlineImageCache::new(),
             )),
+            inline_videos: RefCell::new(HashMap::new()),
+            failed_inline_videos: RefCell::new(std::collections::HashSet::new()),
             markdown_images: RefCell::new(crate::blocks_ui::MarkdownImageCache::default()),
             text: RefCell::new(BoundedBlockCache::new()),
             code: RefCell::new(BoundedBlockCache::new()),

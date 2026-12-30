@@ -114,6 +114,7 @@ impl AeraApp {
         self.branch_popover.open = false;
         self.settings_ui.popup_open = false;
         self.projects_panel.context_menu = None;
+        self.close_all_agent_popovers(cx);
         self.project_popover.open = true;
         self.project_popover.error = None;
         self.refresh_all_connected_remote_sessions(cx);

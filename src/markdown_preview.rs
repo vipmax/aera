@@ -125,6 +125,7 @@ pub(crate) fn render_file_context_menu(
         .id("file-context-menu-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             (cb_left.on_dismiss)(cx);
@@ -147,6 +148,7 @@ pub(crate) fn render_file_context_menu(
                         .border_1()
                         .border_color(border_color)
                         .shadow_lg()
+                        .occlude()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
