@@ -196,15 +196,11 @@ impl ChatView {
             },
         };
 
-        if !(expanded && has_body) {
+        if !(expanded && has_body) || tool.is_body_offloaded() {
             return row.into_any_element();
         }
 
-        let body = if tool.is_body_offloaded() {
-            self.render_tool_loading(item.id)
-        } else {
-            self.render_tool_multibuffer(item, cx)
-        };
+        let body = self.render_tool_multibuffer(item, cx);
 
         div()
             .w_full()
@@ -1123,6 +1119,7 @@ impl ChatView {
                             .map(|_| (item_id, file_ix)),
                         crate::inline_video::InlineVideoSlotKey::Queued { .. } => None,
                     };
+                    this.scroll.pending_focus_handle = Some(this.focus_handle.clone());
                     this.open_video_attachment_context_menu(
                         ctx_path.clone(),
                         reset_video_zoom,
@@ -1465,26 +1462,6 @@ impl ChatView {
             item.as_thought()
                 .map(|thought| build_tool_display_map("thought.txt", &thought.detail))
         }
-    }
-
-    fn render_tool_loading(&self, item_id: u64) -> AnyElement {
-        let label = if self.tool_blobs.in_flight.contains_key(&item_id) {
-            "Loading…"
-        } else {
-            "Payload unavailable"
-        };
-        div()
-            .w_full()
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(self.theme.border)
-            .bg(self.theme.bg)
-            .text_size(aera_ui::rem_px(12.))
-            .text_color(self.theme.dim)
-            .child(label)
-            .into_any_element()
     }
 
     fn render_tool_multibuffer(&self, item: &ChatBlockItem, cx: &mut Context<Self>) -> AnyElement {

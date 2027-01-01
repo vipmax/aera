@@ -25,6 +25,26 @@ fn defaults_and_clamping_handle_invalid_inputs() {
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
         agent_roles: Vec::new(),
         agent_dock_bounce: DockBounceMode::Continuous,
+        projects_indicator_style: ProjectsIndicatorStyle::Avatar,
+        projects_aura_style: AuraStyle::Swirl,
+        projects_aura_transition: AuraTransition::Shockwave,
+        projects_aura_fps: AuraFps::Fps30,
+        projects_idle_indicator: ProjectsIdleIndicator::MutedDot,
+        projects_avatar_size: 999.0,
+        projects_avatar_position: ProjectsAvatarPosition::Right,
+        projects_folder_icon: ProjectsFolderIconStyle::Chevron,
+        projects_folder_icon_position: ProjectsAvatarPosition::Right,
+        projects_show_project_path: false,
+        projects_show_project_count: false,
+        projects_row_lines: ProjectsRowLines::One,
+        projects_row_padding: 99.0,
+        projects_row_gap: -5.0,
+        projects_font_size: 99.0,
+        projects_show_status_text: false,
+        projects_show_working_label: false,
+        projects_show_time: false,
+        projects_show_turn_diff: true,
+        projects_sort_active_first: true,
         restore_last_project: false,
         remember_window_bounds: true,
     }
@@ -50,6 +70,33 @@ fn defaults_and_clamping_handle_invalid_inputs() {
         })
     );
     assert_eq!(bad.agent_dock_bounce, DockBounceMode::Continuous);
+    assert_eq!(bad.projects_avatar_size, MAX_PROJECTS_AVATAR_SIZE);
+    assert_eq!(bad.projects_row_padding, MAX_PROJECTS_ROW_PADDING);
+    assert_eq!(bad.projects_row_gap, MIN_PROJECTS_ROW_GAP);
+    assert_eq!(bad.projects_font_size, MAX_PROJECTS_FONT_SIZE);
+
+    let non_finite_projects = AppSettings {
+        projects_avatar_size: f32::NAN,
+        projects_row_padding: -0.0,
+        projects_row_gap: -0.0,
+        projects_font_size: f32::INFINITY,
+        ..AppSettings::default()
+    }
+    .clamped();
+    assert_eq!(
+        non_finite_projects.projects_avatar_size,
+        AppSettings::default().projects_avatar_size
+    );
+    assert_eq!(
+        non_finite_projects.projects_avatar_size,
+        DEFAULT_PROJECTS_AVATAR_SIZE
+    );
+    assert!(!non_finite_projects.projects_row_padding.is_sign_negative());
+    assert!(!non_finite_projects.projects_row_gap.is_sign_negative());
+    assert_eq!(
+        non_finite_projects.projects_font_size,
+        DEFAULT_PROJECTS_FONT_SIZE
+    );
 }
 
 #[test]
@@ -68,6 +115,13 @@ fn partial_json_deserializes_with_defaults() {
     assert!(parsed.agent_chat_smooth_scroll);
     assert_eq!(parsed.agent_dock_bounce, DockBounceMode::Once);
     assert!(parsed.restore_last_project);
+    let defaults = AppSettings::default();
+    assert_eq!(
+        parsed.projects_indicator_style,
+        defaults.projects_indicator_style
+    );
+    assert_eq!(parsed.projects_avatar_size, defaults.projects_avatar_size);
+    assert_eq!(parsed.projects_aura_fps, defaults.projects_aura_fps);
 }
 
 #[test]
@@ -99,6 +153,26 @@ fn saves_and_loads_from_sqlite() {
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
         agent_roles: Vec::new(),
         agent_dock_bounce: DockBounceMode::Off,
+        projects_indicator_style: ProjectsIndicatorStyle::Avatar,
+        projects_aura_style: AuraStyle::Nebula,
+        projects_aura_transition: AuraTransition::Pop,
+        projects_aura_fps: AuraFps::Fps60,
+        projects_idle_indicator: ProjectsIdleIndicator::GreenDot,
+        projects_avatar_size: 28.0,
+        projects_avatar_position: ProjectsAvatarPosition::Right,
+        projects_folder_icon: ProjectsFolderIconStyle::Hidden,
+        projects_folder_icon_position: ProjectsAvatarPosition::Right,
+        projects_show_project_path: false,
+        projects_show_project_count: false,
+        projects_row_lines: ProjectsRowLines::Three,
+        projects_row_padding: 6.0,
+        projects_row_gap: 4.0,
+        projects_font_size: 14.0,
+        projects_show_status_text: false,
+        projects_show_working_label: false,
+        projects_show_time: false,
+        projects_show_turn_diff: true,
+        projects_sort_active_first: true,
         restore_last_project: false,
         remember_window_bounds: false,
     };
@@ -181,6 +255,26 @@ fn yaml_round_trip_preserves_all_settings() {
         agent_system_prompt_mode: AgentSystemPromptMode::Override,
         agent_roles: aera_agent_chat::default_agent_roles(),
         agent_dock_bounce: DockBounceMode::Continuous,
+        projects_indicator_style: ProjectsIndicatorStyle::Avatar,
+        projects_aura_style: AuraStyle::Swirl,
+        projects_aura_transition: AuraTransition::Shockwave,
+        projects_aura_fps: AuraFps::Fps30,
+        projects_idle_indicator: ProjectsIdleIndicator::MutedDot,
+        projects_avatar_size: 30.0,
+        projects_avatar_position: ProjectsAvatarPosition::Right,
+        projects_folder_icon: ProjectsFolderIconStyle::Chevron,
+        projects_folder_icon_position: ProjectsAvatarPosition::Right,
+        projects_show_project_path: false,
+        projects_show_project_count: false,
+        projects_row_lines: ProjectsRowLines::One,
+        projects_row_padding: 3.0,
+        projects_row_gap: 5.0,
+        projects_font_size: 11.0,
+        projects_show_status_text: false,
+        projects_show_working_label: false,
+        projects_show_time: false,
+        projects_show_turn_diff: true,
+        projects_sort_active_first: true,
         restore_last_project: false,
         remember_window_bounds: true,
     };
@@ -256,6 +350,203 @@ fn yaml_import_parses_agent_dock_bounce_modes_and_aliases() {
         let parsed = AppSettings::from_yaml(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
         assert_eq!(parsed.settings.agent_dock_bounce, expected, "{raw}");
     }
+}
+
+#[test]
+fn settings_search_finds_projects_panel_aura_and_spinner_options() {
+    let aura_hits = filter_settings("aura");
+    assert!(
+        aura_hits
+            .iter()
+            .any(|d| d.id == SettingId::ProjectsIndicatorStyle)
+    );
+    let spinner_hits = filter_settings("spinner");
+    assert!(
+        spinner_hits
+            .iter()
+            .any(|d| d.id == SettingId::ProjectsIndicatorStyle)
+    );
+    let sort_hits = filter_settings("active");
+    assert!(
+        sort_hits
+            .iter()
+            .any(|d| d.id == SettingId::ProjectsSortActiveFirst)
+    );
+    let row_hits = filter_settings("rows");
+    assert!(row_hits.iter().any(|d| d.id == SettingId::ProjectsRowLines));
+
+    for (raw, expected) in [
+        ("projects_row_lines: 1\n", ProjectsRowLines::One),
+        ("projects_row_lines: one\n", ProjectsRowLines::One),
+        ("projects_row_lines: single\n", ProjectsRowLines::One),
+        ("projects_row_lines: 2\n", ProjectsRowLines::Two),
+        ("projects_row_lines: two\n", ProjectsRowLines::Two),
+        ("projects_row_lines: 3\n", ProjectsRowLines::Three),
+        ("projects_row_lines: three\n", ProjectsRowLines::Three),
+    ] {
+        let parsed = AppSettings::from_yaml(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+        assert_eq!(parsed.settings.projects_row_lines, expected, "{raw}");
+    }
+    assert!(AppSettings::from_yaml("projects_row_lines: 4\n").is_err());
+
+    let preset_hits = filter_settings("preset");
+    assert!(
+        preset_hits
+            .iter()
+            .any(|d| d.id == SettingId::ProjectsPreset)
+    );
+    let mut s = AppSettings::default();
+    assert_eq!(
+        ProjectsPanelPreset::matching(&s),
+        Some(ProjectsPanelPreset::Minimal)
+    );
+    // Dirty every customizable setting to prove presets overwrite all of them.
+    s.projects_avatar_size = 64.0;
+    s.projects_avatar_position = ProjectsAvatarPosition::Right;
+    s.projects_folder_icon = ProjectsFolderIconStyle::Hidden;
+    s.projects_folder_icon_position = ProjectsAvatarPosition::Right;
+    s.projects_show_project_path = true;
+    s.projects_show_project_count = true;
+    s.projects_row_padding = 12.0;
+    s.projects_row_gap = 9.0;
+    s.projects_font_size = 15.0;
+    s.projects_show_working_label = true;
+    s.projects_show_time = false;
+    s.projects_show_turn_diff = true;
+    assert_eq!(ProjectsPanelPreset::matching(&s), None);
+
+    ProjectsPanelPreset::Minimal.apply(&mut s);
+    assert_eq!(
+        ProjectsPanelPreset::matching(&s),
+        Some(ProjectsPanelPreset::Minimal)
+    );
+    assert_eq!(s.projects_indicator_style, ProjectsIndicatorStyle::Aura);
+    assert_eq!(s.projects_aura_style, AuraStyle::Pulse);
+    assert_eq!(s.projects_aura_transition, AuraTransition::Fade);
+    assert_eq!(s.projects_aura_fps, AuraFps::Fps15);
+    assert_eq!(s.projects_avatar_size, 26.0);
+    assert_eq!(s.projects_avatar_position, ProjectsAvatarPosition::Left);
+    assert_eq!(s.projects_folder_icon, ProjectsFolderIconStyle::Chevron);
+    assert_eq!(
+        s.projects_folder_icon_position,
+        ProjectsAvatarPosition::Left
+    );
+    assert!(!s.projects_show_project_path);
+    assert!(!s.projects_show_project_count);
+    assert_eq!(s.projects_idle_indicator, ProjectsIdleIndicator::Hidden);
+    assert_eq!(s.projects_row_lines, ProjectsRowLines::One);
+    assert_eq!(s.projects_row_padding, 4.0);
+    assert_eq!(s.projects_row_gap, 2.0);
+    assert_eq!(s.projects_font_size, 12.0);
+    assert!(!s.projects_show_status_text);
+    assert!(!s.projects_show_working_label);
+    assert!(s.projects_show_time);
+    assert!(!s.projects_show_turn_diff);
+    assert!(!s.projects_sort_active_first);
+
+    ProjectsPanelPreset::Pro.apply(&mut s);
+    assert_eq!(
+        ProjectsPanelPreset::matching(&s),
+        Some(ProjectsPanelPreset::Pro)
+    );
+    assert_eq!(s.projects_indicator_style, ProjectsIndicatorStyle::Avatar);
+    assert_eq!(s.projects_avatar_size, 26.0);
+    assert_eq!(s.projects_idle_indicator, ProjectsIdleIndicator::MutedDot);
+    assert_eq!(s.projects_row_lines, ProjectsRowLines::Three);
+    assert_eq!(s.projects_row_padding, 6.0);
+    assert_eq!(s.projects_row_gap, 3.0);
+    assert_eq!(s.projects_font_size, 13.0);
+    assert!(s.projects_show_status_text);
+    assert!(s.projects_show_working_label);
+    assert!(s.projects_show_turn_diff);
+    assert!(s.projects_sort_active_first);
+
+    ProjectsPanelPreset::Default.apply(&mut s);
+    assert_eq!(
+        ProjectsPanelPreset::matching(&s),
+        Some(ProjectsPanelPreset::Default)
+    );
+    s.projects_row_gap = 7.0;
+    assert_eq!(ProjectsPanelPreset::matching(&s), None);
+
+    let avatar_size_hits = filter_settings("avatar");
+    assert!(
+        avatar_size_hits
+            .iter()
+            .any(|d| d.id == SettingId::ProjectsAvatarSize)
+    );
+    let parsed_size = AppSettings::from_yaml("projects_avatar_size: 32\n").expect("valid size");
+    assert_eq!(parsed_size.settings.projects_avatar_size, 32.0);
+    assert!(AppSettings::from_yaml("projects_avatar_size: .nan\n").is_err());
+    let parsed_pos =
+        AppSettings::from_yaml("projects_avatar_position: right\n").expect("valid pos");
+    assert_eq!(
+        parsed_pos.settings.projects_avatar_position,
+        ProjectsAvatarPosition::Right
+    );
+    let pos_hits = filter_settings("position");
+    assert!(
+        pos_hits
+            .iter()
+            .any(|d| d.id == SettingId::ProjectsAvatarPosition)
+    );
+    let time_hits = filter_settings("timestamp");
+    assert!(
+        time_hits
+            .iter()
+            .any(|d| d.id == SettingId::ProjectsShowTime)
+    );
+    let parsed_time = AppSettings::from_yaml("projects_show_time: false\n").expect("valid time");
+    assert!(!parsed_time.settings.projects_show_time);
+    let parsed_folder =
+        AppSettings::from_yaml("projects_folder_icon: chevron\n").expect("valid folder icon");
+    assert_eq!(
+        parsed_folder.settings.projects_folder_icon,
+        ProjectsFolderIconStyle::Chevron
+    );
+    let chevron_hits = filter_settings("chevron");
+    assert!(
+        chevron_hits
+            .iter()
+            .any(|d| d.id == SettingId::ProjectsFolderIconStyle)
+    );
+    let parsed_path =
+        AppSettings::from_yaml("projects_show_project_path: false\n").expect("valid path toggle");
+    assert!(!parsed_path.settings.projects_show_project_path);
+    let parsed_count =
+        AppSettings::from_yaml("projects_show_project_count: false\n").expect("valid count toggle");
+    assert!(!parsed_count.settings.projects_show_project_count);
+    let parsed_folder_pos =
+        AppSettings::from_yaml("projects_folder_icon_position: right\n").expect("valid folder pos");
+    assert_eq!(
+        parsed_folder_pos.settings.projects_folder_icon_position,
+        ProjectsAvatarPosition::Right
+    );
+    let parsed_diff =
+        AppSettings::from_yaml("projects_show_turn_diff: true\n").expect("valid turn diff");
+    assert!(parsed_diff.settings.projects_show_turn_diff);
+    let parsed_spacing = AppSettings::from_yaml("projects_row_padding: 7\nprojects_row_gap: 5\n")
+        .expect("valid spacing");
+    assert_eq!(parsed_spacing.settings.projects_row_padding, 7.0);
+    assert_eq!(parsed_spacing.settings.projects_row_gap, 5.0);
+    assert!(AppSettings::from_yaml("projects_row_padding: .nan\n").is_err());
+    assert!(AppSettings::from_yaml("projects_row_gap: .inf\n").is_err());
+    let parsed_font = AppSettings::from_yaml("projects_font_size: 14\n").expect("valid font size");
+    assert_eq!(parsed_font.settings.projects_font_size, 14.0);
+    assert!(AppSettings::from_yaml("projects_font_size: .nan\n").is_err());
+    let parsed_aura =
+        AppSettings::from_yaml("projects_aura_style: swirl\nprojects_aura_transition: ring\n")
+            .expect("valid aura options");
+    assert_eq!(parsed_aura.settings.projects_aura_style, AuraStyle::Swirl);
+    assert_eq!(
+        parsed_aura.settings.projects_aura_transition,
+        AuraTransition::Shockwave
+    );
+    let parsed_fps = AppSettings::from_yaml("projects_aura_fps: 60\n").expect("valid aura fps");
+    assert_eq!(parsed_fps.settings.projects_aura_fps, AuraFps::Fps60);
+    let parsed_fps_15 =
+        AppSettings::from_yaml("projects_aura_fps: 15\n").expect("valid aura fps 15");
+    assert_eq!(parsed_fps_15.settings.projects_aura_fps, AuraFps::Fps15);
 }
 
 #[test]

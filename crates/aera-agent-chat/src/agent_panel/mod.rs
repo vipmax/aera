@@ -1302,6 +1302,7 @@ impl AgentPanel {
 
     /// or from a root session back to the empty agent panel.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        crate::inline_video::pause_active_inline_video(cx);
         self.sessions_popover = None;
         self.sessions_popover_trigger = None;
         self.armed_session_action = None;
@@ -1670,6 +1671,9 @@ impl AgentPanel {
         self.sessions_popover = None;
         self.sessions_popover_trigger = None;
         let already_open = self.active_session == Some(id) && self.active_subagent_id.is_none();
+        if !already_open {
+            crate::inline_video::pause_active_inline_video(cx);
+        }
         self.active_subagent_id = None;
         if let Some(session) = self.store.read(cx).get(id) {
             let chat = session.chat.clone();
@@ -1693,6 +1697,9 @@ impl AgentPanel {
         self.context_menu = None;
         let already_open_sub = self.active_session == Some(root_session_id)
             && self.active_subagent_id.as_deref() == Some(subagent_session_id.as_str());
+        if !already_open_sub {
+            crate::inline_video::pause_active_inline_video(cx);
+        }
         let already_open_root =
             self.active_session == Some(root_session_id) && self.active_subagent_id.is_none();
         if let Some(session) = self.store.read(cx).get(root_session_id) {
@@ -2007,7 +2014,6 @@ impl AgentPanel {
                 let connecting_tick = session.connecting_tick(cx);
                 let reconnecting_attempt = session.reconnecting_attempt(cx);
                 let needs_attention = session.needs_attention(cx);
-                let is_connecting = connecting_tick.is_some();
                 let short_id = session.display_short_id(cx);
                 let short_id_for_menu = short_id.clone();
                 let remote_kill = session.remote_host_id.as_ref().and_then(|hid| {
@@ -2069,7 +2075,7 @@ impl AgentPanel {
                         "session-aura",
                         48.0,
                         row_bg,
-                        streaming || is_connecting,
+                        streaming,
                         &theme,
                     ))
                     .child(
@@ -2235,7 +2241,7 @@ impl AgentPanel {
                 let needs_attention = info.status == RemoteSessionLiveStatus::NeedsAttention
                     || info.pending_permissions > 0;
                 let is_connecting = info.status == RemoteSessionLiveStatus::Connecting;
-                let is_busy = info.status.is_busy();
+                let has_aura = info.status.has_aura();
                 let host_label = if info.host_label.is_empty() {
                     info.host_id.clone()
                 } else {
@@ -2272,7 +2278,7 @@ impl AgentPanel {
                         "remote-session-aura",
                         48.0,
                         row_bg,
-                        is_busy,
+                        has_aura,
                         &theme,
                     ))
                     .child(

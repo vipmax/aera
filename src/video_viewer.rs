@@ -1,6 +1,8 @@
 //! Fullscreen video and audio viewer modal for native macOS playback (`AVFoundation` +
 //! `gpui::surface`) with automatic fallback to the system default player for unsupported formats.
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 /// Supported playback speed presets cycled by the speed button and `[` / `]` shortcuts.
 pub(crate) const PLAYBACK_RATES: &[f32] = &[0.25, 0.5, 1.0, 1.5, 2.0];
 
@@ -13,6 +15,7 @@ pub(crate) const MIN_VIDEO_ZOOM: f32 = 0.1;
 pub(crate) const MAX_VIDEO_ZOOM: f32 = 8.0;
 #[cfg(target_os = "macos")]
 const VIDEO_ZOOM_STEP_FACTOR: f32 = 1.25;
+#[cfg(target_os = "macos")]
 const VIDEO_STAGE_PADDING_PX: f32 = 48.0;
 #[cfg(target_os = "macos")]
 const VIDEO_TOP_INSET_PX: f32 = 58.0;

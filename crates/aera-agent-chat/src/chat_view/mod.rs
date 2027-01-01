@@ -899,6 +899,8 @@ pub(crate) struct AcpRuntimeState {
     pub(crate) pending_replay_clear: bool,
     pub(crate) awaiting_attach_replay: bool,
     pub(crate) replay_buffer: Vec<agent_client_protocol::v1::schema::SessionNotification>,
+    pub(crate) replay_task: Option<gpui::Task<()>>,
+    pub(crate) replay_deferred: Vec<AcpEvent>,
     pub(crate) active_prompt_task: Option<gpui::Task<()>>,
     pub(crate) pending_concurrent_prompt: Option<PendingConcurrentPrompt>,
     #[cfg(debug_assertions)]
@@ -957,6 +959,8 @@ pub(crate) struct ToolBlobState {
     pub(crate) loader: Option<crate::agent_panel::LoadToolBlobFn>,
     pub(crate) in_flight: HashMap<u64, gpui::Task<()>>,
     pub(crate) pending_review: HashSet<u64>,
+    pub(crate) pending_prepared: Vec<crate::model::PreparedToolBlob>,
+    pub(crate) pending_prepared_gen: u64,
 }
 
 pub struct ChatView {
@@ -1201,6 +1205,28 @@ impl ChatView {
         self.model.session_id =
             agent_client_protocol::v1::schema::SessionId::new(session_id.to_string());
         let restored = self.model.restore_session(items_json);
+        self.apply_restored_parts(restored, cx)
+    }
+
+    /// Restores a session directly from a structured [`crate::model::PersistedChatSession`]
+    /// (with pre-hydrated `Arc<gpui::Image>` blobs), bypassing base64/JSON round-tripping.
+    pub fn with_restored_session(
+        mut self,
+        session_id: &str,
+        session: crate::model::PersistedChatSession,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        self.model.session_id =
+            agent_client_protocol::v1::schema::SessionId::new(session_id.to_string());
+        let restored = self.model.restore_persisted_session(session);
+        self.apply_restored_parts(restored, cx)
+    }
+
+    fn apply_restored_parts(
+        mut self,
+        restored: crate::model::RestoredSessionParts,
+        cx: &mut Context<Self>,
+    ) -> Self {
         self.apply_ops(vec![restored.list_op]);
         if !self.model.items.is_empty() {
             let total = self.model.items.len() + 1;
@@ -1805,6 +1831,9 @@ impl ChatView {
         }
         let Some(loader) = self.tool_blobs.loader.clone() else {
             self.tool_blobs.pending_review.remove(&item_id);
+            if let Some(item) = self.model.items.iter_mut().find(|b| b.id == item_id) {
+                item.expanded = false;
+            }
             if trigger_review {
                 self.show_toast("Diff payload is no longer available", cx);
             }
@@ -1823,6 +1852,9 @@ impl ChatView {
                     serde_json::from_str::<crate::model::OffloadedToolBody>(json).ok()
                 });
                 let Some(body) = parsed else {
+                    if let Some(item) = view.model.items.iter_mut().find(|b| b.id == item_id) {
+                        item.expanded = false;
+                    }
                     if want_review {
                         view.show_toast("Diff payload is no longer available", cx);
                     }
@@ -2354,6 +2386,12 @@ impl Render for ChatView {
         let scrolled_up = !self.is_at_bottom();
         self.ensure_caret_blink_subscriptions(window, cx);
         self.sync_mermaid_state_on_render();
+        if self.input_state.read(cx).is_remote_session != self.is_remote_session {
+            let is_remote = self.is_remote_session;
+            self.input_state.update(cx, |input, _| {
+                input.set_remote_session(is_remote);
+            });
+        }
         let chat_focused = self.focus_handle.is_focused(window);
         if self.overlays.selection_menu.is_some()
             && (!chat_focused || !self.has_non_empty_selection())

@@ -600,15 +600,27 @@ impl InlineVideoView {
         }
     }
 
-    pub(crate) fn pause_if_playing(&mut self, cx: &mut Context<Self>) {
-        if let Some(player) = self.player.as_mut()
-            && player.is_playing()
-        {
-            player.pause();
+    /// Pauses playback if active and releases the underlying native decoder/surfaces so
+    /// offscreen inline videos do not hoard hardware `VideoToolbox` slots or `IOSurface` memory.
+    /// Playback position (`current_secs`) is preserved so resuming seeks back seamlessly.
+    pub(crate) fn pause_and_release_player(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut player) = self.player.take() {
+            let was_playing = player.is_playing();
+            if was_playing {
+                player.pause();
+                clear_active_inline_video_if_matches(cx.entity_id(), cx);
+            }
+            drop(player);
             self.pending_frame_polls = 0;
-            clear_active_inline_video_if_matches(cx.entity_id(), cx);
-            cx.notify();
+            if was_playing {
+                cx.notify();
+            }
         }
+    }
+
+    #[must_use]
+    pub(crate) fn has_player(&self) -> bool {
+        self.player.is_some()
     }
 
     fn pause_from_coordinator(&mut self, cx: &mut Context<Self>) {

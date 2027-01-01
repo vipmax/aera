@@ -2438,6 +2438,7 @@ fn splicing_earlier_items_mid_stream_updates_open_code_and_active_plan_indices()
         }],
         raw_diff: None,
         fallback_diffs: Vec::new(),
+        fallback_diffs_blob: None,
         is_reverted: false,
         checkpoint_reverted: false,
         can_revert: false,
@@ -3384,4 +3385,77 @@ fn video_path_helpers_and_tool_call_media_paths() {
         Some("/abs/dir/live_debug_option_right_slowmo.mp4")
     );
     assert_eq!(failed_video.openable_media_path(), None);
+}
+
+#[test]
+fn compact_persisted_session_tool_blobs_and_apply_hashes_respect_content_revision() {
+    let mut model = ChatSessionModel::default();
+    model.items.push(
+        ChatBlockItem::tool_call(
+            1,
+            1,
+            ToolCallBlock {
+                tool_id: "t-stable".into(),
+                badge: ToolBadge::Run,
+                status: ToolStatus::Completed,
+                title: "Run 1".into(),
+                file_path: None,
+                detail: "stable output".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 3,
+            },
+        )
+        .with_turn_bounds(true, false),
+    );
+    model.items.push(
+        ChatBlockItem::tool_call(
+            2,
+            1,
+            ToolCallBlock {
+                tool_id: "t-changed".into(),
+                badge: ToolBadge::Run,
+                status: ToolStatus::Completed,
+                title: "Run 2".into(),
+                file_path: None,
+                detail: "old output".to_string(),
+                diffs: Vec::new(),
+                body_blob: None,
+                content_revision: 1,
+            },
+        )
+        .with_turn_bounds(false, true),
+    );
+
+    let mut persisted = model.to_persisted_session();
+    let compacted = super::snapshots::compact_persisted_session_tool_blobs(
+        &mut persisted,
+        None,
+        &HashMap::new(),
+    );
+    assert_eq!(compacted.tool_blobs.len(), 2);
+    assert_eq!(compacted.root_hashes.len(), 2);
+
+    // Mutate item 2 before the background hashes return -> stale hash must be ignored.
+    let tool2 = model.items[1].as_tool_call_mut().expect("tool 2");
+    tool2.detail = "newer output".to_string();
+    tool2.bump_revision();
+
+    model.apply_prepared_tool_hashes(&compacted.root_hashes);
+    assert_eq!(
+        model.items[0]
+            .as_tool_call()
+            .expect("tool 1")
+            .body_blob
+            .as_deref(),
+        Some(compacted.root_hashes[0].2.as_str())
+    );
+    assert!(
+        model.items[1]
+            .as_tool_call()
+            .expect("tool 2")
+            .body_blob
+            .is_none(),
+        "stale background hash must not attach to a modified tool"
+    );
 }

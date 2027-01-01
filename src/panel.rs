@@ -34,6 +34,10 @@ pub enum PanelEvent {
         anchor: Point<Pixels>,
         trigger_bounds: Option<Bounds<Pixels>>,
     },
+    TitleRightClick {
+        panel: PanelId,
+        anchor: Point<Pixels>,
+    },
     Focus(PanelId),
 }
 
@@ -212,6 +216,7 @@ impl PanelView {
                 let bounds_for_canvas = Rc::clone(&self.header_title_bounds);
                 let bounds_for_click = Rc::clone(&self.header_title_bounds);
                 let on_title_click = Rc::clone(&self.on_event);
+                let on_title_right_click = Rc::clone(&self.on_event);
                 header.child(
                     div()
                         .id(("panel-title", id.index()))
@@ -227,6 +232,20 @@ impl PanelView {
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.foreground)
                         .flex_shrink_0()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            move |ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                on_title_right_click(
+                                    &PanelEvent::TitleRightClick {
+                                        panel: id,
+                                        anchor: ev.position,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
                         .when(show_back, |el| {
                             el.cursor(CursorStyle::PointingHand)
                                 .hover(move |s| s.bg(hover_bg))

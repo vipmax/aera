@@ -114,6 +114,7 @@ impl AeraApp {
         self.branch_popover.open = false;
         self.settings_ui.popup_open = false;
         self.projects_panel.context_menu = None;
+        self.projects_panel.settings_popup = None;
         self.close_all_agent_popovers(cx);
         self.project_popover.open = true;
         self.project_popover.error = None;
@@ -250,6 +251,7 @@ impl AeraApp {
             cx.notify();
             return;
         }
+        aera_agent_chat::pause_active_inline_video(cx);
         self.flush_dirty_saves(cx);
         self.autosave_task = None;
 

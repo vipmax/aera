@@ -1,5 +1,14 @@
 use super::*;
 
+fn load_offloaded_fallback_diffs(
+    hash: &str,
+    loader: &crate::agent_panel::LoadToolBlobFn,
+) -> Vec<crate::model::ToolDiff> {
+    loader(hash)
+        .and_then(|raw| serde_json::from_str::<crate::model::OffloadedToolBody>(&raw).ok())
+        .map_or_else(Vec::new, |body| body.diffs)
+}
+
 impl ChatView {
     pub fn with_turn_diff_backend(mut self, backend: Option<Arc<dyn TurnDiffBackend>>) -> Self {
         self.turn_diff.backend = backend;
@@ -270,17 +279,59 @@ impl ChatView {
         });
         if let (Some(backend), Some(dir)) = (backend_opt, dir_opt) {
             let summary_bg = summary.clone();
+            let fallback_blob = summary.fallback_diffs_blob.clone();
+            let loader_opt = self.tool_blobs.loader.clone();
             cx.spawn(async move |this, cx| {
-                let patch = cx
+                let (raw_patch, loaded_diffs) = cx
                     .background_executor()
-                    .spawn(async move { backend.load_patch(&dir, &summary_bg) })
-                    .await
-                    .filter(|s| !s.trim().is_empty());
+                    .spawn(async move {
+                        if let Some(patch) = backend
+                            .load_patch(&dir, &summary_bg)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            return (Some(patch), Vec::new());
+                        }
+                        if let (Some(hash), Some(loader)) = (fallback_blob, loader_opt) {
+                            let diffs = load_offloaded_fallback_diffs(&hash, &loader);
+                            if !diffs.is_empty() {
+                                return (None, diffs);
+                            }
+                        }
+                        (None, Vec::new())
+                    })
+                    .await;
                 let _ = this.update(cx, |view, cx| {
-                    if let Some(raw_patch) = patch {
+                    if raw_patch.is_some() || !loaded_diffs.is_empty() {
                         cx.emit(ReviewDiffsRequested {
-                            diffs: Vec::new(),
-                            raw_patch: Some(raw_patch),
+                            diffs: loaded_diffs,
+                            raw_patch,
+                            focus_path,
+                            turn_label,
+                            turn_key,
+                            is_live_update: false,
+                        });
+                        return;
+                    }
+                    view.show_toast("No diff available to review", cx);
+                });
+            })
+            .detach();
+        } else if let Some(hash) = summary.fallback_diffs_blob.clone()
+            && let Some(loader) = self.tool_blobs.loader.clone()
+        {
+            cx.spawn(async move |this, cx| {
+                let loaded_diffs = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let diffs = load_offloaded_fallback_diffs(&hash, &loader);
+                        (!diffs.is_empty()).then_some(diffs)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(diffs) = loaded_diffs {
+                        cx.emit(ReviewDiffsRequested {
+                            diffs,
+                            raw_patch: None,
                             focus_path,
                             turn_label,
                             turn_key,
@@ -315,6 +366,11 @@ impl ChatView {
         };
         let working_dir = self.turn_diff.working_dir.clone();
         let was_reverted = summary.is_reverted;
+        let had_offloaded_diffs =
+            summary.fallback_diffs.is_empty() && summary.fallback_diffs_blob.is_some();
+        let loader_opt = had_offloaded_diffs
+            .then(|| self.tool_blobs.loader.clone())
+            .flatten();
         self.turn_diff.reverting_item_ids.insert(item_id);
         cx.notify();
 
@@ -322,11 +378,20 @@ impl ChatView {
             let (ok, updated_summary) = cx
                 .background_executor()
                 .spawn(async move {
+                    if had_offloaded_diffs
+                        && let Some(ref hash) = summary.fallback_diffs_blob
+                        && let Some(loader) = loader_opt
+                    {
+                        summary.fallback_diffs = load_offloaded_fallback_diffs(hash, &loader);
+                    }
                     let ok = if was_reverted {
                         backend.restore_turn(working_dir.as_deref(), &mut summary)
                     } else {
                         backend.revert_turn(working_dir.as_deref(), &mut summary)
                     };
+                    if had_offloaded_diffs {
+                        summary.evict_fallback_diffs();
+                    }
                     (ok, summary)
                 })
                 .await;

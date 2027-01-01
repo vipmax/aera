@@ -232,6 +232,7 @@ impl TurnDiffBackend for RemoteTurnDiffBackend {
             files,
             raw_diff: remote.raw_diff,
             fallback_diffs: Vec::new(),
+            fallback_diffs_blob: None,
             is_reverted: false,
             checkpoint_reverted: false,
             can_revert: remote.can_revert,

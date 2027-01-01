@@ -462,6 +462,8 @@ pub struct AeraApp {
     video_viewer: Option<Entity<crate::video_viewer::VideoViewerModal>>,
     #[cfg(target_os = "macos")]
     video_viewer_sub: Option<gpui::Subscription>,
+    #[cfg(target_os = "macos")]
+    video_open_task: Option<gpui::Task<()>>,
     commit_diff: Option<CommitDiffState>,
     commit_diff_generation: u64,
     history: HistoryState,
@@ -580,6 +582,7 @@ impl AeraApp {
         let initial_settings = startup.agent_settings;
         let mut recent_projects = startup.recent_projects;
         let pinned_sessions = startup.pinned_sessions;
+        let project_order = startup.project_order;
         let remote_hosts = startup.remote_hosts;
         let remote_projects = startup.remote_projects;
         let remote_registry = Arc::new(crate::remote_acp::SharedRemoteHosts::default());
@@ -691,6 +694,7 @@ impl AeraApp {
             install_agent_store_project_resolvers(&mut store, &remote_registry);
             let db_for_load = session_db_for_store.clone();
             let db_for_by_id = session_db_for_store.clone();
+            let db_for_payload = session_db_for_store.clone();
             let db_for_items = session_db_for_store.clone();
             let db_for_tool_blob = session_db_for_store.clone();
             let db_for_search = session_db_for_store.clone();
@@ -701,6 +705,11 @@ impl AeraApp {
                 db_for_by_id
                     .as_ref()
                     .and_then(|db| db.load_agent_session_by_id(id))
+            });
+            store.set_session_payload_loader(move |id| {
+                db_for_payload
+                    .as_ref()
+                    .and_then(|db| db.load_agent_session_payload(id))
             });
             store.set_session_persistence(
                 SessionPersistenceCallbacks {
@@ -868,6 +877,7 @@ impl AeraApp {
         let icon_scale = settings.effective_icon_scale();
         aera_ui::set_icon_scale(icon_scale);
         aera_file_icons::set_icon_scale(icon_scale);
+        aera_agent_chat::set_aura_fps(settings.projects_aura_fps);
         let multibuffer_theme = Arc::new(multibuffer_theme_from(
             theme,
             settings.editor_font_size,
@@ -1306,6 +1316,8 @@ impl AeraApp {
             video_viewer: None,
             #[cfg(target_os = "macos")]
             video_viewer_sub: None,
+            #[cfg(target_os = "macos")]
+            video_open_task: None,
             commit_diff: None,
             commit_diff_generation: 0,
             history,
@@ -1334,6 +1346,7 @@ impl AeraApp {
                 projects_search_input,
                 projects_rename_input,
                 pinned_sessions,
+                project_order,
             ),
             repo_watcher,
             watcher_task,
@@ -1646,6 +1659,8 @@ impl AeraApp {
             video_viewer: None,
             #[cfg(target_os = "macos")]
             video_viewer_sub: None,
+            #[cfg(target_os = "macos")]
+            video_open_task: None,
             commit_diff: None,
             commit_diff_generation: 0,
             history,
@@ -1689,6 +1704,7 @@ impl AeraApp {
                     .detach();
                     rename_input
                 },
+                Vec::new(),
                 Vec::new(),
             ),
             repo_watcher: None,
@@ -1826,6 +1842,14 @@ impl AeraApp {
                 } else if self.last_focused_agent_panel == Some(panel) {
                     self.last_focused_agent_panel = None;
                 }
+                if self
+                    .projects_panel
+                    .settings_popup
+                    .as_ref()
+                    .is_some_and(|p| p.panel == panel && content != PanelContent::Projects)
+                {
+                    self.projects_panel.settings_popup = None;
+                }
                 self.select_panel_content(panel, content, cx);
                 self.workspace.save();
             }
@@ -1838,6 +1862,14 @@ impl AeraApp {
                 if self.last_focused_agent_panel == Some(panel) {
                     self.last_focused_agent_panel = None;
                 }
+                if self
+                    .projects_panel
+                    .settings_popup
+                    .as_ref()
+                    .is_some_and(|p| p.panel == panel)
+                {
+                    self.projects_panel.settings_popup = None;
+                }
                 self.workspace.clear_content(panel);
                 self.workspace.save();
             }
@@ -1849,6 +1881,14 @@ impl AeraApp {
                 }
                 if self.last_focused_agent_panel == Some(panel) {
                     self.last_focused_agent_panel = None;
+                }
+                if self
+                    .projects_panel
+                    .settings_popup
+                    .as_ref()
+                    .is_some_and(|p| p.panel == panel)
+                {
+                    self.projects_panel.settings_popup = None;
                 }
                 self.workspace.hide(panel);
                 self.workspace.save();
@@ -1874,6 +1914,9 @@ impl AeraApp {
                         agent.toggle_sessions_popover_with_trigger(anchor, trigger_bounds, cx);
                     });
                 }
+            }
+            PanelEvent::TitleRightClick { .. } => {
+                return;
             }
             PanelEvent::Focus(panel) => {
                 match self.workspace.panel(panel).content {
@@ -1909,6 +1952,13 @@ impl AeraApp {
         content: PanelContent,
         cx: &mut Context<Self>,
     ) {
+        let prev = self.workspace.panel(id).content;
+        if prev == Some(PanelContent::Projects) && content != PanelContent::Projects {
+            self.projects_panel.settings_popup = None;
+        }
+        if prev == Some(PanelContent::Agent) && content != PanelContent::Agent {
+            aera_agent_chat::pause_active_inline_video(cx);
+        }
         self.workspace.select_content(id, content);
         self.ensure_panel_entity(id, content, cx);
         if content == PanelContent::Projects {
@@ -2185,6 +2235,12 @@ impl Render for AeraApp {
             .as_ref()
             .and_then(|menu| self.render_project_session_context_menu(menu, cx));
 
+        let projects_settings_popup_element = self
+            .projects_panel
+            .settings_popup
+            .as_ref()
+            .and_then(|popup| self.render_projects_settings_popup(popup, window, cx));
+
         let root = div()
             .id("aera-root")
             .font_weight(self.settings.ui_font_weight.to_gpui())
@@ -2198,6 +2254,9 @@ impl Render for AeraApp {
                         cx.stop_propagation();
                     } else if this.has_video_viewer() {
                         this.close_video_viewer(Some(window), cx);
+                        cx.stop_propagation();
+                    } else if this.projects_panel.settings_popup.is_some() {
+                        this.close_projects_settings_popup(cx);
                         cx.stop_propagation();
                     } else if this.projects_panel.context_menu.is_some() {
                         this.close_project_session_context_menu(cx);
@@ -2456,6 +2515,7 @@ impl Render for AeraApp {
                 project_session_context_menu_element,
                 gpui::ParentElement::child,
             )
+            .when_some(projects_settings_popup_element, gpui::ParentElement::child)
             .when_some(self.image_viewer.as_ref(), |root, viewer| {
                 root.child(viewer.clone())
             });

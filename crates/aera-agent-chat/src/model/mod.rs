@@ -559,11 +559,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[derive(Serialize)]
-struct OffloadedToolBodyRef<'a> {
+pub(crate) struct OffloadedToolBodyRef<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
-    detail: &'a str,
+    pub(crate) detail: &'a str,
     #[serde(skip_serializing_if = "<[ToolDiff]>::is_empty")]
-    diffs: &'a [ToolDiff],
+    pub(crate) diffs: &'a [ToolDiff],
 }
 
 /// Compacts `tool.diffs` to `-U3` hunks and builds a deterministic content-addressed
@@ -1733,6 +1733,7 @@ mod tests;
 mod tool_extract;
 
 pub use acp_reducer::extract_referenced_sessions;
+pub(crate) use snapshots::{RestoredSessionParts, compact_persisted_session_tool_blobs};
 pub use subagents::{
     SubagentRecord, SubagentSummary, SubagentTree, SubagentUpdateOutcome, SubagentUpdateRejected,
     SubagentWorkState,
@@ -1848,6 +1849,25 @@ impl ChatSessionModel {
         self.is_streaming = false;
         self.loading_placeholder_idx = None;
         ListOp::Reset(0)
+    }
+
+    /// Creates a fresh empty model for background ACP replay while preserving the same
+    /// session-level fields that [`Self::clear_for_replay`] retains.
+    #[must_use]
+    pub fn fresh_for_async_replay(&self) -> Self {
+        Self {
+            session_id: self.session_id.clone(),
+            config_options: self.config_options.clone(),
+            status_text: self.status_text.clone(),
+            context_usage: self.context_usage,
+            session_info_title: self.session_info_title.clone(),
+            stream_seq: self.stream_seq,
+            pending_fs_writes: self.pending_fs_writes.clone(),
+            metadata_revision: self.metadata_revision,
+            #[cfg(debug_assertions)]
+            stress_batch: self.stress_batch,
+            ..Self::default()
+        }
     }
 
     pub fn set_replaying(&mut self, replaying: bool) {
@@ -2307,6 +2327,22 @@ pub fn clean_saved_session_title(raw_title: &str) -> Option<String> {
     clean_saved_session_title_str(raw_title).map(str::to_string)
 }
 
+pub(crate) fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .map(|(w, h)| (w.max(1), h.max(1)))
+        .or_else(|| {
+            image::load_from_memory(bytes)
+                .ok()
+                .map(|d| (d.width().max(1), d.height().max(1)))
+        })
+}
+
 pub(crate) fn decode_persisted_image(
     data: &str,
     mime_type: &str,
@@ -2325,16 +2361,7 @@ pub(crate) fn decode_persisted_image(
         mime_type
     };
     let fmt = crate::inline_image::image_format_from_mime_and_bytes(resolved_mime, &bytes);
-    let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-        .map(|(w, h)| (w.max(1), h.max(1)))
-        .or_else(|| {
-            image::load_from_memory(&bytes)
-                .ok()
-                .map(|d| (d.width().max(1), d.height().max(1)))
-        });
+    let size = probe_image_dimensions(&bytes);
     let img = Arc::new(gpui::Image::from_bytes(fmt, bytes));
     (Some(img), size)
 }

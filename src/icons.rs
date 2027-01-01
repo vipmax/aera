@@ -15,6 +15,7 @@ pub enum Icon {
     ChevronDown,
     ChevronLeft,
     ChevronRight,
+    ChevronUp,
     ChevronsUpDown,
     CollapseAll,
     Close,
@@ -64,6 +65,7 @@ impl Icon {
             Self::ChevronDown => include_bytes!("../assets/icons/chevron_down.svg"),
             Self::ChevronLeft => include_bytes!("../assets/icons/chevron_left.svg"),
             Self::ChevronRight => include_bytes!("../assets/icons/chevron_right.svg"),
+            Self::ChevronUp => include_bytes!("../assets/icons/chevron_up.svg"),
             Self::ChevronsUpDown => include_bytes!("../assets/icons/chevrons_up_down.svg"),
             Self::CollapseAll => include_bytes!("../assets/icons/collapse_all.svg"),
             Self::Close => include_bytes!("../assets/icons/close.svg"),
@@ -123,7 +125,7 @@ pub fn render_icon_fixed(icon: Icon, size: f32, color: Rgba) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 43] = [
+    const ALL: [Icon; 44] = [
         Icon::Changes,
         Icon::Files,
         Icon::History,
@@ -135,6 +137,7 @@ mod tests {
         Icon::ChevronDown,
         Icon::ChevronLeft,
         Icon::ChevronRight,
+        Icon::ChevronUp,
         Icon::ChevronsUpDown,
         Icon::CollapseAll,
         Icon::Close,

@@ -1357,6 +1357,34 @@ impl ChatView {
         blobs
     }
 
+    /// Returns active streaming turn ids for child subagents so background compaction skips them.
+    pub(crate) fn subagent_active_streaming_turns(&self, cx: &App) -> HashMap<String, i32> {
+        let mut out = HashMap::new();
+        for (sid, child) in &self.subagents.views {
+            if let Some(turn_id) = child.read(cx).model.active_streaming_turn_id() {
+                out.insert(sid.clone(), turn_id);
+            }
+        }
+        out
+    }
+
+    /// Applies background-computed `body_blob` hashes back to root and matching child subagent views.
+    pub(crate) fn apply_prepared_tool_hashes_with_subagents(
+        &mut self,
+        root_hashes: &[(u64, u64, String)],
+        subagent_hashes: &[(String, Vec<(u64, u64, String)>)],
+        cx: &mut Context<Self>,
+    ) {
+        self.model.apply_prepared_tool_hashes(root_hashes);
+        for (sid, hashes) in subagent_hashes {
+            if let Some(child) = self.subagents.views.get(sid).cloned() {
+                child.update(cx, |cv, _| {
+                    cv.model.apply_prepared_tool_hashes(hashes);
+                });
+            }
+        }
+    }
+
     /// Offloads collapsed tool bodies and releases persisted image base64 across root and subagents.
     pub(crate) fn offload_collapsed_tools_and_images_with_subagents(
         &mut self,

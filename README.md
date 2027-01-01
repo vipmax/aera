@@ -2,6 +2,14 @@
 
 Fast and beautiful agentic era app for humans.
 
+[![CI](https://github.com/vipmax/aera/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vipmax/aera/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vipmax/aera)](https://github.com/vipmax/aera/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/vipmax/aera/total)](https://github.com/vipmax/aera/releases)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
+![Rust](https://img.shields.io/badge/rust-1.98%2B-orange?logo=rust)
+[![GPUI](https://img.shields.io/badge/UI-GPUI-blue)](https://github.com/zed-industries/gpui)
+[![ACP](https://img.shields.io/badge/protocol-ACP-8A2BE2)](https://agentclientprotocol.com/)
+
 Built in Rust with [GPUI](https://github.com/zed-industries/gpui) for working with AI agents, files, diffs, and terminals — locally or remotely.
 
 ![Aera workspace](https://gist.githubusercontent.com/vipmax/df832e695381da7a1acdb14bab13d1ea/raw/aera-workspace.png)

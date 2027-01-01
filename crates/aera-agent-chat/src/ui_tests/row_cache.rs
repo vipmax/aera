@@ -1284,3 +1284,259 @@ fn test_collapsed_offloaded_tool_row_stays_cached_while_expanded_offloaded_bypas
         );
     });
 }
+
+#[gpui::test]
+fn test_repro_text_and_image_jitter_after_submit(cx: &mut TestAppContext) {
+    use crate::model::BlockKind;
+    use crate::turn_diff::{EditedFilesSummary, TurnDiffBackend, TurnDiffSnapshot};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ContentChunk, SessionId, SessionNotification, SessionUpdate, TextContent,
+    };
+    use gpui::{EntityInputHandler as _, TestBackgroundExecutorExt as _};
+    use std::io::Cursor;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    struct SlowCheckpointBackend;
+    impl TurnDiffBackend for SlowCheckpointBackend {
+        fn capture_snapshot(&self, _working_dir: &Path) -> Option<TurnDiffSnapshot> {
+            Some(TurnDiffSnapshot::new(7u64))
+        }
+        fn compute_summary(
+            &self,
+            _working_dir: &Path,
+            _snapshot: &TurnDiffSnapshot,
+        ) -> Option<EditedFilesSummary> {
+            None
+        }
+        fn revert_turn(&self, _: Option<&Path>, _: &mut EditedFilesSummary) -> bool {
+            false
+        }
+        fn restore_turn(&self, _: Option<&Path>, _: &mut EditedFilesSummary) -> bool {
+            false
+        }
+    }
+
+    cx.update(text_input::bind_keys);
+    cx.update(bind_chat_keys);
+
+    let rgba = image::RgbaImage::from_pixel(1000, 620, image::Rgba([60, 120, 180, 255]));
+    let mut png = Vec::new();
+    rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+
+    // Test RIGHT across the 1004px overflow boundary (Top -> Bottom transition)
+    // plus char-by-char streaming, image zoom, and non-1.0 theme zoom.
+    for (label, extra_lines, img_zoom, rem_size, stream_chunks) in [
+        ("cross_100_lines20", 20usize, 1.0_f32, 14.0_f32, true),
+        ("cross_100_lines21", 21usize, 1.0_f32, 14.0_f32, true),
+        ("cross_100_lines22", 22usize, 1.0_f32, 14.0_f32, true),
+        ("cross_100_lines24", 24usize, 1.0_f32, 14.0_f32, true),
+        ("cross_zoom_135_l17", 17usize, 1.35_f32, 14.0_f32, true),
+        ("cross_rem_110_l21", 21usize, 1.0_f32, 15.4_f32, true),
+    ] {
+        let (view, mut wcx) = cx.add_window_view(|window, cx| {
+            window.set_rem_size(px(rem_size));
+            let mut v = ChatView::new(window, cx);
+            v.turn_diff.backend = Some(Arc::new(SlowCheckpointBackend));
+            v.turn_diff.working_dir = Some(std::env::temp_dir());
+            v.model.items.clear();
+            v.list_state =
+                crate::chat_list::ChatListState::new(1, gpui::ListAlignment::Top, px(100.));
+            v.scroll.is_top_aligned = true;
+            if extra_lines > 0 {
+                let text = (0..extra_lines)
+                    .map(|i| format!("Line {i} padding to sit right near viewport overflow."))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (_, ops) = v
+                    .model
+                    .begin_user_parts_and_agent_turn(&[crate::text_input::PromptPart::Text(text)]);
+                v.apply_ops(ops);
+                let ops = v.model.finish_acp_turn("end_turn");
+                v.apply_ops(ops);
+            }
+            v
+        });
+        let wcx = &mut wcx;
+
+        wcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.input_state.update(cx, |input, cx| {
+                    input.set_value("камера\n", cx);
+                    input.insert_image_bytes(
+                        png.clone(),
+                        "image/png",
+                        gpui::ImageFormat::PNG,
+                        window,
+                        cx,
+                    );
+                    if (img_zoom - 1.0).abs() > 0.01 {
+                        let img_id = input.images()[0].id;
+                        input.zoom_image_by(img_id, img_zoom, 0.0, cx);
+                    }
+                    input.replace_text_in_range(
+                        None,
+                        "\nдавай сделаем управление камерой вот как в daz\nочень удобно вращать, нажимать на front сторону менять\nпотом на лупу увеличивать\nну я думаю ты сделаешь четко",
+                        window,
+                        cx,
+                    );
+                });
+            });
+            window.draw(cx).clear(cx);
+        });
+        wcx.run_until_parked();
+
+        let mut samples: Vec<(String, String)> = Vec::new();
+        let snapshot = |samples: &mut Vec<(String, String)>,
+                        tag: &str,
+                        first_user_ix: usize,
+                        user_img_ix: usize,
+                        user_tail_ix: usize,
+                        wcx: &mut gpui::VisualTestContext| {
+            wcx.update(|_, cx| {
+                let v = view.read(cx);
+                let fmt_b = |ix: usize| {
+                    v.row_bounds(ix).map_or_else(
+                        || "None".to_string(),
+                        |b| {
+                            format!(
+                                "y={:.2} h={:.2}",
+                                f32::from(b.origin.y),
+                                f32::from(b.size.height)
+                            )
+                        },
+                    )
+                };
+                let comp_ix = v.model.items.len();
+                samples.push((
+                    tag.to_string(),
+                    format!(
+                        "top={} first=[{}] img=[{}] tail=[{}] comp=[{}] vp_h={:.1} sy={:.2} my={:.2}",
+                        v.scroll.is_top_aligned,
+                        fmt_b(first_user_ix),
+                        fmt_b(user_img_ix),
+                        fmt_b(user_tail_ix),
+                        fmt_b(comp_ix),
+                        f32::from(v.list_state.viewport_bounds().size.height),
+                        f32::from(v.current_scroll_y()),
+                        f32::from(v.list_state.max_offset_for_scrollbar().y),
+                    ),
+                ));
+            });
+        };
+
+        let (first_user_ix, user_img_ix, user_tail_ix) = wcx.update(|window, cx| {
+            let idxs = view.update(cx, |v, cx| {
+                let start_len = v.model.items.len();
+                v.submit_input(cx);
+                let u_first = start_len;
+                let u_img = v.model.items[start_len..]
+                    .iter()
+                    .position(|b| b.kind() == BlockKind::Image)
+                    .map(|p| start_len + p)
+                    .expect("image block");
+                let u_tail = v.model.items[u_img + 1..]
+                    .iter()
+                    .position(|b| b.kind() == BlockKind::Text)
+                    .map(|p| u_img + 1 + p)
+                    .expect("tail text block");
+                (u_first, u_img, u_tail)
+            });
+            window.draw(cx).clear(cx);
+            idxs
+        });
+        snapshot(
+            &mut samples,
+            "f0_submit",
+            first_user_ix,
+            user_img_ix,
+            user_tail_ix,
+            wcx,
+        );
+        wcx.run_until_parked_with_frame();
+        snapshot(
+            &mut samples,
+            "f1_parked",
+            first_user_ix,
+            user_img_ix,
+            user_tail_ix,
+            wcx,
+        );
+        wcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        snapshot(
+            &mut samples,
+            "f2_draw",
+            first_user_ix,
+            user_img_ix,
+            user_tail_ix,
+            wcx,
+        );
+
+        for i in 0..3 {
+            wcx.executor()
+                .advance_clock(std::time::Duration::from_millis(84));
+            wcx.run_until_parked_with_frame();
+            snapshot(
+                &mut samples,
+                &format!("f_tick_{i}"),
+                first_user_ix,
+                user_img_ix,
+                user_tail_ix,
+                wcx,
+            );
+        }
+
+        if stream_chunks {
+            for (ci, chunk) in ["Сделаю ", "управление ", "камерой\n", "как в Daz."]
+                .into_iter()
+                .enumerate()
+            {
+                wcx.update(|_, cx| {
+                    view.update(cx, |v, cx| {
+                        let sid = v.model.session_id.clone();
+                        v.handle_acp_event(
+                            crate::acp_client::AcpEvent::Notification(SessionNotification::new(
+                                SessionId::new(sid.0.clone()),
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    ContentBlock::Text(TextContent::new(chunk)),
+                                )),
+                            )),
+                            cx,
+                        );
+                    });
+                });
+                wcx.run_until_parked_with_frame();
+                snapshot(
+                    &mut samples,
+                    &format!("f_msg_{ci}"),
+                    first_user_ix,
+                    user_img_ix,
+                    user_tail_ix,
+                    wcx,
+                );
+            }
+        }
+
+        // Assert zero single-frame snap/jitter between submit frame 0, parked frame 1, and idle frames.
+        let parse_y = |line: &str, prefix: &str| -> f32 {
+            let start = line.find(prefix).expect("prefix present") + prefix.len();
+            let rest = &line[start..];
+            let end = rest.find(' ').expect("space after y");
+            rest[..end].parse::<f32>().expect("valid y float")
+        };
+        let (f0_tag, f0_line) = &samples[0];
+        let f0_img_y = parse_y(f0_line, "img=[y=");
+        let f0_tail_y = parse_y(f0_line, "tail=[y=");
+        for (tag, line) in &samples[1..=5] {
+            let img_y = parse_y(line, "img=[y=");
+            let tail_y = parse_y(line, "tail=[y=");
+            assert!(
+                (img_y - f0_img_y).abs() < 0.5 && (tail_y - f0_tail_y).abs() < 0.5,
+                "{label}: vertical jitter between {f0_tag} (img_y={f0_img_y}, tail_y={f0_tail_y}) and {tag} (img_y={img_y}, tail_y={tail_y})\n  {f0_tag}: {f0_line}\n  {tag}: {line}"
+            );
+        }
+    }
+}

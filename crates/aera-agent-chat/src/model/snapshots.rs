@@ -73,6 +73,18 @@ fn clone_item_for_persistence(item: &ChatBlockItem) -> ChatBlockItem {
                 zoom: img.zoom,
             }))
         }
+        BlockPayload::EditedFiles(summary) if summary.fallback_diffs_blob.is_some() => {
+            BlockPayload::EditedFiles(Box::new(crate::turn_diff::EditedFilesSummary {
+                files: summary.files.clone(),
+                raw_diff: summary.raw_diff.clone(),
+                fallback_diffs: Vec::new(),
+                fallback_diffs_blob: summary.fallback_diffs_blob.clone(),
+                is_reverted: summary.is_reverted,
+                checkpoint_reverted: summary.checkpoint_reverted,
+                can_revert: summary.can_revert,
+                backend_state: summary.backend_state.clone(),
+            }))
+        }
         BlockPayload::SubagentCard(card) => {
             let mut normalized = card.as_ref().clone();
             normalized.can_cancel = false;
@@ -94,6 +106,73 @@ fn clone_item_for_persistence(item: &ChatBlockItem) -> ChatBlockItem {
         expanded: item.expanded,
         content_revision: item.content_revision,
         payload,
+    }
+}
+
+/// Result of compacting completed/failed tool bodies inside a [`PersistedChatSession`] off the UI thread.
+pub(crate) struct CompactedSessionToolBlobs {
+    pub(crate) tool_blobs: Vec<PreparedToolBlob>,
+    pub(crate) root_hashes: Vec<(u64, u64, String)>,
+    pub(crate) subagent_hashes: Vec<(String, Vec<(u64, u64, String)>)>,
+}
+
+fn compact_session_tool_blobs_inner(
+    session: &mut PersistedChatSession,
+    skip_turn_id: Option<i32>,
+    blobs: &mut Vec<PreparedToolBlob>,
+    hashes: &mut Vec<(u64, u64, String)>,
+) {
+    for item in session
+        .items
+        .iter_mut()
+        .chain(session.collapsed_groups.values_mut().flatten())
+    {
+        if Some(item.turn_id) == skip_turn_id {
+            continue;
+        }
+        let item_id = item.id;
+        if let Some(tool) = item.as_tool_call_mut()
+            && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+            && tool.body_blob.is_none()
+            && tool.has_loaded_body()
+        {
+            let rev = tool.content_revision;
+            if let Some(blob) = compact_and_extract_tool_blob(tool) {
+                hashes.push((item_id, rev, blob.hash.clone()));
+                blobs.push(blob);
+            }
+        }
+    }
+}
+
+/// Runs diff compaction, JSON serialization, and SHA-256 hashing for newly completed tool calls
+/// inside a cloned [`PersistedChatSession`] so the UI thread never blocks after ACP replay or turns.
+pub(crate) fn compact_persisted_session_tool_blobs(
+    session: &mut PersistedChatSession,
+    skip_turn_id: Option<i32>,
+    subagent_skip_turns: &HashMap<String, i32>,
+) -> CompactedSessionToolBlobs {
+    let mut tool_blobs = Vec::new();
+    let mut root_hashes = Vec::new();
+    compact_session_tool_blobs_inner(session, skip_turn_id, &mut tool_blobs, &mut root_hashes);
+    let mut subagent_hashes = Vec::new();
+    for sub in &mut session.subagents {
+        let child_skip = subagent_skip_turns.get(&sub.session_id).copied();
+        let mut child_hashes = Vec::new();
+        compact_session_tool_blobs_inner(
+            &mut sub.session,
+            child_skip,
+            &mut tool_blobs,
+            &mut child_hashes,
+        );
+        if !child_hashes.is_empty() {
+            subagent_hashes.push((sub.session_id.clone(), child_hashes));
+        }
+    }
+    CompactedSessionToolBlobs {
+        tool_blobs,
+        root_hashes,
+        subagent_hashes,
     }
 }
 
@@ -266,6 +345,11 @@ impl ChatSessionModel {
                         if img.image.is_some() && persisted.hash.is_some() {
                             persisted.data = String::new();
                         }
+                    }
+                    if img.size.is_none()
+                        && let Some(ref gpui_img) = img.image
+                    {
+                        img.size = crate::model::probe_image_dimensions(gpui_img.bytes());
                     }
                 }
                 BlockPayload::Plan(plan) => {
@@ -558,6 +642,45 @@ impl ChatSessionModel {
             }
         }
         prepared
+    }
+
+    /// Applies content-addressed `body_blob` hashes computed on a background thread back onto
+    /// matching live tool calls, skipping any tool whose `content_revision` changed in the meantime.
+    pub fn apply_prepared_tool_hashes(&mut self, hashes: &[(u64, u64, String)]) {
+        if hashes.is_empty() {
+            return;
+        }
+        // Small slices stay in L1 cache with zero heap allocation; use a map only for bulk updates.
+        let by_id: Option<HashMap<u64, (u64, &str)>> = (hashes.len() > 16).then(|| {
+            hashes
+                .iter()
+                .map(|(item_id, rev, hash)| (*item_id, (*rev, hash.as_str())))
+                .collect()
+        });
+        for item in self
+            .items
+            .iter_mut()
+            .chain(self.collapsed_groups.values_mut().flatten())
+        {
+            let matched = if let Some(ref map) = by_id {
+                map.get(&item.id).copied()
+            } else {
+                hashes
+                    .iter()
+                    .find(|(item_id, _, _)| *item_id == item.id)
+                    .map(|(_, rev, hash)| (*rev, hash.as_str()))
+            };
+            let Some((expected_rev, hash)) = matched else {
+                continue;
+            };
+            if let Some(tool) = item.as_tool_call_mut()
+                && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+                && tool.body_blob.is_none()
+                && tool.content_revision == expected_rev
+            {
+                tool.body_blob = Some(hash.to_string());
+            }
+        }
     }
 
     /// Evicts loaded bodies from collapsed completed/failed tool calls once backed by `body_blob`.

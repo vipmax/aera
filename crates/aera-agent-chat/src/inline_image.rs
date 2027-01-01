@@ -1098,7 +1098,7 @@ fn gpui_format_from_image_crate(fmt: image::ImageFormat) -> Option<ImageFormat> 
     }
 }
 
-pub(crate) fn image_format_from_mime_and_bytes(mime_type: &str, bytes: &[u8]) -> ImageFormat {
+pub fn image_format_from_mime_and_bytes(mime_type: &str, bytes: &[u8]) -> ImageFormat {
     gpui_format_from_mime(mime_type)
         .or_else(|| {
             image::guess_format(bytes)

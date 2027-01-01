@@ -1174,15 +1174,13 @@ impl ChatSessionModel {
     fn finalize_tool_snapshot_on_update(
         &mut self,
         tool_id: &str,
-        item: &ChatBlockItem,
+        diffs_empty: bool,
         completed: bool,
     ) {
         if !completed {
             return;
         }
-        if item.as_tool_call().is_some_and(|t| t.diffs.is_empty())
-            && let Some(slot) = self.pending_edit_snapshots.get(tool_id)
-        {
+        if diffs_empty && let Some(slot) = self.pending_edit_snapshots.get(tool_id) {
             self.pending_snapshot_ops
                 .push(PendingSnapshotOp::CaptureAfter {
                     tool_id: tool_id.to_string(),
@@ -1230,23 +1228,23 @@ impl ChatSessionModel {
             && let Some(item) = self.items.get_mut(idx)
             && update_item(item)
         {
-            let snapshot_item = self.items[idx].clone();
-            self.finalize_tool_snapshot_on_update(tool_id, &snapshot_item, completed);
+            let diffs_empty = item.as_tool_call().is_some_and(|t| t.diffs.is_empty());
+            self.finalize_tool_snapshot_on_update(tool_id, diffs_empty, completed);
             ops.push(ListOp::Remeasure(idx..idx + 1));
             return true;
         }
 
-        let mut matched_item: Option<ChatBlockItem> = None;
+        let mut matched_diffs_empty: Option<bool> = None;
         for children in self.collapsed_groups.values_mut() {
             if let Some(item) = children.iter_mut().find(|c| c.tool_id() == tool_id)
                 && update_item(item)
             {
-                matched_item = Some(item.clone());
+                matched_diffs_empty = Some(item.as_tool_call().is_some_and(|t| t.diffs.is_empty()));
                 break;
             }
         }
-        if let Some(snapshot_item) = matched_item {
-            self.finalize_tool_snapshot_on_update(tool_id, &snapshot_item, completed);
+        if let Some(diffs_empty) = matched_diffs_empty {
+            self.finalize_tool_snapshot_on_update(tool_id, diffs_empty, completed);
             return true;
         }
         false
@@ -1774,21 +1772,22 @@ impl ChatSessionModel {
                     && let Some(item) = self.items.get_mut(idx)
                 {
                     apply_tool_update_fields(item, update.fields);
-                    let snapshot_item = self.items[idx].clone();
-                    self.finalize_tool_snapshot_on_update(&tool_id, &snapshot_item, completed);
+                    let diffs_empty = item.as_tool_call().is_some_and(|t| t.diffs.is_empty());
+                    self.finalize_tool_snapshot_on_update(&tool_id, diffs_empty, completed);
                     ops.push(ListOp::Remeasure(idx..idx + 1));
                     return ops;
                 }
-                let mut matched_item: Option<ChatBlockItem> = None;
+                let mut matched_diffs_empty: Option<bool> = None;
                 for children in self.collapsed_groups.values_mut() {
                     if let Some(item) = children.iter_mut().find(|c| c.tool_id() == tool_id) {
                         apply_tool_update_fields(item, update.fields);
-                        matched_item = Some(item.clone());
+                        matched_diffs_empty =
+                            Some(item.as_tool_call().is_some_and(|t| t.diffs.is_empty()));
                         break;
                     }
                 }
-                if let Some(snapshot_item) = matched_item {
-                    self.finalize_tool_snapshot_on_update(&tool_id, &snapshot_item, completed);
+                if let Some(diffs_empty) = matched_diffs_empty {
+                    self.finalize_tool_snapshot_on_update(&tool_id, diffs_empty, completed);
                 }
             }
             SessionUpdate::Plan(plan) => {

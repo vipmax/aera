@@ -444,6 +444,7 @@ impl AeraApp {
         self.history.popover = None;
         self.file_context_menu = None;
         self.projects_panel.context_menu = None;
+        self.projects_panel.settings_popup = None;
         self.close_all_agent_popovers(cx);
         self.history.context_menu = Some(CommitContextMenuState {
             commit: commit.clone(),

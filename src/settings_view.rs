@@ -12,11 +12,18 @@ use crate::icons::{Icon, render_icon};
 use crate::layout::PanelId;
 use crate::settings::{
     AppSettings, CHAT_FONT_SIZE_STEP, DEFAULT_CHAT_FONT_SIZE, DEFAULT_FONT_SIZE, DEFAULT_ICON_SIZE,
-    DEFAULT_LINE_HEIGHT, DEFAULT_UI_FONT_SIZE, DEFAULT_UI_ZOOM, DockBounceMode, FontWeightSetting,
-    MAX_CHAT_FONT_SIZE, MAX_FONT_SIZE, MAX_ICON_SIZE, MAX_LINE_HEIGHT, MAX_UI_FONT_SIZE,
-    MAX_UI_ZOOM, MIN_CHAT_FONT_SIZE, MIN_FONT_SIZE, MIN_ICON_SIZE, MIN_LINE_HEIGHT,
-    MIN_UI_FONT_SIZE, MIN_UI_ZOOM, SettingCategory, SettingDescriptor, SettingId,
-    TerminalModeSetting, UI_ZOOM_STEP, filter_settings, filter_shortcuts, filter_themes,
+    DEFAULT_LINE_HEIGHT, DEFAULT_PROJECTS_AVATAR_SIZE, DEFAULT_PROJECTS_FONT_SIZE,
+    DEFAULT_PROJECTS_ROW_GAP, DEFAULT_PROJECTS_ROW_PADDING, DEFAULT_UI_FONT_SIZE, DEFAULT_UI_ZOOM,
+    DockBounceMode, FontWeightSetting, MAX_CHAT_FONT_SIZE, MAX_FONT_SIZE, MAX_ICON_SIZE,
+    MAX_LINE_HEIGHT, MAX_PROJECTS_AVATAR_SIZE, MAX_PROJECTS_FONT_SIZE, MAX_PROJECTS_ROW_GAP,
+    MAX_PROJECTS_ROW_PADDING, MAX_UI_FONT_SIZE, MAX_UI_ZOOM, MIN_CHAT_FONT_SIZE, MIN_FONT_SIZE,
+    MIN_ICON_SIZE, MIN_LINE_HEIGHT, MIN_PROJECTS_AVATAR_SIZE, MIN_PROJECTS_FONT_SIZE,
+    MIN_PROJECTS_ROW_GAP, MIN_PROJECTS_ROW_PADDING, MIN_UI_FONT_SIZE, MIN_UI_ZOOM,
+    PROJECTS_AVATAR_SIZE_STEP, PROJECTS_FONT_SIZE_STEP, PROJECTS_ROW_GAP_STEP,
+    PROJECTS_ROW_PADDING_STEP, ProjectsAvatarPosition, ProjectsFolderIconStyle,
+    ProjectsIdleIndicator, ProjectsIndicatorStyle, ProjectsPanelPreset, ProjectsRowLines,
+    SettingCategory, SettingDescriptor, SettingId, TerminalModeSetting, UI_ZOOM_STEP,
+    filter_settings, filter_shortcuts, filter_themes,
 };
 use crate::theme::Theme;
 use crate::update::{CURRENT_VERSION, UpdateState};
@@ -913,6 +920,281 @@ impl AeraApp {
             SettingId::AgentDockBounce => card
                 .child(header)
                 .child(self.render_agent_dock_bounce_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsPreset => card
+                .child(header)
+                .child(self.render_projects_preset_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsIndicatorStyle => card
+                .child(header)
+                .child(self.render_projects_indicator_style_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsAuraStyle => card
+                .child(header)
+                .child(self.render_projects_aura_style_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsAuraTransition => card
+                .child(header)
+                .child(self.render_projects_aura_transition_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsAuraFps => card
+                .child(header)
+                .child(self.render_projects_aura_fps_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsIdleIndicator => card
+                .child(header)
+                .child(self.render_projects_idle_indicator_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsAvatarSize => {
+                let avatar_size = self.settings.projects_avatar_size;
+                self.render_stepper_card(
+                    card,
+                    header,
+                    ("projects-avatar-size", scope_id),
+                    format!("{avatar_size:.0} px"),
+                    avatar_size > MIN_PROJECTS_AVATAR_SIZE,
+                    avatar_size < MAX_PROJECTS_AVATAR_SIZE,
+                    (avatar_size - DEFAULT_PROJECTS_AVATAR_SIZE).abs() > 0.1,
+                    cx.listener(|this, _, _, cx| {
+                        this.step_projects_avatar_size(-PROJECTS_AVATAR_SIZE_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.step_projects_avatar_size(PROJECTS_AVATAR_SIZE_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.reset_projects_avatar_size(cx);
+                    }),
+                )
+                .into_any_element()
+            }
+
+            SettingId::ProjectsAvatarPosition => card
+                .child(header)
+                .child(self.render_projects_avatar_position_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsFolderIconStyle => card
+                .child(header)
+                .child(self.render_projects_folder_icon_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsFolderIconPosition => card
+                .child(header)
+                .child(self.render_projects_folder_icon_position_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsShowProjectPath => card
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_toggle_switch(
+                            ("toggle-projects-show-project-path", scope_id),
+                            self.settings.projects_show_project_path,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_projects_show_project_path(cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
+
+            SettingId::ProjectsShowProjectCount => card
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_toggle_switch(
+                            ("toggle-projects-show-project-count", scope_id),
+                            self.settings.projects_show_project_count,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_projects_show_project_count(cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
+
+            SettingId::ProjectsRowLines => card
+                .child(header)
+                .child(self.render_projects_row_lines_control(scope_id, cx))
+                .into_any_element(),
+
+            SettingId::ProjectsRowPadding => {
+                let row_padding = self.settings.projects_row_padding;
+                self.render_stepper_card(
+                    card,
+                    header,
+                    ("projects-row-padding", scope_id),
+                    format!("{row_padding:.0} px"),
+                    row_padding > MIN_PROJECTS_ROW_PADDING,
+                    row_padding < MAX_PROJECTS_ROW_PADDING,
+                    (row_padding - DEFAULT_PROJECTS_ROW_PADDING).abs() > 0.1,
+                    cx.listener(|this, _, _, cx| {
+                        this.step_projects_row_padding(-PROJECTS_ROW_PADDING_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.step_projects_row_padding(PROJECTS_ROW_PADDING_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.reset_projects_row_padding(cx);
+                    }),
+                )
+                .into_any_element()
+            }
+
+            SettingId::ProjectsRowGap => {
+                let row_gap = self.settings.projects_row_gap;
+                self.render_stepper_card(
+                    card,
+                    header,
+                    ("projects-row-gap", scope_id),
+                    format!("{row_gap:.0} px"),
+                    row_gap > MIN_PROJECTS_ROW_GAP,
+                    row_gap < MAX_PROJECTS_ROW_GAP,
+                    (row_gap - DEFAULT_PROJECTS_ROW_GAP).abs() > 0.1,
+                    cx.listener(|this, _, _, cx| {
+                        this.step_projects_row_gap(-PROJECTS_ROW_GAP_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.step_projects_row_gap(PROJECTS_ROW_GAP_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.reset_projects_row_gap(cx);
+                    }),
+                )
+                .into_any_element()
+            }
+
+            SettingId::ProjectsFontSize => {
+                let font_size = self.settings.projects_font_size;
+                self.render_stepper_card(
+                    card,
+                    header,
+                    ("projects-font-size", scope_id),
+                    format!("{font_size:.0} px"),
+                    font_size > MIN_PROJECTS_FONT_SIZE,
+                    font_size < MAX_PROJECTS_FONT_SIZE,
+                    (font_size - DEFAULT_PROJECTS_FONT_SIZE).abs() > 0.1,
+                    cx.listener(|this, _, _, cx| {
+                        this.step_projects_font_size(-PROJECTS_FONT_SIZE_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.step_projects_font_size(PROJECTS_FONT_SIZE_STEP, cx);
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.reset_projects_font_size(cx);
+                    }),
+                )
+                .into_any_element()
+            }
+
+            SettingId::ProjectsShowStatusText => card
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_toggle_switch(
+                            ("toggle-projects-show-status-text", scope_id),
+                            self.settings.projects_show_status_text,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_projects_show_status_text(cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
+
+            SettingId::ProjectsShowWorkingLabel => card
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_toggle_switch(
+                            ("toggle-projects-show-working-label", scope_id),
+                            self.settings.projects_show_working_label,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_projects_show_working_label(cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
+
+            SettingId::ProjectsShowTime => card
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_toggle_switch(
+                            ("toggle-projects-show-time", scope_id),
+                            self.settings.projects_show_time,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_projects_show_time(cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
+
+            SettingId::ProjectsShowTurnDiff => card
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_toggle_switch(
+                            ("toggle-projects-show-turn-diff", scope_id),
+                            self.settings.projects_show_turn_diff,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_projects_show_turn_diff(cx);
+                            }),
+                        )),
+                )
+                .into_any_element(),
+
+            SettingId::ProjectsSortActiveFirst => card
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header))
+                        .child(self.render_toggle_switch(
+                            ("toggle-projects-sort-active-first", scope_id),
+                            self.settings.projects_sort_active_first,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_projects_sort_active_first(cx);
+                            }),
+                        )),
+                )
                 .into_any_element(),
 
             SettingId::RestoreLastProject => card
@@ -1884,6 +2166,536 @@ impl AeraApp {
                                 theme.foreground.alpha(0.75)
                             })
                             .child(weight.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_preset_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = ProjectsPanelPreset::matching(&self.settings);
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, preset) in ProjectsPanelPreset::ALL.into_iter().enumerate() {
+            let active = current == Some(preset);
+            row = row.child(
+                div()
+                    .id(("settings-projects-preset", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_projects_panel_preset(preset, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(preset.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_aura_style_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_aura_style;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, style) in aera_agent_chat::AuraStyle::ALL.into_iter().enumerate() {
+            let active = current == style;
+            row = row.child(
+                div()
+                    .id(("settings-projects-aura-style", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_aura_style(style, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(style.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_aura_transition_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_aura_transition;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, effect) in aera_agent_chat::AuraTransition::ALL.into_iter().enumerate() {
+            let active = current == effect;
+            row = row.child(
+                div()
+                    .id(("settings-projects-aura-transition", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_aura_transition(effect, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(effect.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_aura_fps_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_aura_fps;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, fps) in aera_agent_chat::AuraFps::ALL.into_iter().enumerate() {
+            let active = current == fps;
+            row = row.child(
+                div()
+                    .id(("settings-projects-aura-fps", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_aura_fps(fps, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(fps.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_indicator_style_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_indicator_style;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, style) in ProjectsIndicatorStyle::ALL.into_iter().enumerate() {
+            let active = current == style;
+            row = row.child(
+                div()
+                    .id(("settings-projects-indicator-style", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_indicator_style(style, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(style.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_idle_indicator_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_idle_indicator;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, indicator) in ProjectsIdleIndicator::ALL.into_iter().enumerate() {
+            let active = current == indicator;
+            row = row.child(
+                div()
+                    .id(("settings-projects-idle-indicator", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_idle_indicator(indicator, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(indicator.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_avatar_position_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_avatar_position;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, pos) in ProjectsAvatarPosition::ALL.into_iter().enumerate() {
+            let active = current == pos;
+            row = row.child(
+                div()
+                    .id(("settings-projects-avatar-position", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_avatar_position(pos, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(pos.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_folder_icon_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_folder_icon;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, style) in ProjectsFolderIconStyle::ALL.into_iter().enumerate() {
+            let active = current == style;
+            row = row.child(
+                div()
+                    .id(("settings-projects-folder-icon", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_folder_icon(style, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(style.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_folder_icon_position_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_folder_icon_position;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, pos) in ProjectsAvatarPosition::ALL.into_iter().enumerate() {
+            let active = current == pos;
+            row = row.child(
+                div()
+                    .id(("settings-projects-folder-icon-pos", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_folder_icon_position(pos, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(pos.label()),
+                    ),
+            );
+        }
+
+        div().w_full().flex().items_center().child(row)
+    }
+
+    fn render_projects_row_lines_control(
+        &self,
+        scope_id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let current = self.settings.projects_row_lines;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(theme.panel_bg())
+            .gap(px(2.0));
+
+        for (idx, lines) in ProjectsRowLines::ALL.into_iter().enumerate() {
+            let active = current == lines;
+            row = row.child(
+                div()
+                    .id(("settings-projects-row-lines", scope_id * 10 + idx))
+                    .h(aera_ui::rem_px(24.0))
+                    .px(aera_ui::rem_px(10.0))
+                    .rounded(px(4.0))
+                    .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .when(!active, |el| el.hover(|s| s.bg(theme.button_hover_bg())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_projects_row_lines(lines, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.foreground.alpha(0.75)
+                            })
+                            .child(lines.label()),
                     ),
             );
         }

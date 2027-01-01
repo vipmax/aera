@@ -45,13 +45,20 @@ pub use acp_client::{
 };
 pub use acp_registry::{ACPRegistryAgentEntry, InstalledAgent};
 pub use agent_panel::{
-    AgentPanel, AgentSession, AgentSessionStore, LoadToolBlobFn, ManageRolesRequested,
-    ProjectOption, ProjectSelectionRequested, RemoteActiveSessionInfo, RemoteAgentContext,
-    RemoteSessionKillRequested, RemoteSessionLiveStatus, RemoteSessionsRefreshRequested,
-    SavedAgentSession, SessionPersistenceCallbacks, SessionSavePayload, SubagentPanelNavigation,
-    WorkInTarget, WorktreeOption, format_relative_time, format_relative_time_at,
+    AgentPanel, AgentSession, AgentSessionStore, AgentTurnOutcome, LoadToolBlobFn,
+    ManageRolesRequested, ProjectOption, ProjectSelectionRequested, RemoteActiveSessionInfo,
+    RemoteAgentContext, RemoteSessionKillRequested, RemoteSessionLiveStatus,
+    RemoteSessionsRefreshRequested, SavedAgentSession, SessionPersistenceCallbacks,
+    SessionSavePayload, SubagentPanelNavigation, WorkInTarget, WorktreeOption,
+    format_relative_time, format_relative_time_at,
 };
-pub use aura::{AURA_BREATHE_DURATION_MS, next_synced_pulse_delta};
+pub use aura::{
+    AURA_BREATHE_DURATION_MS, AuraFps, AuraStyle, AuraTransition, aura_padding, current_aura_fps,
+    next_synced_pulse_delta, render_agent_aura, render_agent_aura_ember, render_agent_aura_orb,
+    render_agent_aura_orb_keyed, render_agent_aura_orb_styled, render_agent_aura_orb_with_state,
+    render_agent_aura_with_fade, set_aura_fps,
+};
+pub use avatar_settings::render_agent_avatar;
 pub use blocks_ui::{SUBAGENT_ROBOT_SVG, build_review_display_map};
 pub use chat_view::{
     AgentAttentionReason, AgentAttentionRequested, CHAT_CONTENT_WIDTH_STEP, ChatLayoutWidths,
@@ -77,9 +84,9 @@ pub use inline_file::{
     file_to_acp_content_block, file_uri_from_path, path_from_file_uri, read_embedded_file_text,
 };
 pub use inline_image::{
-    MAX_MARKDOWN_IMAGE_BYTES, decode_image_bytes, encode_rgba_to_png, is_audio_path,
-    is_native_macos_audio_path, is_native_macos_video_path, is_raster_image_path, is_video_path,
-    load_local_image,
+    MAX_MARKDOWN_IMAGE_BYTES, decode_image_bytes, encode_rgba_to_png,
+    image_format_from_mime_and_bytes, is_audio_path, is_native_macos_audio_path,
+    is_native_macos_video_path, is_raster_image_path, is_video_path, load_local_image,
 };
 pub use inline_video::{
     InlineVideoBackend, InlineVideoPlayer, InlineVideoPlayerStatus, InlineVideoProbeResult,

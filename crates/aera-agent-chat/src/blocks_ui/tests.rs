@@ -372,6 +372,12 @@ fn compact_tool_row_review_chip_hover_triggers_immediate_refresh_on_enter_and_le
         (v.row_bounds(ix).expect("tool row bounds"), tool_id, user_id)
     });
     let (row_bounds, tool_id, user_id) = row_bounds;
+    // Let the post-turn aura fadeout finish before asserting zero idle redraws on mouse move.
+    {
+        use gpui::TestBackgroundExecutorExt as _;
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+    }
     cx.run_until_parked_with_frame();
 
     let mid_pt = gpui::point(row_bounds.center().x, row_bounds.center().y);

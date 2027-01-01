@@ -1,7 +1,13 @@
-use aera_agent_chat::{AgentRole, AgentSystemPromptMode, clamp_optional_chat_width};
+use aera_agent_chat::{
+    AgentRole, AgentSystemPromptMode, AuraFps, AuraStyle, AuraTransition, clamp_optional_chat_width,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{AppSettings, DockBounceMode, FontWeightSetting, TerminalModeSetting};
+use super::{
+    AppSettings, DockBounceMode, FontWeightSetting, ProjectsAvatarPosition,
+    ProjectsFolderIconStyle, ProjectsIdleIndicator, ProjectsIndicatorStyle, ProjectsRowLines,
+    TerminalModeSetting,
+};
 use crate::theme::Theme;
 
 /// Settings imported from or exported to a YAML configuration file.
@@ -175,6 +181,29 @@ struct YamlAgentRoleImport {
     mode: YamlSystemPromptMode,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(untagged)]
+enum YamlProjectsRowLinesInput {
+    Named(ProjectsRowLines),
+    Number(u8),
+}
+
+impl TryFrom<YamlProjectsRowLinesInput> for ProjectsRowLines {
+    type Error = String;
+
+    fn try_from(input: YamlProjectsRowLinesInput) -> Result<Self, Self::Error> {
+        match input {
+            YamlProjectsRowLinesInput::Named(lines) => Ok(lines),
+            YamlProjectsRowLinesInput::Number(1) => Ok(Self::One),
+            YamlProjectsRowLinesInput::Number(2) => Ok(Self::Two),
+            YamlProjectsRowLinesInput::Number(3) => Ok(Self::Three),
+            YamlProjectsRowLinesInput::Number(n) => Err(format!(
+                "invalid `projects_row_lines` value `{n}` (expected 1, 2, or 3)"
+            )),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct YamlExport<'a> {
     theme_id: &'a str,
@@ -201,6 +230,26 @@ struct YamlExport<'a> {
     agent_dock_bounce: YamlDockBounceMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_avatar_size: Option<f32>,
+    projects_indicator_style: ProjectsIndicatorStyle,
+    projects_aura_style: AuraStyle,
+    projects_aura_transition: AuraTransition,
+    projects_aura_fps: AuraFps,
+    projects_idle_indicator: ProjectsIdleIndicator,
+    projects_avatar_size: f32,
+    projects_avatar_position: ProjectsAvatarPosition,
+    projects_folder_icon: ProjectsFolderIconStyle,
+    projects_folder_icon_position: ProjectsAvatarPosition,
+    projects_show_project_path: bool,
+    projects_show_project_count: bool,
+    projects_row_lines: ProjectsRowLines,
+    projects_row_padding: f32,
+    projects_row_gap: f32,
+    projects_font_size: f32,
+    projects_show_status_text: bool,
+    projects_show_working_label: bool,
+    projects_show_time: bool,
+    projects_show_turn_diff: bool,
+    projects_sort_active_first: bool,
     restore_last_project: bool,
     remember_window_bounds: bool,
 }
@@ -254,6 +303,46 @@ struct YamlImport {
     agent_dock_bounce: Option<YamlDockBounceInput>,
     #[serde(deserialize_with = "some")]
     agent_avatar_size: Option<Nullable<f32>>,
+    #[serde(deserialize_with = "some")]
+    projects_indicator_style: Option<ProjectsIndicatorStyle>,
+    #[serde(deserialize_with = "some")]
+    projects_aura_style: Option<AuraStyle>,
+    #[serde(deserialize_with = "some")]
+    projects_aura_transition: Option<AuraTransition>,
+    #[serde(deserialize_with = "some")]
+    projects_aura_fps: Option<AuraFps>,
+    #[serde(deserialize_with = "some")]
+    projects_idle_indicator: Option<ProjectsIdleIndicator>,
+    #[serde(deserialize_with = "some")]
+    projects_avatar_size: Option<f32>,
+    #[serde(deserialize_with = "some")]
+    projects_avatar_position: Option<ProjectsAvatarPosition>,
+    #[serde(deserialize_with = "some")]
+    projects_folder_icon: Option<ProjectsFolderIconStyle>,
+    #[serde(deserialize_with = "some")]
+    projects_folder_icon_position: Option<ProjectsAvatarPosition>,
+    #[serde(deserialize_with = "some")]
+    projects_show_project_path: Option<bool>,
+    #[serde(deserialize_with = "some")]
+    projects_show_project_count: Option<bool>,
+    #[serde(deserialize_with = "some")]
+    projects_row_lines: Option<YamlProjectsRowLinesInput>,
+    #[serde(deserialize_with = "some")]
+    projects_row_padding: Option<f32>,
+    #[serde(deserialize_with = "some")]
+    projects_row_gap: Option<f32>,
+    #[serde(deserialize_with = "some")]
+    projects_font_size: Option<f32>,
+    #[serde(deserialize_with = "some")]
+    projects_show_status_text: Option<bool>,
+    #[serde(deserialize_with = "some")]
+    projects_show_working_label: Option<bool>,
+    #[serde(deserialize_with = "some")]
+    projects_show_time: Option<bool>,
+    #[serde(deserialize_with = "some")]
+    projects_show_turn_diff: Option<bool>,
+    #[serde(deserialize_with = "some")]
+    projects_sort_active_first: Option<bool>,
     #[serde(deserialize_with = "some")]
     restore_last_project: Option<bool>,
     #[serde(deserialize_with = "some")]
@@ -313,6 +402,26 @@ pub(super) fn format_yaml_bundle(settings: &AppSettings, agent_avatar_size: Opti
             .collect(),
         agent_dock_bounce: normalized.agent_dock_bounce.into(),
         agent_avatar_size: clamped_avatar,
+        projects_indicator_style: normalized.projects_indicator_style,
+        projects_aura_style: normalized.projects_aura_style,
+        projects_aura_transition: normalized.projects_aura_transition,
+        projects_aura_fps: normalized.projects_aura_fps,
+        projects_idle_indicator: normalized.projects_idle_indicator,
+        projects_avatar_size: normalized.projects_avatar_size,
+        projects_avatar_position: normalized.projects_avatar_position,
+        projects_folder_icon: normalized.projects_folder_icon,
+        projects_folder_icon_position: normalized.projects_folder_icon_position,
+        projects_show_project_path: normalized.projects_show_project_path,
+        projects_show_project_count: normalized.projects_show_project_count,
+        projects_row_lines: normalized.projects_row_lines,
+        projects_row_padding: normalized.projects_row_padding,
+        projects_row_gap: normalized.projects_row_gap,
+        projects_font_size: normalized.projects_font_size,
+        projects_show_status_text: normalized.projects_show_status_text,
+        projects_show_working_label: normalized.projects_show_working_label,
+        projects_show_time: normalized.projects_show_time,
+        projects_show_turn_diff: normalized.projects_show_turn_diff,
+        projects_sort_active_first: normalized.projects_sort_active_first,
         restore_last_project: normalized.restore_last_project,
         remember_window_bounds: normalized.remember_window_bounds,
     };
@@ -446,6 +555,86 @@ pub(super) fn parse_yaml_bundle(yaml: &str) -> Result<YamlSettingsBundle, String
                 aera_agent_chat::avatar_settings::MAX_AVATAR_SIZE,
             ));
         }
+        matched = true;
+    }
+    if let Some(style) = doc.projects_indicator_style {
+        settings.projects_indicator_style = style;
+        matched = true;
+    }
+    if let Some(aura_style) = doc.projects_aura_style {
+        settings.projects_aura_style = aura_style;
+        matched = true;
+    }
+    if let Some(aura_transition) = doc.projects_aura_transition {
+        settings.projects_aura_transition = aura_transition;
+        matched = true;
+    }
+    if let Some(aura_fps) = doc.projects_aura_fps {
+        settings.projects_aura_fps = aura_fps;
+        matched = true;
+    }
+    if let Some(idle) = doc.projects_idle_indicator {
+        settings.projects_idle_indicator = idle;
+        matched = true;
+    }
+    if let Some(avatar_size) = doc.projects_avatar_size {
+        settings.projects_avatar_size = require_finite(avatar_size, "projects_avatar_size")?;
+        matched = true;
+    }
+    if let Some(avatar_pos) = doc.projects_avatar_position {
+        settings.projects_avatar_position = avatar_pos;
+        matched = true;
+    }
+    if let Some(folder_icon) = doc.projects_folder_icon {
+        settings.projects_folder_icon = folder_icon;
+        matched = true;
+    }
+    if let Some(folder_pos) = doc.projects_folder_icon_position {
+        settings.projects_folder_icon_position = folder_pos;
+        matched = true;
+    }
+    if let Some(show_path) = doc.projects_show_project_path {
+        settings.projects_show_project_path = show_path;
+        matched = true;
+    }
+    if let Some(show_count) = doc.projects_show_project_count {
+        settings.projects_show_project_count = show_count;
+        matched = true;
+    }
+    if let Some(lines) = doc.projects_row_lines {
+        settings.projects_row_lines = lines.try_into()?;
+        matched = true;
+    }
+    if let Some(row_padding) = doc.projects_row_padding {
+        settings.projects_row_padding = require_finite(row_padding, "projects_row_padding")?;
+        matched = true;
+    }
+    if let Some(row_gap) = doc.projects_row_gap {
+        settings.projects_row_gap = require_finite(row_gap, "projects_row_gap")?;
+        matched = true;
+    }
+    if let Some(font_size) = doc.projects_font_size {
+        settings.projects_font_size = require_finite(font_size, "projects_font_size")?;
+        matched = true;
+    }
+    if let Some(show_status) = doc.projects_show_status_text {
+        settings.projects_show_status_text = show_status;
+        matched = true;
+    }
+    if let Some(show_working) = doc.projects_show_working_label {
+        settings.projects_show_working_label = show_working;
+        matched = true;
+    }
+    if let Some(show_time) = doc.projects_show_time {
+        settings.projects_show_time = show_time;
+        matched = true;
+    }
+    if let Some(show_diff) = doc.projects_show_turn_diff {
+        settings.projects_show_turn_diff = show_diff;
+        matched = true;
+    }
+    if let Some(sort_active) = doc.projects_sort_active_first {
+        settings.projects_sort_active_first = sort_active;
         matched = true;
     }
     if let Some(restore) = doc.restore_last_project {

@@ -467,6 +467,24 @@ fn parse_inline_span(
             && let Some(end_rel) = src[i + 1..].find('`')
         {
             let inner = &src[i + 1..i + 1 + end_rel];
+            if let Some(scheme_len) = http_scheme_len_bytes(inner.as_bytes())
+                && let Some((url, consumed)) = parse_bare_url_autolink(inner, scheme_len)
+                && consumed == inner.len()
+            {
+                push_inline_link_span(
+                    url,
+                    Some(url),
+                    true,
+                    ctx.link_color,
+                    font_weight,
+                    font_style,
+                    plain,
+                    highlights.as_deref_mut(),
+                    links.as_deref_mut(),
+                );
+                i += 1 + end_rel + 1;
+                continue;
+            }
             let start = plain.len();
             plain.push_str(inner);
             let end = plain.len();
@@ -1036,14 +1054,33 @@ mod tests {
             Cow::Borrowed("compare a < b and Vec<T>")
         ));
 
-        // Code spans, invalid bare prefixes, and embedded word characters must not autolink.
+        // Mixed code spans, invalid bare prefixes, and embedded word characters must not autolink.
         let non_links = concat!(
-            "Code `https://example.com` prefix foohttps://example.com ",
-            "bar_http://example.com bare https:// empty https:/// nested a/https://example.com"
+            "Code `fetch(\"https://example.com\")` `https://example.com arg` ",
+            "prefix foohttps://example.com bar_http://example.com ",
+            "bare https:// empty https:/// nested a/https://example.com"
         );
         let (_, _, links) =
             parse_markdown_inline_with_links(non_links, gpui::black(), gpui::black());
         assert!(links.is_empty(), "unexpected autolinks: {links:?}");
+
+        // Standalone full HTTP(S) URLs wrapped in backticks still autolink cleanly.
+        let backtick_url = "Open `http://127.0.0.1:5174/?model=kristina&preset=canal` now";
+        let (plain, hl, links) =
+            parse_markdown_inline_with_links(backtick_url, gpui::black(), gpui::black());
+        assert_eq!(
+            plain,
+            "Open http://127.0.0.1:5174/?model=kristina&preset=canal now"
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].url,
+            "http://127.0.0.1:5174/?model=kristina&preset=canal"
+        );
+        assert!(
+            hl.iter()
+                .any(|(r, s)| *r == links[0].range && s.underline.is_some())
+        );
 
         // Autolink inside bold keeps both link style and bold wrapper intact.
         let bold_link = "**Watch https://youtu.be/abc123**";

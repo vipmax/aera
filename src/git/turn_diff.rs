@@ -1038,6 +1038,7 @@ fn compute_turn_summary(
         files: items,
         raw_diff,
         fallback_diffs: Vec::new(),
+        fallback_diffs_blob: None,
         is_reverted: false,
         checkpoint_reverted: false,
         can_revert: state.has_revert_data(),

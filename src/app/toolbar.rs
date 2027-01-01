@@ -32,8 +32,14 @@ impl AeraApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let content = self.workspace.panel(id).content;
         self.workspace.toggle(id);
         if !self.workspace.panel(id).visible {
+            if content == Some(PanelContent::Projects) {
+                self.projects_panel.settings_popup = None;
+            } else if content == Some(PanelContent::Agent) {
+                aera_agent_chat::pause_active_inline_video(cx);
+            }
             self.restore_root_focus_if_panel_focused(id, window, cx);
         }
         self.workspace.save();
@@ -743,6 +749,12 @@ impl AeraApp {
                 if let PanelEvent::Close(panel) = *event {
                     this.restore_root_focus_if_panel_focused(panel, window, cx);
                 }
+                if let PanelEvent::TitleRightClick { panel, anchor } = *event {
+                    if this.workspace.panel(panel).content == Some(PanelContent::Projects) {
+                        this.open_projects_settings_popup(panel, anchor, window, cx);
+                    }
+                    return;
+                }
                 this.handle_panel_event(*event, cx);
             }));
         let occupancy = self.workspace.occupancy();
@@ -1113,6 +1125,7 @@ impl AeraApp {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::unused_self)]
     pub(super) fn has_video_viewer(&self) -> bool {
         false
     }
@@ -1192,6 +1205,7 @@ impl AeraApp {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::unused_self)]
     pub(super) fn close_video_viewer(
         &mut self,
         _window: Option<&mut Window>,
@@ -1210,6 +1224,7 @@ impl AeraApp {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::unused_self)]
     pub(super) fn zoom_video_viewer_in(&mut self, _cx: &mut Context<Self>) -> bool {
         false
     }
@@ -1225,6 +1240,7 @@ impl AeraApp {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::unused_self)]
     pub(super) fn zoom_video_viewer_out(&mut self, _cx: &mut Context<Self>) -> bool {
         false
     }
@@ -1240,6 +1256,7 @@ impl AeraApp {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::unused_self)]
     pub(super) fn reset_video_viewer_zoom(&mut self, _cx: &mut Context<Self>) -> bool {
         false
     }

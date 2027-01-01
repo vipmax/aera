@@ -1,5 +1,7 @@
 use super::*;
 
+const ASYNC_REPLAY_THRESHOLD: usize = 64;
+
 #[derive(Clone, Debug)]
 pub(super) struct ReplayItemKey {
     kind: BlockKind,
@@ -227,6 +229,8 @@ impl ChatView {
                     pending_replay_clear: is_resuming,
                     awaiting_attach_replay: is_attaching,
                     replay_buffer: Vec::new(),
+                    replay_task: None,
+                    replay_deferred: Vec::new(),
                     active_prompt_task: None,
                     pending_concurrent_prompt: None,
                     #[cfg(debug_assertions)]
@@ -265,6 +269,8 @@ impl ChatView {
         self.acp.pending_replay_clear = config.resume_session_id.is_some();
         self.acp.awaiting_attach_replay = config.attach_session_id.is_some();
         self.acp.replay_buffer.clear();
+        self.acp.replay_task = None;
+        self.acp.replay_deferred.clear();
         self.discard_subagents_live_state_for_reconnect(cx);
         self.model.status_text = "Connecting…".to_string();
 
@@ -430,6 +436,7 @@ impl ChatView {
     fn reset_state_on_session_change(&mut self, cx: &mut Context<Self>) {
         self.tool_blobs.in_flight.clear();
         self.tool_blobs.pending_review.clear();
+        self.tool_blobs.pending_prepared.clear();
         self.render_cache.clear_for_session_reset(&mut *cx);
         self.overlays.zoom_pill.clear();
         self.overlays.checkpoint_menu = None;
@@ -437,6 +444,8 @@ impl ChatView {
         self.overlays.config_menu = None;
         self.acp.cancel_cleanup_task = None;
         self.acp.active_prompt_task = None;
+        self.acp.replay_task = None;
+        self.acp.replay_deferred.clear();
         self.acp.pending_concurrent_prompt = None;
         self.acp.disconnect_error = None;
         let _ = self.cancel_pending_prompts();
@@ -485,6 +494,9 @@ impl ChatView {
             self.scroll.pending_reveal_inline_quote = None;
         }
         let replay_buffer = std::mem::take(&mut self.acp.replay_buffer);
+        self.acp.replay_task = None;
+        self.acp.replay_deferred.clear();
+        self.tool_blobs.pending_prepared.clear();
         let subagent_replay_snaps = self.prepare_subagents_for_replay(&replay_buffer, cx);
         let _ = self.model.clear_for_replay();
         self.model.set_replaying(true);
@@ -499,6 +511,169 @@ impl ChatView {
         self.scroll_to_end();
         if self.scroll.is_top_aligned {
             self.scroll.pending_reveal_composer = true;
+        }
+    }
+
+    fn clear_caches_for_replay(
+        &mut self,
+        prepared_blobs: Vec<crate::model::PreparedToolBlob>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tool_blobs.in_flight.clear();
+        self.tool_blobs.pending_review.clear();
+        self.tool_blobs.pending_prepared = prepared_blobs;
+        self.tool_blobs.pending_prepared_gen = self.tool_blobs.pending_prepared_gen.wrapping_add(1);
+        self.render_cache.tool_multibuffers.borrow_mut().clear();
+        self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
+        self.render_cache
+            .tool_multibuffer_last_used
+            .borrow_mut()
+            .clear();
+        self.render_cache.tool_multibuffer_clock.set(0);
+        self.render_cache.pending_tool_mb_prune.set(false);
+        self.render_cache.last_pruned_tool_mb_vis.set((0, 0, 0, 0));
+        self.render_cache.last_pruned_image_state.set((0, 0, 0, 0));
+        self.render_cache.table_scrolls.borrow_mut().clear();
+        self.render_cache.mermaid.borrow_mut().clear(cx);
+        self.render_cache.mermaid_states.borrow_mut().clear();
+        self.render_cache.pending_mermaid_retain.set(false);
+        self.render_cache.pressed_tool_row.set(None);
+        self.render_cache.hovered_tool_row.set(None);
+        self.render_cache.hovered_review_item.set(None);
+        self.render_cache.shaped_texts.borrow_mut().clear();
+        self.overlays.zoom_pill.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_replay_after_model_update(
+        &mut self,
+        saved_selection: ReplaySelectionSnapshot,
+        saved_draft_keys: Vec<(
+            u64,
+            ReplayItemKey,
+            Vec<(ReplayItemKey, std::ops::Range<usize>)>,
+        )>,
+        prev_signatures: &[u64],
+        prev_heights: &[(gpui::Pixels, bool)],
+        prev_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+        prev_gesture: crate::chat_list::SavedScrollGesture,
+        saved_top: Option<gpui::ListOffset>,
+        had_active_scroll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut active_image_ids: std::collections::HashSet<u64> = self
+            .model
+            .items
+            .iter()
+            .filter_map(|item| item.as_image()?.image.as_ref().map(|img| img.id()))
+            .collect();
+        for queued in &self.queue.queued_prompts {
+            for img in queued.input.read(cx).image_iter() {
+                active_image_ids.insert(img.gpui_image.id());
+            }
+        }
+        self.render_cache
+            .inline_images
+            .borrow_mut()
+            .retain_ids(&active_image_ids, cx);
+        self.rehydrate_expanded_offloaded_tools(cx);
+        self.restore_selection_after_replay(saved_selection);
+        if !saved_draft_keys.is_empty()
+            || self
+                .queue
+                .inline_quote_drafts
+                .iter()
+                .any(|d| d.item_id != u64::MAX)
+        {
+            let mut remapped_ids: HashMap<u64, u64> = HashMap::new();
+            let mut remapped_extras: HashMap<u64, Vec<(u64, std::ops::Range<usize>)>> =
+                HashMap::new();
+            for (draft_id, key, extra_keys) in saved_draft_keys {
+                if let Some(item) = key.resolve(&self.model.items) {
+                    remapped_ids.insert(draft_id, item.id);
+                    if !extra_keys.is_empty() {
+                        let resolved_extras = extra_keys
+                            .into_iter()
+                            .filter_map(|(ek, r)| Some((ek.resolve(&self.model.items)?.id, r)))
+                            .collect();
+                        remapped_extras.insert(draft_id, resolved_extras);
+                    }
+                }
+            }
+            let mut keep_flags = Vec::with_capacity(self.queue.inline_quote_drafts.len());
+            for d in &self.queue.inline_quote_drafts {
+                let keep = d.item_id == u64::MAX
+                    || remapped_ids.contains_key(&d.id)
+                    || d.input.read(cx).has_sendable_content()
+                    || d.composer_input.read(cx).has_sendable_content();
+                keep_flags.push(keep);
+            }
+            let mut idx = 0usize;
+            self.queue.inline_quote_drafts.retain_mut(|d| {
+                let keep = keep_flags[idx];
+                idx += 1;
+                if !keep {
+                    return false;
+                }
+                if d.item_id == u64::MAX {
+                    return true;
+                }
+                if let Some(&new_id) = remapped_ids.get(&d.id) {
+                    d.item_id = new_id;
+                    d.extra_highlights = remapped_extras.remove(&d.id).unwrap_or_default();
+                    if let Some(ref mut mb) = d.multibuffer {
+                        mb.item_id = Some(new_id);
+                    }
+                } else {
+                    d.item_id = u64::MAX;
+                    d.extra_highlights.clear();
+                    if let Some(ref mut mb) = d.multibuffer {
+                        mb.detached = true;
+                        mb.item_id = None;
+                    }
+                }
+                true
+            });
+            if let Some((old_item_id, draft_id)) = self.scroll.pending_reveal_inline_quote {
+                if let Some(&new_id) = remapped_ids.get(&draft_id) {
+                    self.scroll.pending_reveal_inline_quote = Some((new_id, draft_id));
+                } else if old_item_id != u64::MAX {
+                    self.scroll.pending_reveal_inline_quote = None;
+                }
+            }
+        }
+        let count = self.model.items.len();
+        let mut matched_heights: Vec<(gpui::Pixels, bool)> = Vec::with_capacity(count + 1);
+        for (ix, item) in self.model.items.iter().enumerate() {
+            if prev_signatures
+                .get(ix)
+                .is_some_and(|&sig| sig == crate::chat_view::row_cache::item_replay_signature(item))
+                && let Some(&(h, measured)) = prev_heights.get(ix)
+                && measured
+            {
+                matched_heights.push((h, true));
+            } else {
+                matched_heights.push((gpui::px(0.), false));
+            }
+        }
+        if count == prev_signatures.len()
+            && let Some(&(h, measured)) = prev_heights.get(count)
+            && measured
+        {
+            matched_heights.push((h, true));
+        }
+        self.apply_ops(vec![ListOp::Reset(count)]);
+        self.list_state.restore_replay_state(
+            saved_top,
+            &matched_heights,
+            prev_bounds,
+            had_active_scroll.then_some(prev_gesture),
+        );
+        if !had_active_scroll {
+            self.scroll_to_end();
+            if self.scroll.is_top_aligned {
+                self.scroll.pending_reveal_composer = true;
+            }
         }
     }
 
@@ -627,6 +802,23 @@ impl ChatView {
     }
 
     fn handle_acp_event_inner(&mut self, event: AcpEvent, cx: &mut Context<Self>) -> bool {
+        if self.acp.replay_task.is_some()
+            && !matches!(
+                event,
+                AcpEvent::AuthRequired { .. }
+                    | AcpEvent::AuthUrl(_)
+                    | AcpEvent::AuthFailed(_)
+                    | AcpEvent::AuthSucceeded
+                    | AcpEvent::Connected { .. }
+                    | AcpEvent::Reconnecting { .. }
+                    | AcpEvent::Error(_)
+                    | AcpEvent::Disconnected
+                    | AcpEvent::SeqUpdated(_)
+            )
+        {
+            self.acp.replay_deferred.push(event);
+            return false;
+        }
         match event {
             AcpEvent::AuthRequired {
                 agent_name,
@@ -637,6 +829,8 @@ impl ChatView {
                 self.acp.pending_replay_clear = false;
                 self.acp.awaiting_attach_replay = false;
                 self.acp.replay_buffer.clear();
+                self.acp.replay_task = None;
+                self.acp.replay_deferred.clear();
                 self.model.status_text = "Authentication required".to_string();
                 let pending = self
                     .acp
@@ -695,6 +889,8 @@ impl ChatView {
                 supports_embedded_context,
             } => {
                 self.acp.is_connecting = false;
+                self.acp.replay_task = None;
+                self.acp.replay_deferred.clear();
                 self.acp.supports_embedded_context = supports_embedded_context;
                 self.acp.reconnecting_attempt = None;
                 self.acp.auth = None;
@@ -805,26 +1001,100 @@ impl ChatView {
                             .collect();
                         self.tool_blobs.in_flight.clear();
                         self.tool_blobs.pending_review.clear();
-                        self.render_cache.tool_multibuffers.borrow_mut().clear();
-                        self.render_cache.tool_multibuffer_subs.borrow_mut().clear();
-                        self.render_cache
-                            .tool_multibuffer_last_used
-                            .borrow_mut()
-                            .clear();
-                        self.render_cache.tool_multibuffer_clock.set(0);
-                        self.render_cache.pending_tool_mb_prune.set(false);
-                        self.render_cache.last_pruned_tool_mb_vis.set((0, 0, 0, 0));
-                        self.render_cache.last_pruned_image_state.set((0, 0, 0, 0));
-                        self.render_cache.table_scrolls.borrow_mut().clear();
-                        self.render_cache.mermaid.borrow_mut().clear(cx);
-                        self.render_cache.mermaid_states.borrow_mut().clear();
-                        self.render_cache.pending_mermaid_retain.set(false);
-                        self.render_cache.pressed_tool_row.set(None);
-                        self.render_cache.hovered_tool_row.set(None);
-                        self.render_cache.hovered_review_item.set(None);
-                        self.render_cache.shaped_texts.borrow_mut().clear();
-                        self.overlays.zoom_pill.clear();
+                        self.tool_blobs.pending_prepared.clear();
                         let replay_buffer = std::mem::take(&mut self.acp.replay_buffer);
+                        let has_subagent_notifs = !self.subagents.tree.is_empty()
+                            || replay_buffer.iter().any(|n| {
+                                matches!(n.update, SessionUpdate::SubagentUpdate(_))
+                                    || (!n.session_id.0.is_empty()
+                                        && n.session_id.0.as_ref()
+                                            != self.effective_root_session_id())
+                            });
+                        if !has_subagent_notifs && replay_buffer.len() >= ASYNC_REPLAY_THRESHOLD {
+                            let mut bg_model = self.model.fresh_for_async_replay();
+                            let prepare_blobs = self.tool_blobs.loader.is_some();
+                            // Stay in connecting state until background replay swaps in the
+                            // replayed model so user prompts queue safely instead of being wiped.
+                            self.acp.is_connecting = true;
+                            let replay_task = cx.spawn(async move |this, cx| {
+                                let (replayed_model, prepared_blobs) = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        bg_model.set_replaying(true);
+                                        for notif in replay_buffer {
+                                            let _ = bg_model.apply_acp_notification(notif);
+                                        }
+                                        bg_model.set_replaying(false);
+                                        let _ = bg_model.take_pending_snapshot_ops();
+                                        bg_model.restore_tool_diffs(&saved_diffs);
+                                        bg_model.restore_user_images(&saved_user_images);
+                                        bg_model.restore_user_checkpoints(&saved_checkpoints);
+                                        bg_model.restore_edited_files(&saved_edited_files);
+                                        bg_model.restore_turn_timestamps(&saved_turn_timestamps);
+                                        bg_model.restore_tool_group_elapsed(&saved_group_elapsed);
+                                        let _ = bg_model
+                                            .restore_expanded_state(&exp_groups, &exp_tools);
+                                        let prepared = if prepare_blobs {
+                                            bg_model.prepare_completed_tools_for_persistence(None)
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        (bg_model, prepared)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    view.acp.replay_task = None;
+                                    view.acp.is_connecting = false;
+                                    // Snapshot current scroll/heights so any scrolling performed
+                                    // while background replay was running is preserved cleanly.
+                                    let was_scrolled_up = !view.is_at_bottom();
+                                    let saved_top = was_scrolled_up
+                                        .then(|| view.list_state.logical_scroll_top());
+                                    let had_active_scroll = was_scrolled_up
+                                        || view.list_state.has_active_scroll_gesture();
+                                    let prev_signatures: Vec<u64> = view
+                                        .model
+                                        .items
+                                        .iter()
+                                        .map(crate::chat_view::row_cache::item_replay_signature)
+                                        .collect();
+                                    let (prev_heights, prev_bounds, prev_gesture) =
+                                        view.list_state.snapshot_replay_state();
+                                    let prev_rev = view.model.metadata_revision;
+                                    let prev_streaming = view.model.is_streaming;
+                                    view.clear_caches_for_replay(prepared_blobs, cx);
+                                    view.model = replayed_model;
+                                    view.model.metadata_revision = prev_rev;
+                                    view.model.is_streaming = prev_streaming;
+                                    view.finish_replay_after_model_update(
+                                        saved_selection,
+                                        saved_draft_keys,
+                                        &prev_signatures,
+                                        &prev_heights,
+                                        prev_bounds,
+                                        prev_gesture,
+                                        saved_top,
+                                        had_active_scroll,
+                                        cx,
+                                    );
+                                    let deferred = std::mem::take(&mut view.acp.replay_deferred);
+                                    for ev in deferred {
+                                        let _ = view.handle_acp_event_inner(ev, cx);
+                                    }
+                                    view.sync_input_placeholder(cx);
+                                    if std::mem::take(&mut view.queue.dispatch_on_connect) {
+                                        let _ = view.dispatch_next_queued_if_ready(cx);
+                                    } else if !view.queue.queued_prompts.is_empty() {
+                                        view.remeasure_composer_row();
+                                    }
+                                    cx.notify();
+                                });
+                            });
+                            self.acp.replay_task = Some(replay_task);
+                            self.sync_input_placeholder(cx);
+                            return true;
+                        }
+                        self.clear_caches_for_replay(Vec::new(), cx);
                         let subagent_replay_snaps =
                             self.prepare_subagents_for_replay(&replay_buffer, cx);
                         let _ = self.model.clear_for_replay();
@@ -837,21 +1107,6 @@ impl ChatView {
                         let _ = self.model.take_pending_snapshot_ops();
                         self.model.restore_tool_diffs(&saved_diffs);
                         self.model.restore_user_images(&saved_user_images);
-                        let mut active_image_ids: std::collections::HashSet<u64> = self
-                            .model
-                            .items
-                            .iter()
-                            .filter_map(|item| item.as_image()?.image.as_ref().map(|img| img.id()))
-                            .collect();
-                        for queued in &self.queue.queued_prompts {
-                            for img in queued.input.read(cx).image_iter() {
-                                active_image_ids.insert(img.gpui_image.id());
-                            }
-                        }
-                        self.render_cache
-                            .inline_images
-                            .borrow_mut()
-                            .retain_ids(&active_image_ids, cx);
                         let prev_rev = self.model.metadata_revision;
                         self.model.restore_user_checkpoints(&saved_checkpoints);
                         self.model.restore_edited_files(&saved_edited_files);
@@ -859,114 +1114,17 @@ impl ChatView {
                         self.model.restore_turn_timestamps(&saved_turn_timestamps);
                         self.model.restore_tool_group_elapsed(&saved_group_elapsed);
                         let _ = self.model.restore_expanded_state(&exp_groups, &exp_tools);
-                        self.rehydrate_expanded_offloaded_tools(cx);
-                        self.restore_selection_after_replay(saved_selection);
-                        if !saved_draft_keys.is_empty()
-                            || self
-                                .queue
-                                .inline_quote_drafts
-                                .iter()
-                                .any(|d| d.item_id != u64::MAX)
-                        {
-                            let mut remapped_ids: HashMap<u64, u64> = HashMap::new();
-                            let mut remapped_extras: HashMap<
-                                u64,
-                                Vec<(u64, std::ops::Range<usize>)>,
-                            > = HashMap::new();
-                            for (draft_id, key, extra_keys) in saved_draft_keys {
-                                if let Some(item) = key.resolve(&self.model.items) {
-                                    remapped_ids.insert(draft_id, item.id);
-                                    if !extra_keys.is_empty() {
-                                        let resolved_extras = extra_keys
-                                            .into_iter()
-                                            .filter_map(|(ek, r)| {
-                                                Some((ek.resolve(&self.model.items)?.id, r))
-                                            })
-                                            .collect();
-                                        remapped_extras.insert(draft_id, resolved_extras);
-                                    }
-                                }
-                            }
-                            let mut keep_flags =
-                                Vec::with_capacity(self.queue.inline_quote_drafts.len());
-                            for d in &self.queue.inline_quote_drafts {
-                                let keep = d.item_id == u64::MAX
-                                    || remapped_ids.contains_key(&d.id)
-                                    || d.input.read(cx).has_sendable_content()
-                                    || d.composer_input.read(cx).has_sendable_content();
-                                keep_flags.push(keep);
-                            }
-                            let mut idx = 0usize;
-                            self.queue.inline_quote_drafts.retain_mut(|d| {
-                                let keep = keep_flags[idx];
-                                idx += 1;
-                                if !keep {
-                                    return false;
-                                }
-                                if d.item_id == u64::MAX {
-                                    return true;
-                                }
-                                if let Some(&new_id) = remapped_ids.get(&d.id) {
-                                    d.item_id = new_id;
-                                    d.extra_highlights =
-                                        remapped_extras.remove(&d.id).unwrap_or_default();
-                                    if let Some(ref mut mb) = d.multibuffer {
-                                        mb.item_id = Some(new_id);
-                                    }
-                                } else {
-                                    d.item_id = u64::MAX;
-                                    d.extra_highlights.clear();
-                                    if let Some(ref mut mb) = d.multibuffer {
-                                        mb.detached = true;
-                                        mb.item_id = None;
-                                    }
-                                }
-                                true
-                            });
-                            if let Some((old_item_id, draft_id)) =
-                                self.scroll.pending_reveal_inline_quote
-                            {
-                                if let Some(&new_id) = remapped_ids.get(&draft_id) {
-                                    self.scroll.pending_reveal_inline_quote =
-                                        Some((new_id, draft_id));
-                                } else if old_item_id != u64::MAX {
-                                    self.scroll.pending_reveal_inline_quote = None;
-                                }
-                            }
-                        }
-                        let count = self.model.items.len();
-                        let mut matched_heights: Vec<(gpui::Pixels, bool)> =
-                            Vec::with_capacity(count + 1);
-                        for (ix, item) in self.model.items.iter().enumerate() {
-                            if prev_signatures.get(ix).is_some_and(|&sig| {
-                                sig == crate::chat_view::row_cache::item_replay_signature(item)
-                            }) && let Some(&(h, measured)) = prev_heights.get(ix)
-                                && measured
-                            {
-                                matched_heights.push((h, true));
-                            } else {
-                                matched_heights.push((gpui::px(0.), false));
-                            }
-                        }
-                        if count == prev_signatures.len()
-                            && let Some(&(h, measured)) = prev_heights.get(count)
-                            && measured
-                        {
-                            matched_heights.push((h, true));
-                        }
-                        self.apply_ops(vec![ListOp::Reset(count)]);
-                        self.list_state.restore_replay_state(
-                            saved_top,
-                            &matched_heights,
+                        self.finish_replay_after_model_update(
+                            saved_selection,
+                            saved_draft_keys,
+                            &prev_signatures,
+                            &prev_heights,
                             prev_bounds,
-                            had_active_scroll.then_some(prev_gesture),
+                            prev_gesture,
+                            saved_top,
+                            had_active_scroll,
+                            cx,
                         );
-                        if !had_active_scroll {
-                            self.scroll_to_end();
-                            if self.scroll.is_top_aligned {
-                                self.scroll.pending_reveal_composer = true;
-                            }
-                        }
                     } else {
                         for notif in std::mem::take(&mut self.acp.replay_buffer) {
                             let is_cfg =
@@ -1118,6 +1276,8 @@ impl ChatView {
                 self.acp.pending_replay_clear = false;
                 self.acp.awaiting_attach_replay = false;
                 self.acp.replay_buffer.clear();
+                self.acp.replay_task = None;
+                self.acp.replay_deferred.clear();
                 if let Some(auth) = self.acp.auth.as_mut() {
                     self.acp.is_connecting = false;
                     auth.is_authenticating = false;
@@ -1165,6 +1325,8 @@ impl ChatView {
                 self.acp.pending_replay_clear = false;
                 self.acp.awaiting_attach_replay = false;
                 self.acp.replay_buffer.clear();
+                self.acp.replay_task = None;
+                self.acp.replay_deferred.clear();
                 if let Some(auth) = self.acp.auth.as_mut() {
                     let was_authenticating = auth.is_authenticating;
                     auth.is_authenticating = false;
@@ -1271,6 +1433,8 @@ impl ChatView {
             self.acp.mock_stream_task = None;
         }
         self.acp.active_prompt_task = None;
+        self.acp.replay_task = None;
+        self.acp.replay_deferred.clear();
         self.acp.pending_concurrent_prompt = None;
         self.acp.cancel_cleanup_task = None;
         self.turn_diff.reset();
@@ -1286,6 +1450,7 @@ impl ChatView {
         self.shutdown_subagents(cx);
         self.tool_blobs.in_flight.clear();
         self.tool_blobs.pending_review.clear();
+        self.tool_blobs.pending_prepared.clear();
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
         self.render_cache.clear_for_session_reset(&mut *cx);
         self.acp.tasks.clear();

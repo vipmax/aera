@@ -180,6 +180,8 @@ pub struct PromptInput {
     context_menu: Option<Point<Pixels>>,
     attachment_menu: Option<PromptAttachmentMenuState>,
     compact: bool,
+    pub(crate) is_remote_session: bool,
+    pending_focus: bool,
 }
 
 impl std::fmt::Debug for PromptInput {
@@ -230,6 +232,27 @@ impl PromptInput {
             context_menu: None,
             attachment_menu: None,
             compact: false,
+            is_remote_session: false,
+            pending_focus: false,
+        }
+    }
+
+    pub(crate) fn set_remote_session(&mut self, is_remote: bool) {
+        self.is_remote_session = is_remote;
+    }
+
+    pub(crate) fn pause_and_release_inline_videos(&mut self, cx: &mut Context<Self>) {
+        let Some(cache) = self.inline_videos.as_ref() else {
+            return;
+        };
+        let to_release: Vec<Entity<InlineVideoView>> = cache
+            .views
+            .values()
+            .filter(|(_, entity, _)| entity.read(cx).has_player())
+            .map(|(_, entity, _)| entity.clone())
+            .collect();
+        for entity in to_release {
+            entity.update(cx, InlineVideoView::pause_and_release_player);
         }
     }
 
@@ -1620,6 +1643,7 @@ impl PromptInput {
                         this.find_file_attachment_by_id(file_id)
                     {
                         this.context_menu = None;
+                        this.pending_focus = true;
                         this.attachment_menu = Some(PromptAttachmentMenuState {
                             target: PromptAttachmentMenuTarget::File {
                                 file_id,
@@ -2646,6 +2670,7 @@ impl PromptInput {
 
     fn render_attachment_menu(
         menu: &PromptAttachmentMenuState,
+        is_local: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = ChatTheme::global(cx);
@@ -2709,40 +2734,47 @@ impl PromptInput {
                 if show_open || show_preview {
                     card = card.child(context_menu_divider(&theme));
                 }
-                if !is_dir {
-                    let sys_path = path.clone();
-                    card = card.child(
-                        context_menu_row(
-                            "prompt-att-open-system",
-                            "Open with Default App",
-                            "",
-                            &theme,
+                if is_local {
+                    if !is_dir {
+                        let sys_path = path.clone();
+                        card = card.child(
+                            context_menu_row(
+                                "prompt-att-open-system",
+                                "Open with Default App",
+                                "",
+                                &theme,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.close_attachment_menu(cx);
+                                    cx.emit(PromptFileActionRequested::OpenWithSystem {
+                                        path: sys_path.clone(),
+                                    });
+                                },
+                            )),
+                        );
+                    }
+                    let reveal_path = path.clone();
+                    card = card
+                        .child(
+                            context_menu_row(
+                                "prompt-att-reveal",
+                                reveal_in_file_manager_label(),
+                                "",
+                                &theme,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.close_attachment_menu(cx);
+                                    cx.emit(PromptFileActionRequested::RevealInFileManager {
+                                        path: reveal_path.clone(),
+                                    });
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.close_attachment_menu(cx);
-                            cx.emit(PromptFileActionRequested::OpenWithSystem {
-                                path: sys_path.clone(),
-                            });
-                        })),
-                    );
+                        .child(context_menu_divider(&theme));
                 }
-                let reveal_path = path.clone();
                 card = card
-                    .child(
-                        context_menu_row(
-                            "prompt-att-reveal",
-                            reveal_in_file_manager_label(),
-                            "",
-                            &theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.close_attachment_menu(cx);
-                            cx.emit(PromptFileActionRequested::RevealInFileManager {
-                                path: reveal_path.clone(),
-                            });
-                        })),
-                    )
-                    .child(context_menu_divider(&theme))
                     .child(
                         context_menu_row("prompt-att-copy-path", "Copy Path", "", &theme).on_click(
                             cx.listener(move |this, _, _, cx| {
@@ -3175,6 +3207,9 @@ impl Render for PromptInput {
             cx,
             |this| (&mut this.core, &mut this.blink),
         );
+        if std::mem::take(&mut self.pending_focus) {
+            window.focus(&self.focus_handle, cx);
+        }
         if self.context_menu.is_some() && !self.focus_handle.is_focused(window) {
             self.context_menu = None;
         }
@@ -3308,7 +3343,11 @@ impl Render for PromptInput {
                 d.child(self.render_context_menu(anchor, cx))
             })
             .when_some(self.attachment_menu.as_ref(), |d, menu| {
-                d.child(Self::render_attachment_menu(menu, cx))
+                d.child(Self::render_attachment_menu(
+                    menu,
+                    !self.is_remote_session,
+                    cx,
+                ))
             })
             .when(self.attachment_menu.is_some(), |d| {
                 d.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {

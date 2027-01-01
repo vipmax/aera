@@ -1241,6 +1241,7 @@ impl AeraApp {
             return;
         };
 
+        aera_agent_chat::pause_active_inline_video(cx);
         self.flush_dirty_saves(cx);
         self.autosave_task = None;
 
@@ -1849,19 +1850,17 @@ impl AeraApp {
         (running, needs_approval)
     }
 
-    pub(crate) fn remote_host_status_color(&self, host_id: &str) -> gpui::Rgba {
+    pub(crate) fn remote_host_status_color(&self, host_id: &str) -> Option<gpui::Rgba> {
         let theme = self.theme;
-        let Some(meta) = self.remote_host_meta.get(host_id) else {
-            return theme.gutter_foreground;
-        };
+        let meta = self.remote_host_meta.get(host_id)?;
         match &meta.state {
-            ConnectionState::Connected { .. } => theme.diff_added_gutter,
-            ConnectionState::Connecting { .. } => theme.accent,
+            ConnectionState::Connected { .. } => Some(theme.diff_added_gutter),
+            ConnectionState::Connecting { .. } => Some(theme.accent),
             ConnectionState::Degraded { .. }
             | ConnectionState::Reconnecting { .. }
-            | ConnectionState::ServerRestarted => theme.diff_modified_gutter,
-            ConnectionState::Failed { .. } => theme.diff_deleted_gutter,
-            ConnectionState::Disconnected => theme.gutter_foreground,
+            | ConnectionState::ServerRestarted => Some(theme.diff_modified_gutter),
+            ConnectionState::Failed { .. } => Some(theme.diff_deleted_gutter),
+            ConnectionState::Disconnected => None,
         }
     }
 

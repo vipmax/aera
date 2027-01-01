@@ -20,6 +20,8 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) {
         self.project_popover.close();
+        self.projects_panel.settings_popup = None;
+        self.projects_panel.context_menu = None;
         self.branch_popover.open = false;
         self.branch_popover.new_worktree_open = false;
         self.branch_popover.worktree_error = None;
@@ -58,6 +60,7 @@ impl AeraApp {
         let icon_scale = self.settings.effective_icon_scale();
         aera_ui::set_icon_scale(icon_scale);
         aera_file_icons::set_icon_scale(icon_scale);
+        aera_agent_chat::set_aura_fps(self.settings.projects_aura_fps);
         let mb_theme = Arc::new(multibuffer_theme_from(
             self.theme,
             self.settings.editor_font_size,
@@ -766,6 +769,193 @@ impl AeraApp {
 
     pub(crate) fn set_agent_dock_bounce(&mut self, mode: DockBounceMode, cx: &mut Context<Self>) {
         self.update_settings(cx, |s| s.agent_dock_bounce = mode);
+    }
+
+    pub(crate) fn apply_projects_panel_preset(
+        &mut self,
+        preset: crate::settings::ProjectsPanelPreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| preset.apply(s));
+    }
+
+    pub(crate) fn set_projects_indicator_style(
+        &mut self,
+        style: crate::settings::ProjectsIndicatorStyle,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_indicator_style = style);
+    }
+
+    pub(crate) fn set_projects_aura_style(
+        &mut self,
+        style: aera_agent_chat::AuraStyle,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_aura_style = style);
+    }
+
+    pub(crate) fn set_projects_aura_transition(
+        &mut self,
+        transition: aera_agent_chat::AuraTransition,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_aura_transition = transition);
+    }
+
+    pub(crate) fn set_projects_aura_fps(
+        &mut self,
+        fps: aera_agent_chat::AuraFps,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_aura_fps = fps);
+    }
+
+    pub(crate) fn set_projects_idle_indicator(
+        &mut self,
+        indicator: crate::settings::ProjectsIdleIndicator,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_idle_indicator = indicator);
+    }
+
+    pub(crate) fn step_projects_avatar_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_avatar_size += delta);
+    }
+
+    pub(crate) fn reset_projects_avatar_size(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_avatar_size = crate::settings::DEFAULT_PROJECTS_AVATAR_SIZE;
+        });
+    }
+
+    pub(crate) fn step_projects_row_padding(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_row_padding += delta);
+    }
+
+    pub(crate) fn reset_projects_row_padding(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_row_padding = crate::settings::DEFAULT_PROJECTS_ROW_PADDING;
+        });
+    }
+
+    pub(crate) fn step_projects_row_gap(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_row_gap += delta);
+    }
+
+    pub(crate) fn reset_projects_row_gap(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_row_gap = crate::settings::DEFAULT_PROJECTS_ROW_GAP;
+        });
+    }
+
+    pub(crate) fn step_projects_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_font_size += delta);
+    }
+
+    pub(crate) fn reset_projects_font_size(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_font_size = crate::settings::DEFAULT_PROJECTS_FONT_SIZE;
+        });
+    }
+
+    pub(crate) fn set_projects_avatar_position(
+        &mut self,
+        position: crate::settings::ProjectsAvatarPosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_avatar_position = position);
+    }
+
+    pub(crate) fn set_projects_folder_icon(
+        &mut self,
+        style: crate::settings::ProjectsFolderIconStyle,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_folder_icon = style);
+    }
+
+    pub(crate) fn set_projects_folder_icon_position(
+        &mut self,
+        position: crate::settings::ProjectsAvatarPosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_folder_icon_position = position);
+    }
+
+    pub(crate) fn toggle_projects_show_project_path(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_show_project_path = !s.projects_show_project_path;
+        });
+    }
+
+    pub(crate) fn toggle_projects_show_project_count(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_show_project_count = !s.projects_show_project_count;
+        });
+    }
+
+    pub(crate) fn set_projects_row_lines(
+        &mut self,
+        lines: crate::settings::ProjectsRowLines,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| s.projects_row_lines = lines);
+    }
+
+    pub(crate) fn toggle_projects_show_status_text(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_show_status_text = !s.projects_show_status_text;
+        });
+    }
+
+    pub(crate) fn toggle_projects_show_working_label(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_show_working_label = !s.projects_show_working_label;
+        });
+    }
+
+    pub(crate) fn toggle_projects_show_time(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_show_time = !s.projects_show_time;
+        });
+    }
+
+    pub(crate) fn toggle_projects_show_turn_diff(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_show_turn_diff = !s.projects_show_turn_diff;
+        });
+    }
+
+    pub(crate) fn toggle_projects_sort_active_first(&mut self, cx: &mut Context<Self>) {
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.update_settings(cx, |s| {
+            s.projects_sort_active_first = !s.projects_sort_active_first;
+        });
     }
 
     pub(super) fn handle_agent_attention_requested(

@@ -241,6 +241,7 @@ impl AeraApp {
     ) {
         self.history.context_menu = None;
         self.projects_panel.context_menu = None;
+        self.projects_panel.settings_popup = None;
         self.close_all_agent_popovers(cx);
         let is_local = self.active_remote_project.is_none();
         let is_root = self

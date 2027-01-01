@@ -67,8 +67,12 @@ pub struct EditedFilesSummary {
     pub files: Vec<EditedFileItem>,
     #[serde(default)]
     pub raw_diff: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_diffs: Vec<ToolDiff>,
+    /// Content-addressed SHA-256 hash in `agent_session_tool_blobs` storing `fallback_diffs`
+    /// when offloaded from persisted session JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_diffs_blob: Option<String>,
     #[serde(default)]
     pub is_reverted: bool,
     #[serde(default)]
@@ -105,7 +109,35 @@ impl EditedFilesSummary {
     }
 
     pub fn can_undo_or_redo(&self) -> bool {
-        !self.checkpoint_reverted && (self.can_revert || !self.fallback_diffs.is_empty())
+        !self.checkpoint_reverted
+            && (self.can_revert
+                || !self.fallback_diffs.is_empty()
+                || self.fallback_diffs_blob.is_some())
+    }
+
+    #[must_use]
+    pub fn has_loaded_fallback_diffs(&self) -> bool {
+        !self.fallback_diffs.is_empty()
+    }
+
+    pub fn evict_fallback_diffs(&mut self) {
+        self.fallback_diffs.clear();
+    }
+
+    /// Serializes `fallback_diffs` losslessly into a content-addressed [`crate::model::PreparedToolBlob`]
+    /// so non-git revert/restore and review remain exact while keeping session JSON compact.
+    pub fn extract_fallback_diffs_blob(&mut self) -> Option<crate::model::PreparedToolBlob> {
+        if self.fallback_diffs.is_empty() {
+            return None;
+        }
+        let body = crate::model::OffloadedToolBodyRef {
+            detail: "",
+            diffs: &self.fallback_diffs,
+        };
+        let json = serde_json::to_string(&body).ok()?;
+        let hash = crate::model::sha256_hex(json.as_bytes());
+        self.fallback_diffs_blob = Some(hash.clone());
+        Some(crate::model::PreparedToolBlob { hash, json })
     }
 
     /// Fallback summary built solely from ACP [`ToolDiff`] items (e.g. non-git directory).

@@ -61,7 +61,7 @@ pub(crate) fn render_default_agent_avatar(size_px: f32, theme: &ChatTheme) -> An
         .into_any_element()
 }
 
-pub(crate) fn render_agent_avatar(
+pub fn render_agent_avatar(
     avatar: Option<Arc<Image>>,
     size_px: f32,
     theme: &ChatTheme,

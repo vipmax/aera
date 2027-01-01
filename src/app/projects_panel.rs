@@ -6,9 +6,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aera_agent_chat::{
-    AURA_BREATHE_DURATION_MS, RemoteActiveSessionInfo, RemoteSessionLiveStatus, SUBAGENT_ROBOT_SVG,
-    SavedAgentSession, SubagentSummary, SubagentWorkState, clean_saved_session_title,
-    clean_saved_session_title_str, format_relative_time_at, next_synced_pulse_delta,
+    AURA_BREATHE_DURATION_MS, AgentTurnOutcome, AuraFps, AuraStyle, AuraTransition,
+    RemoteActiveSessionInfo, RemoteSessionLiveStatus, SUBAGENT_ROBOT_SVG, SavedAgentSession,
+    SubagentSummary, SubagentWorkState, clean_saved_session_title, clean_saved_session_title_str,
+    format_relative_time_at, next_synced_pulse_delta, render_agent_aura, render_agent_aura_ember,
+    render_agent_aura_orb_styled, render_agent_avatar,
 };
 use gpui::{BorderStyle, Bounds, Corners, Edges, SharedString, point, quad, size, svg};
 
@@ -17,10 +19,22 @@ use super::*;
 use crate::history::now_unix_seconds;
 use crate::project_backend::expand_remote_tilde;
 use crate::remote_acp::{encode_remote_storage_key, parse_remote_storage_key};
+use crate::settings::{
+    DEFAULT_PROJECTS_AVATAR_SIZE, DEFAULT_PROJECTS_FONT_SIZE, DEFAULT_PROJECTS_ROW_GAP,
+    DEFAULT_PROJECTS_ROW_PADDING, MAX_PROJECTS_AVATAR_SIZE, MAX_PROJECTS_FONT_SIZE,
+    MAX_PROJECTS_ROW_GAP, MAX_PROJECTS_ROW_PADDING, MIN_PROJECTS_AVATAR_SIZE,
+    MIN_PROJECTS_FONT_SIZE, MIN_PROJECTS_ROW_GAP, MIN_PROJECTS_ROW_PADDING,
+    PROJECTS_AVATAR_SIZE_STEP, PROJECTS_FONT_SIZE_STEP, PROJECTS_ROW_GAP_STEP,
+    PROJECTS_ROW_PADDING_STEP, ProjectsAvatarPosition, ProjectsFolderIconStyle,
+    ProjectsIdleIndicator, ProjectsIndicatorStyle, ProjectsPanelPreset, ProjectsRowLines,
+};
 use crate::widgets::IconTooltip;
 
 pub(crate) const INITIAL_SAVED_SESSIONS_PER_PROJECT: usize = 5;
 pub(crate) const SAVED_SESSIONS_PAGE_SIZE: usize = 5;
+const PROJECTS_SETTINGS_POPUP_ITEM_COUNT: usize = 21;
+const PROJECTS_SETTINGS_POPUP_WIDTH: f32 = 290.0;
+const PROJECTS_SETTINGS_POPUP_MAX_BODY_H: f32 = 604.0;
 const STATUS_INDICATOR_SIZE: f32 = 14.0;
 const STATUS_RIPPLE_DURATION_MS: u64 = 1800;
 
@@ -50,6 +64,178 @@ pub(crate) struct ProjectSessionContextMenu {
     pub(crate) position: gpui::Point<gpui::Pixels>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectsSettingsPopup {
+    pub(crate) panel: PanelId,
+    pub(crate) position: gpui::Point<gpui::Pixels>,
+}
+
+#[derive(Clone, Debug)]
+struct DraggedProject {
+    key: SharedString,
+    name: SharedString,
+    subtitle: SharedString,
+    show_subtitle: bool,
+    index: usize,
+    row_width: f32,
+    icon: Option<(Icon, f32)>,
+    icon_on_right: bool,
+    font_size: f32,
+    sub_font_size: f32,
+    badge_font_size: f32,
+    single_line_h: f32,
+    remote_status_color: Option<gpui::Rgba>,
+    remote_host_name: Option<SharedString>,
+}
+
+struct DraggedProjectPreview {
+    project: DraggedProject,
+    theme: &'static Theme,
+}
+
+impl gpui::Render for DraggedProjectPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let project = &self.project;
+        let (left_icon, right_icon) = if project.icon_on_right {
+            (None, project.icon)
+        } else {
+            (project.icon, None)
+        };
+        let render_icon_slot = |(icon, icon_size): (Icon, f32)| {
+            div()
+                .w(aera_ui::rem_px(22.0))
+                .h(aera_ui::rem_px(18.0))
+                .rounded(px(4.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::icons::render_icon(
+                    icon,
+                    icon_size,
+                    theme.gutter_foreground,
+                ))
+        };
+
+        div()
+            .w(px(project.row_width))
+            .when(left_icon.is_some(), |el| el.pl(px(0.0)).pr(px(6.0)))
+            .when(left_icon.is_none(), |el| el.px(px(6.0)))
+            .py(px(if project.show_subtitle { 5.0 } else { 4.0 }))
+            .rounded(px(6.0))
+            .bg(theme.card_bg())
+            .border_1()
+            .border_color(theme.accent.alpha(0.55))
+            .shadow_md()
+            .opacity(0.96)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when_some(left_icon, |row, ic| row.child(render_icon_slot(ic)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(aera_ui::rem_px(project.font_size))
+                                            .when(!project.show_subtitle, |el| {
+                                                el.line_height(aera_ui::rem_px(
+                                                    project.single_line_h,
+                                                ))
+                                            })
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .overflow_hidden()
+                                            .text_overflow(gpui::TextOverflow::Truncate(
+                                                SharedString::new_static("…"),
+                                            ))
+                                            .whitespace_nowrap()
+                                            .child(project.name.clone()),
+                                    )
+                                    .when_some(project.remote_status_color, |el, dot_color| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                    })
+                                    .when_some(
+                                        project.remote_host_name.clone(),
+                                        |el, host_name| {
+                                            el.child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(theme.accent.alpha(0.14))
+                                                    .text_size(aera_ui::rem_px(
+                                                        project.badge_font_size,
+                                                    ))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.accent)
+                                                    .flex_shrink_0()
+                                                    .child("SSH"),
+                                            )
+                                            .when(
+                                                !host_name.is_empty(),
+                                                |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(4.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(theme.accent.alpha(0.14))
+                                                            .text_size(aera_ui::rem_px(
+                                                                project.badge_font_size,
+                                                            ))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme.accent)
+                                                            .flex_shrink_0()
+                                                            .child(host_name),
+                                                    )
+                                                },
+                                            )
+                                        },
+                                    ),
+                            )
+                            .when(project.show_subtitle, |col| {
+                                col.child(
+                                    div()
+                                        .text_size(aera_ui::rem_px(project.sub_font_size))
+                                        .text_color(theme.gutter_foreground)
+                                        .overflow_hidden()
+                                        .text_overflow(gpui::TextOverflow::Truncate(
+                                            SharedString::new_static("…"),
+                                        ))
+                                        .whitespace_nowrap()
+                                        .child(project.subtitle.clone()),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(right_icon, |row, ic| row.child(render_icon_slot(ic)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProjectSessionRenameTarget {
     Running(usize),
@@ -66,11 +252,58 @@ pub(crate) struct ProjectsTreeCacheKey {
     state_fingerprint: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectsTreeRow {
+    PinnedHeader,
+    PinnedAgent {
+        pinned_ix: usize,
+        is_first_in_section: bool,
+    },
+    PinnedSubagent {
+        pinned_ix: usize,
+        sub_ix: usize,
+    },
+    PinnedDivider,
+    ProjectHeader {
+        group_ix: usize,
+        is_first_section: bool,
+    },
+    ProjectEmptyHint {
+        group_ix: usize,
+    },
+    ProjectAgent {
+        group_ix: usize,
+        agent_ix: usize,
+        is_first_in_group: bool,
+    },
+    ProjectSubagent {
+        group_ix: usize,
+        agent_ix: usize,
+        sub_ix: usize,
+    },
+    ProjectFooter {
+        group_ix: usize,
+    },
+}
+
+struct ProjectsTreeRenderContext {
+    panel_id: PanelId,
+    is_query_empty: bool,
+    search_query_lower: Option<String>,
+    active_agent_views: [Option<(usize, Option<String>)>; 3],
+    suppress_hover: bool,
+    scroll_width: f32,
+    now: i64,
+}
+
 pub(crate) struct ProjectsTreeCache {
     pub(crate) key: ProjectsTreeCacheKey,
     pub(crate) total_projects: usize,
     pub(crate) pinned: Vec<PinnedAgentEntry>,
     pub(crate) groups: Vec<ProjectTreeGroup>,
+    pub(crate) rows: Vec<ProjectsTreeRow>,
+    pub(crate) row_keys: Vec<u64>,
+    pub(crate) layout_fingerprint: u64,
     pub(crate) subtitle_minute_bucket: i64,
 }
 
@@ -81,6 +314,7 @@ pub(crate) struct ProjectsPanelState {
     pub(crate) expanded_subagent_parents: HashSet<String>,
     pub(crate) auto_expanded_subagent_parents: HashSet<String>,
     pub(crate) pinned_sessions: Vec<String>,
+    pub(crate) project_order: Vec<String>,
     pub(crate) pinned_collapsed: bool,
     pub(crate) saved_limits: HashMap<String, usize>,
     pub(crate) saved_sessions_cache: Vec<SavedAgentSession>,
@@ -93,12 +327,15 @@ pub(crate) struct ProjectsPanelState {
     pub(crate) ui_revision: u64,
     pub(crate) tree_cache: Option<ProjectsTreeCache>,
     pub(crate) context_menu: Option<ProjectSessionContextMenu>,
+    pub(crate) settings_popup: Option<ProjectsSettingsPopup>,
+    pub(crate) settings_popup_list: gpui::ListState,
     pub(crate) renaming_target: Option<ProjectSessionRenameTarget>,
     pub(crate) renaming_in_pinned: bool,
     pub(crate) rename_input: Entity<TextInput>,
     pub(crate) rename_focus_sub: Option<gpui::Subscription>,
-    pub(crate) scroll_handle: gpui::ScrollHandle,
+    pub(crate) tree_list_states: [gpui::ListState; 3],
     pub(crate) suppress_hover_on_scroll: bool,
+    pub(crate) hovered_agent_row: Option<(bool, usize)>,
 }
 
 impl ProjectsPanelState {
@@ -106,12 +343,24 @@ impl ProjectsPanelState {
         search_input: Entity<TextInput>,
         rename_input: Entity<TextInput>,
         pinned_sessions: Vec<String>,
+        project_order: Vec<String>,
     ) -> Self {
         let mut deduped = Vec::with_capacity(pinned_sessions.len());
         for id in pinned_sessions {
             let trimmed = id.trim();
             if !trimmed.is_empty() && !deduped.iter().any(|existing: &String| existing == trimmed) {
                 deduped.push(trimmed.to_string());
+            }
+        }
+        let mut deduped_order = Vec::with_capacity(project_order.len());
+        for key in project_order {
+            let trimmed = key.trim();
+            if !trimmed.is_empty()
+                && !deduped_order
+                    .iter()
+                    .any(|existing: &String| existing == trimmed)
+            {
+                deduped_order.push(trimmed.to_string());
             }
         }
         Self {
@@ -121,6 +370,7 @@ impl ProjectsPanelState {
             expanded_subagent_parents: HashSet::new(),
             auto_expanded_subagent_parents: HashSet::new(),
             pinned_sessions: deduped,
+            project_order: deduped_order,
             pinned_collapsed: false,
             saved_limits: HashMap::new(),
             saved_sessions_cache: Vec::new(),
@@ -133,12 +383,21 @@ impl ProjectsPanelState {
             ui_revision: 0,
             tree_cache: None,
             context_menu: None,
+            settings_popup: None,
+            settings_popup_list: gpui::ListState::new(
+                PROJECTS_SETTINGS_POPUP_ITEM_COUNT,
+                gpui::ListAlignment::Top,
+                px(24.0),
+            ),
             renaming_target: None,
             renaming_in_pinned: false,
             rename_input,
             rename_focus_sub: None,
-            scroll_handle: gpui::ScrollHandle::new(),
+            tree_list_states: std::array::from_fn(|_| {
+                gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.0))
+            }),
             suppress_hover_on_scroll: false,
+            hovered_agent_row: None,
         }
     }
 }
@@ -149,6 +408,7 @@ pub(crate) enum ProjectAgentStatus {
     Connecting,
     Reconnecting(u8),
     Streaming,
+    FinishedUnread,
     Live,
     Error,
     Saved,
@@ -159,15 +419,32 @@ impl ProjectAgentStatus {
         !matches!(self, Self::Saved | Self::Error)
     }
 
+    const fn has_aura(self) -> bool {
+        matches!(self, Self::NeedsApproval | Self::Streaming)
+    }
+
     const fn sort_rank(self) -> u8 {
         match self {
             Self::NeedsApproval => 0,
             Self::Reconnecting(_) => 1,
             Self::Connecting => 2,
             Self::Streaming => 3,
-            Self::Live => 4,
-            Self::Error => 5,
-            Self::Saved => 6,
+            Self::Error => 4,
+            Self::FinishedUnread => 5,
+            Self::Live => 6,
+            Self::Saved => 7,
+        }
+    }
+
+    const fn rollup_priority(self) -> Option<u8> {
+        match self {
+            Self::NeedsApproval => Some(0),
+            Self::Streaming => Some(1),
+            Self::Error => Some(2),
+            Self::FinishedUnread => Some(3),
+            Self::Reconnecting(_) => Some(4),
+            Self::Connecting => Some(5),
+            Self::Live | Self::Saved => None,
         }
     }
 
@@ -177,6 +454,7 @@ impl ProjectAgentStatus {
             Self::Connecting
             | Self::Reconnecting(_)
             | Self::Streaming
+            | Self::FinishedUnread
             | Self::Live
             | Self::Error
             | Self::Saved => None,
@@ -189,6 +467,7 @@ impl ProjectAgentStatus {
             Self::Connecting => Some("Connecting…"),
             Self::Reconnecting(_) => Some("Reconnecting…"),
             Self::Streaming => Some("Working…"),
+            Self::FinishedUnread => Some("Finished turn"),
             Self::Live => Some("Live session"),
             Self::Error => Some("Error"),
             Self::Saved => None,
@@ -217,6 +496,7 @@ pub(crate) struct ProjectAgentItem {
     pub(crate) host_label: Option<SharedString>,
     pub(crate) worktree_branch: Option<SharedString>,
     pub(crate) last_turn_at: i64,
+    pub(crate) streaming_started_at: Option<i64>,
     pub(crate) sort_at: i64,
     pub(crate) activity_seq: u64,
     pub(crate) subtitle_prefix: SharedString,
@@ -264,6 +544,76 @@ fn build_subtitle_prefix(
     SharedString::from(s)
 }
 
+const ELAPSED_MINUTES: [&str; 60] = [
+    "0m", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "10m", "11m", "12m", "13m", "14m",
+    "15m", "16m", "17m", "18m", "19m", "20m", "21m", "22m", "23m", "24m", "25m", "26m", "27m",
+    "28m", "29m", "30m", "31m", "32m", "33m", "34m", "35m", "36m", "37m", "38m", "39m", "40m",
+    "41m", "42m", "43m", "44m", "45m", "46m", "47m", "48m", "49m", "50m", "51m", "52m", "53m",
+    "54m", "55m", "56m", "57m", "58m", "59m",
+];
+const ELAPSED_HOURS: [&str; 24] = [
+    "0h", "1h", "2h", "3h", "4h", "5h", "6h", "7h", "8h", "9h", "10h", "11h", "12h", "13h", "14h",
+    "15h", "16h", "17h", "18h", "19h", "20h", "21h", "22h", "23h",
+];
+const ELAPSED_DAYS: [&str; 31] = [
+    "0d", "1d", "2d", "3d", "4d", "5d", "6d", "7d", "8d", "9d", "10d", "11d", "12d", "13d", "14d",
+    "15d", "16d", "17d", "18d", "19d", "20d", "21d", "22d", "23d", "24d", "25d", "26d", "27d",
+    "28d", "29d", "30d",
+];
+
+fn format_elapsed_compact(started_at: i64, now: i64) -> std::borrow::Cow<'static, str> {
+    let elapsed = (now - started_at).max(0);
+    if elapsed < 60 {
+        std::borrow::Cow::Borrowed("now")
+    } else if elapsed < 3600 {
+        let m = elapsed / 60;
+        if let Ok(idx) = usize::try_from(m)
+            && let Some(&s) = ELAPSED_MINUTES.get(idx)
+        {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(format!("{m}m"))
+        }
+    } else if elapsed < 86_400 {
+        let h = elapsed / 3600;
+        if let Ok(idx) = usize::try_from(h)
+            && let Some(&s) = ELAPSED_HOURS.get(idx)
+        {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(format!("{h}h"))
+        }
+    } else {
+        let d = elapsed / 86_400;
+        if let Ok(idx) = usize::try_from(d)
+            && let Some(&s) = ELAPSED_DAYS.get(idx)
+        {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(format!("{d}d"))
+        }
+    }
+}
+
+fn format_elapsed_shared(started_at: i64, now: i64) -> SharedString {
+    match format_elapsed_compact(started_at, now) {
+        std::borrow::Cow::Borrowed(s) => SharedString::new_static(s),
+        std::borrow::Cow::Owned(s) => SharedString::from(s),
+    }
+}
+
+const fn static_state_label(status: ProjectAgentStatus) -> Option<&'static str> {
+    match status {
+        ProjectAgentStatus::Streaming => Some("Working"),
+        ProjectAgentStatus::NeedsApproval => Some("Waiting"),
+        ProjectAgentStatus::FinishedUnread => Some("Done"),
+        ProjectAgentStatus::Error => Some("Failed"),
+        ProjectAgentStatus::Connecting => Some("Connecting…"),
+        ProjectAgentStatus::Reconnecting(_) => Some("Reconnecting…"),
+        ProjectAgentStatus::Live | ProjectAgentStatus::Saved => None,
+    }
+}
+
 fn format_agent_subtitle(prefix: &SharedString, last_turn_at: i64, now: i64) -> SharedString {
     if last_turn_at <= 0 {
         return prefix.clone();
@@ -276,18 +626,105 @@ fn format_agent_subtitle(prefix: &SharedString, last_turn_at: i64, now: i64) -> 
     SharedString::from(s)
 }
 
+fn format_state_with_time(
+    label: &'static str,
+    since: i64,
+    now: i64,
+    show_label: bool,
+    show_time: bool,
+) -> SharedString {
+    if show_time && since > 0 {
+        let elapsed = format_elapsed_compact(since, now);
+        if show_label {
+            SharedString::from(format!("{label} · {elapsed}"))
+        } else {
+            SharedString::from(elapsed.into_owned())
+        }
+    } else if show_label {
+        SharedString::from(label)
+    } else {
+        SharedString::from("")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_agent_status_subtitle(
+    prefix: &SharedString,
+    status: ProjectAgentStatus,
+    last_turn_at: i64,
+    streaming_started_at: Option<i64>,
+    now: i64,
+    show_status_text: bool,
+    show_state_labels: bool,
+    show_time: bool,
+) -> SharedString {
+    if !show_status_text {
+        return if show_time {
+            format_agent_subtitle(prefix, last_turn_at, now)
+        } else {
+            prefix.clone()
+        };
+    }
+    match status {
+        ProjectAgentStatus::Streaming => {
+            let since = streaming_started_at
+                .filter(|&t| t > 0)
+                .unwrap_or(last_turn_at);
+            format_state_with_time("Working", since, now, show_state_labels, show_time)
+        }
+        ProjectAgentStatus::NeedsApproval => {
+            format_state_with_time("Waiting", last_turn_at, now, show_state_labels, show_time)
+        }
+        ProjectAgentStatus::Connecting => SharedString::from("Connecting…"),
+        ProjectAgentStatus::Reconnecting(_) => SharedString::from("Reconnecting…"),
+        ProjectAgentStatus::FinishedUnread => {
+            format_state_with_time("Done", last_turn_at, now, show_state_labels, show_time)
+        }
+        ProjectAgentStatus::Error => {
+            format_state_with_time("Failed", last_turn_at, now, show_state_labels, show_time)
+        }
+        ProjectAgentStatus::Live | ProjectAgentStatus::Saved => {
+            if show_time {
+                format_agent_subtitle(prefix, last_turn_at, now)
+            } else {
+                prefix.clone()
+            }
+        }
+    }
+}
+
 fn refresh_tree_subtitles(
     pinned: &mut [PinnedAgentEntry],
     groups: &mut [ProjectTreeGroup],
     now: i64,
+    show_status_text: bool,
+    show_working_label: bool,
+    show_time: bool,
 ) {
     for entry in pinned {
-        entry.item.subtitle =
-            format_agent_subtitle(&entry.item.subtitle_prefix, entry.item.last_turn_at, now);
+        entry.item.subtitle = format_agent_status_subtitle(
+            &entry.item.subtitle_prefix,
+            entry.item.status,
+            entry.item.last_turn_at,
+            entry.item.streaming_started_at,
+            now,
+            show_status_text,
+            show_working_label,
+            show_time,
+        );
     }
     for group in groups {
         for item in &mut group.agents {
-            item.subtitle = format_agent_subtitle(&item.subtitle_prefix, item.last_turn_at, now);
+            item.subtitle = format_agent_status_subtitle(
+                &item.subtitle_prefix,
+                item.status,
+                item.last_turn_at,
+                item.streaming_started_at,
+                now,
+                show_status_text,
+                show_working_label,
+                show_time,
+            );
         }
     }
 }
@@ -391,6 +828,7 @@ pub(crate) struct RunningSessionSeed {
     pub(crate) is_remote: bool,
     pub(crate) host_label: Option<String>,
     pub(crate) last_turn_at: i64,
+    pub(crate) streaming_started_at: Option<i64>,
     pub(crate) sort_at: i64,
     pub(crate) activity_seq: u64,
     pub(crate) subagents: Vec<SubagentSummary>,
@@ -427,6 +865,8 @@ pub(crate) struct ProjectTreeGroup {
     pub(crate) is_current: bool,
     pub(crate) kind: Arc<ProjectNodeKind>,
     pub(crate) collapsed: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) rollup_status: Option<ProjectAgentStatus>,
     pub(crate) agents: Vec<ProjectAgentItem>,
     pub(crate) remaining_saved_count: usize,
 }
@@ -538,6 +978,7 @@ fn saved_seed_into_item(entry: &SavedSessionSeed<'_>, is_pinned: bool) -> Projec
         host_label: entry.host_label.clone().map(SharedString::from),
         worktree_branch,
         last_turn_at: saved.updated_at,
+        streaming_started_at: None,
         sort_at: saved.updated_at,
         activity_seq: 0,
         subtitle_prefix,
@@ -554,14 +995,45 @@ fn cmp_saved_seeds_desc(a: &SavedSessionSeed<'_>, b: &SavedSessionSeed<'_>) -> s
         .then_with(|| a.saved.id.cmp(&b.saved.id))
 }
 
-fn sort_project_agents(items: &mut [ProjectAgentItem]) {
+fn sort_project_agents(items: &mut [ProjectAgentItem], active_first: bool) {
     items.sort_by(|a, b| {
+        if active_first {
+            let a_active = a.status.rollup_priority().is_some();
+            let b_active = b.status.rollup_priority().is_some();
+            match (a_active, b_active) {
+                (true, false) => return std::cmp::Ordering::Less,
+                (false, true) => return std::cmp::Ordering::Greater,
+                (true, true) => {
+                    let rank_ord = a.status.sort_rank().cmp(&b.status.sort_rank());
+                    if rank_ord != std::cmp::Ordering::Equal {
+                        return rank_ord;
+                    }
+                }
+                (false, false) => {}
+            }
+        }
         b.sort_at
             .cmp(&a.sort_at)
             .then_with(|| a.status.sort_rank().cmp(&b.status.sort_rank()))
             .then_with(|| b.activity_seq.cmp(&a.activity_seq))
             .then_with(|| a.dedup_key.cmp(&b.dedup_key))
     });
+}
+
+fn reorder_project_keys(
+    current: &[String],
+    source_key: &str,
+    target_key: &str,
+) -> Option<Vec<String>> {
+    if source_key == target_key {
+        return None;
+    }
+    let from = current.iter().position(|k| k == source_key)?;
+    let to = current.iter().position(|k| k == target_key)?;
+    let mut next = current.to_vec();
+    let moved = next.remove(from);
+    next.insert(to, moved);
+    Some(next)
 }
 
 #[cfg(test)]
@@ -583,7 +1055,9 @@ pub(crate) fn assemble_projects_tree(
         collapsed_projects,
         saved_limits,
         &[],
+        &[],
         query_lower,
+        false,
     )
     .groups
 }
@@ -597,7 +1071,9 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
     collapsed_projects: &HashSet<String>,
     saved_limits: &HashMap<String, usize>,
     pinned_sessions: &[String],
+    project_order: &[String],
     query_lower: &str,
+    sort_active_first: bool,
 ) -> AssembledProjectsTree {
     let pin_order: HashMap<&str, usize> = pinned_sessions
         .iter()
@@ -661,6 +1137,7 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
             host_label: sess.host_label.map(SharedString::from),
             worktree_branch: sess.worktree_branch.map(SharedString::from),
             last_turn_at: sess.last_turn_at,
+            streaming_started_at: sess.streaming_started_at,
             sort_at: sess.sort_at,
             activity_seq: sess.activity_seq,
             subtitle_prefix,
@@ -697,6 +1174,7 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
             host_label: remote.host_label.map(SharedString::from),
             worktree_branch: None,
             last_turn_at: remote.last_turn_at,
+            streaming_started_at: None,
             sort_at: remote.sort_at,
             activity_seq: 0,
             subtitle_prefix,
@@ -774,6 +1252,12 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
             .max()
             .unwrap_or(0);
 
+        let rollup_status = live_items
+            .iter()
+            .filter_map(|(_, item)| item.status.rollup_priority().map(|p| (p, item.status)))
+            .min_by_key(|(p, _)| *p)
+            .map(|(_, st)| st);
+
         let has_any_agents = !live_items.is_empty() || !saved_entries.is_empty();
         let collapsed = if !query_lower.is_empty() && has_any_agents {
             false
@@ -804,7 +1288,7 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
                 let is_pinned = pin_order.contains_key(entry.saved.id.as_str());
                 saved_seed_into_item(entry, is_pinned)
             }));
-            sort_project_agents(&mut agents);
+            sort_project_agents(&mut agents, sort_active_first);
             (agents, remaining_saved_count)
         };
 
@@ -817,6 +1301,7 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
                 is_current: project.is_current,
                 kind: project_kind,
                 collapsed,
+                rollup_status,
                 agents,
                 remaining_saved_count,
             },
@@ -826,10 +1311,24 @@ pub(crate) fn assemble_projects_tree_with_pinned<'a>(
     pinned_entries.sort_by_key(|(rank, _)| *rank);
     let pinned = pinned_entries.into_iter().map(|(_, entry)| entry).collect();
 
+    let project_rank: HashMap<&str, usize> = project_order
+        .iter()
+        .enumerate()
+        .map(|(ix, key)| (key.as_str(), ix))
+        .collect();
     group_entries.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| cmp_icase(a.1.name.as_ref(), b.1.name.as_ref()))
-            .then_with(|| a.1.key.cmp(&b.1.key))
+        let ra = project_rank.get(a.1.key.as_str()).copied();
+        let rb = project_rank.get(b.1.key.as_str()).copied();
+        match (ra, rb) {
+            (Some(ia), Some(ib)) => ia.cmp(&ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => {
+                b.0.cmp(&a.0)
+                    .then_with(|| cmp_icase(a.1.name.as_ref(), b.1.name.as_ref()))
+                    .then_with(|| a.1.key.cmp(&b.1.key))
+            }
+        }
     });
 
     let groups = group_entries.into_iter().map(|(_, g)| g).collect();
@@ -918,6 +1417,7 @@ impl AeraApp {
             self.projects_panel.collapsed_projects.clear();
         } else {
             self.projects_panel.collapsed_projects.extend(keys);
+            self.projects_panel.saved_limits.clear();
         }
         self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
         cx.notify();
@@ -941,6 +1441,18 @@ impl AeraApp {
         );
         self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
         cx.notify();
+    }
+
+    pub(super) fn collapse_saved_sessions(&mut self, project_key: &str, cx: &mut Context<Self>) {
+        if self
+            .projects_panel
+            .saved_limits
+            .remove(project_key)
+            .is_some()
+        {
+            self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+            cx.notify();
+        }
     }
 
     pub(crate) fn ensure_agent_panel_visible(&mut self, cx: &mut Context<Self>) -> PanelId {
@@ -1190,6 +1702,36 @@ impl AeraApp {
         }
     }
 
+    pub(super) fn open_projects_settings_popup(
+        &mut self,
+        panel: PanelId,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_context_menu = None;
+        self.history.context_menu = None;
+        self.projects_panel.context_menu = None;
+        self.project_popover.close();
+        self.branch_popover.open = false;
+        self.branch_popover.new_worktree_open = false;
+        self.branch_popover.worktree_error = None;
+        self.settings_ui.popup_open = false;
+        self.close_all_agent_popovers(cx);
+        self.projects_panel
+            .settings_popup_list
+            .reset(PROJECTS_SETTINGS_POPUP_ITEM_COUNT);
+        self.projects_panel.settings_popup = Some(ProjectsSettingsPopup { panel, position });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_projects_settings_popup(&mut self, cx: &mut Context<Self>) {
+        if self.projects_panel.settings_popup.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(super) fn open_project_context_menu(
         &mut self,
         project_kind: Arc<ProjectNodeKind>,
@@ -1200,6 +1742,7 @@ impl AeraApp {
     ) {
         self.file_context_menu = None;
         self.history.context_menu = None;
+        self.projects_panel.settings_popup = None;
         self.close_all_agent_popovers(cx);
         self.projects_panel.context_menu = Some(ProjectSessionContextMenu {
             project_kind,
@@ -1225,6 +1768,7 @@ impl AeraApp {
     ) {
         self.file_context_menu = None;
         self.history.context_menu = None;
+        self.projects_panel.settings_popup = None;
         self.close_all_agent_popovers(cx);
         self.projects_panel.context_menu = Some(ProjectSessionContextMenu {
             project_kind,
@@ -1253,6 +1797,47 @@ impl AeraApp {
             .cloned()
             .collect();
         db.save_pinned_sessions(persistent);
+    }
+
+    fn persist_project_order(&self) {
+        if let Some(db) = self.db.as_ref() {
+            db.save_project_order(self.projects_panel.project_order.clone());
+        }
+    }
+
+    pub(super) fn reorder_project_in_tree(
+        &mut self,
+        source_key: &str,
+        target_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let current_keys: Vec<String> = if let Some(ref cache) = self.projects_panel.tree_cache {
+            cache.groups.iter().map(|g| g.key.clone()).collect()
+        } else {
+            self.build_projects_tree_with_count(cx)
+                .1
+                .groups
+                .into_iter()
+                .map(|g| g.key)
+                .collect()
+        };
+        let Some(next_order) = reorder_project_keys(&current_keys, source_key, target_key) else {
+            return;
+        };
+        self.projects_panel.project_order = next_order;
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.persist_project_order();
+        cx.notify();
+    }
+
+    pub(super) fn reset_project_order(&mut self, cx: &mut Context<Self>) {
+        if self.projects_panel.project_order.is_empty() {
+            return;
+        }
+        self.projects_panel.project_order.clear();
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        self.persist_project_order();
+        cx.notify();
     }
 
     fn toggle_pinned_section_collapsed(&mut self, cx: &mut Context<Self>) {
@@ -1395,6 +1980,13 @@ impl AeraApp {
     ) {
         self.projects_panel.collapsed_projects.remove(project_key);
         self.projects_panel.saved_limits.remove(project_key);
+        let prev_order_len = self.projects_panel.project_order.len();
+        self.projects_panel
+            .project_order
+            .retain(|k| k != project_key);
+        if self.projects_panel.project_order.len() != prev_order_len {
+            self.persist_project_order();
+        }
         self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
         match kind {
             ProjectNodeKind::Local { path } => {
@@ -1615,6 +2207,9 @@ impl AeraApp {
         };
         match target {
             ProjectAgentTarget::Running(session_id) => {
+                self.agent_store.update(cx, |store, cx| {
+                    store.mark_session_read(session_id, cx);
+                });
                 agent_panel.update(cx, |panel, cx| panel.open_session(session_id, window, cx));
             }
             ProjectAgentTarget::RemoteLive(info) => {
@@ -1728,8 +2323,45 @@ impl AeraApp {
         store_ref.sessions().len().hash(&mut h);
         for sess in store_ref.sessions() {
             sess.subagents_revision(cx).hash(&mut h);
+            sess.has_unread_turn().hash(&mut h);
+            sess.last_turn_outcome().hash(&mut h);
+            sess.streaming_started_at().hash(&mut h);
         }
         store_ref.saved_sessions().len().hash(&mut h);
+        for id in PanelId::ALL {
+            let slot_active = (self.workspace.panel(id).visible
+                && self.workspace.panel(id).content == Some(PanelContent::Agent))
+            .then(|| {
+                self.slots[id]
+                    .agent
+                    .as_ref()
+                    .and_then(|ap| ap.read(cx).active_session_id())
+            })
+            .flatten();
+            slot_active.hash(&mut h);
+        }
+        self.settings.ui_zoom.to_bits().hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_indicator_style).hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_aura_style).hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_aura_transition).hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_aura_fps).hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_idle_indicator).hash(&mut h);
+        self.settings.projects_avatar_size.to_bits().hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_avatar_position).hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_folder_icon).hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_folder_icon_position).hash(&mut h);
+        self.settings.projects_show_project_path.hash(&mut h);
+        self.settings.projects_show_project_count.hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_row_lines).hash(&mut h);
+        self.settings.projects_row_padding.to_bits().hash(&mut h);
+        self.settings.projects_row_gap.to_bits().hash(&mut h);
+        self.settings.projects_font_size.to_bits().hash(&mut h);
+        self.settings.projects_show_status_text.hash(&mut h);
+        self.settings.projects_show_working_label.hash(&mut h);
+        self.settings.projects_show_time.hash(&mut h);
+        self.settings.projects_show_turn_diff.hash(&mut h);
+        self.settings.projects_sort_active_first.hash(&mut h);
+        self.projects_panel.project_order.hash(&mut h);
         h.finish()
     }
 
@@ -1749,6 +2381,187 @@ impl AeraApp {
         }
     }
 
+    fn projects_tree_layout_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.settings.ui_zoom.to_bits().hash(&mut h);
+        self.settings.projects_avatar_size.to_bits().hash(&mut h);
+        self.settings.projects_show_project_path.hash(&mut h);
+        std::mem::discriminant(&self.settings.projects_row_lines).hash(&mut h);
+        self.settings.projects_row_padding.to_bits().hash(&mut h);
+        self.settings.projects_row_gap.to_bits().hash(&mut h);
+        self.settings.projects_font_size.to_bits().hash(&mut h);
+        self.settings.projects_show_status_text.hash(&mut h);
+        self.settings.projects_show_working_label.hash(&mut h);
+        self.settings.projects_show_time.hash(&mut h);
+        h.finish()
+    }
+
+    fn estimated_projects_row_height(&self) -> gpui::Pixels {
+        let zoom = if self.settings.ui_zoom.is_finite() {
+            self.settings.ui_zoom.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let font_size = self
+            .settings
+            .projects_font_size
+            .clamp(MIN_PROJECTS_FONT_SIZE, MAX_PROJECTS_FONT_SIZE);
+        let row_py = self
+            .settings
+            .projects_row_padding
+            .clamp(MIN_PROJECTS_ROW_PADDING, MAX_PROJECTS_ROW_PADDING);
+        let row_gap = self
+            .settings
+            .projects_row_gap
+            .clamp(MIN_PROJECTS_ROW_GAP, MAX_PROJECTS_ROW_GAP);
+        let lines = match self.settings.projects_row_lines {
+            ProjectsRowLines::One => 1.0,
+            ProjectsRowLines::Two => 1.85,
+            ProjectsRowLines::Three => 2.65,
+        };
+        let h = ((font_size + 2.0) * lines * zoom + row_py * 2.0 + row_gap).clamp(20.0, 120.0);
+        px(h)
+    }
+
+    fn flatten_projects_tree_rows(
+        &self,
+        pinned: &[PinnedAgentEntry],
+        groups: &[ProjectTreeGroup],
+        search_query_lower: Option<&str>,
+    ) -> (Vec<ProjectsTreeRow>, Vec<u64>) {
+        let is_query_empty = search_query_lower.is_none();
+        let mut rows = Vec::with_capacity(
+            pinned.len().saturating_add(2)
+                + groups.iter().map(|g| 2 + g.agents.len()).sum::<usize>(),
+        );
+        let mut row_keys = Vec::with_capacity(rows.capacity());
+
+        let has_pinned = !pinned.is_empty();
+        if has_pinned {
+            let collapsed = is_query_empty && self.projects_panel.pinned_collapsed;
+            rows.push(ProjectsTreeRow::PinnedHeader);
+            let mut h = DefaultHasher::new();
+            0_u8.hash(&mut h);
+            collapsed.hash(&mut h);
+            row_keys.push(h.finish());
+
+            if !collapsed {
+                for (pinned_ix, entry) in pinned.iter().enumerate() {
+                    let is_first = pinned_ix == 0;
+                    rows.push(ProjectsTreeRow::PinnedAgent {
+                        pinned_ix,
+                        is_first_in_section: is_first,
+                    });
+                    let mut ah = DefaultHasher::new();
+                    1_u8.hash(&mut ah);
+                    entry.item.dedup_key.hash(&mut ah);
+                    is_first.hash(&mut ah);
+                    row_keys.push(ah.finish());
+
+                    if item_subagents_expanded(
+                        &entry.item,
+                        &self.projects_panel.expanded_subagent_parents,
+                        search_query_lower,
+                    ) {
+                        for (sub_ix, sub) in entry.item.subagents.iter().enumerate() {
+                            rows.push(ProjectsTreeRow::PinnedSubagent { pinned_ix, sub_ix });
+                            let mut sh = DefaultHasher::new();
+                            2_u8.hash(&mut sh);
+                            entry.item.dedup_key.hash(&mut sh);
+                            sub.session_id.hash(&mut sh);
+                            sub_has_subtitle(sub).hash(&mut sh);
+                            row_keys.push(sh.finish());
+                        }
+                    }
+                }
+            }
+
+            if !groups.is_empty() {
+                rows.push(ProjectsTreeRow::PinnedDivider);
+                row_keys.push(3_u64);
+            }
+        }
+
+        for (group_ix, group) in groups.iter().enumerate() {
+            let is_first_section = !has_pinned && group_ix == 0;
+            rows.push(ProjectsTreeRow::ProjectHeader {
+                group_ix,
+                is_first_section,
+            });
+            let mut gh = DefaultHasher::new();
+            4_u8.hash(&mut gh);
+            group.key.hash(&mut gh);
+            is_first_section.hash(&mut gh);
+            row_keys.push(gh.finish());
+
+            if group.collapsed {
+                continue;
+            }
+
+            if group.agents.is_empty() {
+                rows.push(ProjectsTreeRow::ProjectEmptyHint { group_ix });
+                let mut eh = DefaultHasher::new();
+                5_u8.hash(&mut eh);
+                group.key.hash(&mut eh);
+                row_keys.push(eh.finish());
+            } else {
+                for (agent_ix, item) in group.agents.iter().enumerate() {
+                    let is_first = agent_ix == 0;
+                    rows.push(ProjectsTreeRow::ProjectAgent {
+                        group_ix,
+                        agent_ix,
+                        is_first_in_group: is_first,
+                    });
+                    let mut ah = DefaultHasher::new();
+                    6_u8.hash(&mut ah);
+                    group.key.hash(&mut ah);
+                    item.dedup_key.hash(&mut ah);
+                    is_first.hash(&mut ah);
+                    row_keys.push(ah.finish());
+
+                    if item_subagents_expanded(
+                        item,
+                        &self.projects_panel.expanded_subagent_parents,
+                        search_query_lower,
+                    ) {
+                        for (sub_ix, sub) in item.subagents.iter().enumerate() {
+                            rows.push(ProjectsTreeRow::ProjectSubagent {
+                                group_ix,
+                                agent_ix,
+                                sub_ix,
+                            });
+                            let mut sh = DefaultHasher::new();
+                            7_u8.hash(&mut sh);
+                            group.key.hash(&mut sh);
+                            item.dedup_key.hash(&mut sh);
+                            sub.session_id.hash(&mut sh);
+                            sub_has_subtitle(sub).hash(&mut sh);
+                            row_keys.push(sh.finish());
+                        }
+                    }
+                }
+
+                let can_show_less = self
+                    .projects_panel
+                    .saved_limits
+                    .get(&group.key)
+                    .copied()
+                    .is_some_and(|limit| limit > INITIAL_SAVED_SESSIONS_PER_PROJECT);
+                if group.remaining_saved_count > 0 || can_show_less {
+                    rows.push(ProjectsTreeRow::ProjectFooter { group_ix });
+                    let mut fh = DefaultHasher::new();
+                    8_u8.hash(&mut fh);
+                    group.key.hash(&mut fh);
+                    (group.remaining_saved_count > 0).hash(&mut fh);
+                    can_show_less.hash(&mut fh);
+                    row_keys.push(fh.finish());
+                }
+            }
+        }
+
+        (rows, row_keys)
+    }
+
     pub(super) fn prepare_projects_panel_for_render(&mut self, cx: &mut Context<Self>) {
         self.promote_ephemeral_pinned_sessions(cx);
         let saved_rev = self.agent_store.read(cx).saved_sessions_revision();
@@ -1764,11 +2577,36 @@ impl AeraApp {
             && cache.key == key
         {
             if cache.subtitle_minute_bucket != minute_bucket {
-                refresh_tree_subtitles(&mut cache.pinned, &mut cache.groups, now);
+                refresh_tree_subtitles(
+                    &mut cache.pinned,
+                    &mut cache.groups,
+                    now,
+                    self.settings.projects_show_status_text,
+                    self.settings.projects_show_working_label,
+                    self.settings.projects_show_time,
+                );
                 cache.subtitle_minute_bucket = minute_bucket;
             }
             return;
         }
+        let prev_search = self
+            .projects_panel
+            .tree_cache
+            .as_ref()
+            .map(|c| (c.key.search_open, c.key.search_revision));
+        let prev_search_changed = prev_search
+            .is_some_and(|(open, rev)| open != key.search_open || rev != key.search_revision);
+        let prev_layout_fp = self
+            .projects_panel
+            .tree_cache
+            .as_ref()
+            .map_or(0, |c| c.layout_fingerprint);
+        let prev_row_keys = self
+            .projects_panel
+            .tree_cache
+            .as_ref()
+            .map_or_default(|c| c.row_keys.clone());
+
         let (total_projects, assembled) = self.build_projects_tree_with_count(cx);
         // Auto-expand live sessions the first time they gain subagents (respects manual collapse),
         // keyed by stable `pin_key` so expand state survives running <-> saved transitions.
@@ -1811,11 +2649,44 @@ impl AeraApp {
                 .auto_expanded_subagent_parents
                 .retain(|k| live_keys.contains(k.as_str()));
         }
+        let search_query_lower = if self.projects_panel.search_open {
+            let q = self
+                .projects_panel
+                .search_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_lowercase();
+            (!q.is_empty()).then_some(q)
+        } else {
+            None
+        };
+        let (rows, row_keys) = self.flatten_projects_tree_rows(
+            &assembled.pinned,
+            &assembled.groups,
+            search_query_lower.as_deref(),
+        );
+        let layout_fingerprint = self.projects_tree_layout_fingerprint();
+        let estimated_row_height = self.estimated_projects_row_height();
+        for list_state in &self.projects_panel.tree_list_states {
+            sync_projects_tree_list_state(
+                list_state,
+                &prev_row_keys,
+                prev_layout_fp,
+                prev_search_changed,
+                &row_keys,
+                layout_fingerprint,
+                estimated_row_height,
+            );
+        }
         self.projects_panel.tree_cache = Some(ProjectsTreeCache {
             key,
             total_projects,
             pinned: assembled.pinned,
             groups: assembled.groups,
+            rows,
+            row_keys,
+            layout_fingerprint,
             subtitle_minute_bucket: minute_bucket,
         });
     }
@@ -1967,6 +2838,15 @@ impl AeraApp {
                     (key, branch, false, None)
                 };
 
+            let is_currently_viewed = PanelId::ALL.iter().any(|&pid| {
+                self.workspace.panel(pid).visible
+                    && self.workspace.panel(pid).content == Some(PanelContent::Agent)
+                    && self.slots[pid].agent.as_ref().is_some_and(|ap| {
+                        let ap_ref = ap.read(cx);
+                        ap_ref.active_session_id() == Some(sess.id)
+                            && ap_ref.active_subagent_id().is_none()
+                    })
+            });
             let status = if sess.needs_attention(cx) {
                 ProjectAgentStatus::NeedsApproval
             } else if let Some(attempt) = sess.reconnecting_attempt(cx) {
@@ -1975,6 +2855,13 @@ impl AeraApp {
                 ProjectAgentStatus::Connecting
             } else if sess.is_streaming(cx) || sess.has_running_subagents(cx) {
                 ProjectAgentStatus::Streaming
+            } else if sess.last_turn_outcome() == Some(AgentTurnOutcome::Failed) {
+                ProjectAgentStatus::Error
+            } else if sess.last_turn_outcome() == Some(AgentTurnOutcome::Finished)
+                && sess.has_unread_turn()
+                && !is_currently_viewed
+            {
+                ProjectAgentStatus::FinishedUnread
             } else {
                 ProjectAgentStatus::Live
             };
@@ -2003,6 +2890,7 @@ impl AeraApp {
                 is_remote,
                 host_label,
                 last_turn_at,
+                streaming_started_at: sess.streaming_started_at(),
                 sort_at,
                 activity_seq: sess.activity_seq(),
                 subagents,
@@ -2143,10 +3031,81 @@ impl AeraApp {
             &self.projects_panel.collapsed_projects,
             &self.projects_panel.saved_limits,
             &self.projects_panel.pinned_sessions,
+            &self.projects_panel.project_order,
             &query_lower,
+            self.settings.projects_sort_active_first,
         );
-        refresh_tree_subtitles(&mut assembled.pinned, &mut assembled.groups, now);
+        refresh_tree_subtitles(
+            &mut assembled.pinned,
+            &mut assembled.groups,
+            now,
+            self.settings.projects_show_status_text,
+            self.settings.projects_show_working_label,
+            self.settings.projects_show_time,
+        );
         (total_projects, assembled)
+    }
+
+    pub(super) fn cycle_agent_session(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_store.read(cx).sessions().is_empty() {
+            return;
+        }
+        let panel_id = self.ensure_agent_panel_visible(cx);
+        let Some(agent_panel) = self.slots[panel_id].agent.clone() else {
+            return;
+        };
+        let active_id = agent_panel.update(cx, |panel, cx| {
+            if forward {
+                panel.next_session(window, cx);
+            } else {
+                panel.prev_session(window, cx);
+            }
+            panel.active_session_id()
+        });
+        if let Some(sid) = active_id {
+            self.agent_store.update(cx, |store, cx| {
+                store.mark_session_read(sid, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn restart_project_session(
+        &mut self,
+        session_id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewing_panels: Vec<PanelId> = PanelId::ALL
+            .into_iter()
+            .filter(|&pid| {
+                self.workspace.panel(pid).content == Some(PanelContent::Agent)
+                    && self.slots[pid]
+                        .agent
+                        .as_ref()
+                        .is_some_and(|ap| ap.read(cx).active_session_id() == Some(session_id))
+            })
+            .collect();
+        let new_id = self.agent_store.update(cx, |store, cx| {
+            store.restart_session(session_id, window, cx)
+        });
+        if let Some(new_id) = new_id {
+            for pid in viewing_panels {
+                if let Some(ap) = self.slots[pid].agent.clone() {
+                    ap.update(cx, |panel, cx| {
+                        panel.open_session(new_id, window, cx);
+                    });
+                }
+            }
+        }
+        self.projects_panel.hovered_agent_row = None;
+        self.projects_panel.ui_revision = self.projects_panel.ui_revision.wrapping_add(1);
+        cx.notify();
     }
 
     pub(super) fn render_projects_header_extra(
@@ -2159,25 +3118,51 @@ impl AeraApp {
             || self.project_popover.recent_projects.len() + self.remote_projects.len(),
             |c| c.total_projects,
         );
+        let can_cycle = self.agent_store.read(cx).sessions().len() > 1;
+        let cycle_color = if can_cycle {
+            theme.gutter_foreground
+        } else {
+            theme.gutter_foreground.alpha(0.35)
+        };
         let search_color = if self.projects_panel.search_open {
+            theme.accent
+        } else {
+            theme.gutter_foreground
+        };
+        let settings_color = if self
+            .projects_panel
+            .settings_popup
+            .as_ref()
+            .is_some_and(|p| p.panel == panel_id)
+        {
             theme.accent
         } else {
             theme.gutter_foreground
         };
 
         div()
+            .id(("projects-header-extra", panel_id.index()))
             .flex_1()
             .min_w_0()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .child(
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_projects_settings_popup(panel_id, ev.position, window, cx);
+                }),
+            )
+            .child(if self.settings.projects_show_project_count {
                 div()
                     .text_xs()
                     .text_color(theme.gutter_foreground)
-                    .child(project_count.to_string()),
-            )
+                    .child(project_count.to_string())
+            } else {
+                div()
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -2186,19 +3171,45 @@ impl AeraApp {
                     .gap_1()
                     .child(
                         IconButton::new(
-                            ("projects-refresh", panel_id.index()),
-                            Icon::Refresh,
-                            theme.gutter_foreground,
+                            ("projects-prev-session", panel_id.index()),
+                            Icon::ChevronLeft,
+                            cycle_color,
                             theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.refresh_projects_saved_sessions(cx);
-                                this.refresh_all_connected_remote_sessions(cx);
-                                cx.notify();
+                            cx.listener(|this, _, window, cx| {
+                                this.cycle_agent_session(false, window, cx);
                             }),
                         )
                         .icon_size(13.0)
-                        .frame(22.0, 22.0, 5.0)
-                        .tooltip("Refresh projects & sessions", theme),
+                        .frame(20.0, 22.0, 5.0)
+                        .tooltip(
+                            if cfg!(target_os = "macos") {
+                                "Previous session (⌘⇧.)"
+                            } else {
+                                "Previous session (Ctrl+Shift+.)"
+                            },
+                            theme,
+                        ),
+                    )
+                    .child(
+                        IconButton::new(
+                            ("projects-next-session", panel_id.index()),
+                            Icon::ChevronRight,
+                            cycle_color,
+                            theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.cycle_agent_session(true, window, cx);
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(20.0, 22.0, 5.0)
+                        .tooltip(
+                            if cfg!(target_os = "macos") {
+                                "Next session (⌘.)"
+                            } else {
+                                "Next session (Ctrl+.)"
+                            },
+                            theme,
+                        ),
                     )
                     .child(
                         IconButton::new(
@@ -2230,8 +3241,37 @@ impl AeraApp {
                     )
                     .child(
                         IconButton::new(
+                            ("projects-panel-settings", panel_id.index()),
+                            Icon::Settings,
+                            settings_color,
+                            theme,
+                            cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                                if this
+                                    .projects_panel
+                                    .settings_popup
+                                    .as_ref()
+                                    .is_some_and(|p| p.panel == panel_id)
+                                {
+                                    this.close_projects_settings_popup(cx);
+                                } else {
+                                    let pos = ev.position();
+                                    this.open_projects_settings_popup(
+                                        panel_id,
+                                        gpui::point(pos.x, pos.y + px(14.0)),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .icon_size(13.0)
+                        .frame(22.0, 22.0, 5.0)
+                        .tooltip("Projects panel settings", theme),
+                    )
+                    .child(
+                        IconButton::new(
                             ("projects-open-folder", panel_id.index()),
-                            Icon::FolderOpen,
+                            Icon::Plus,
                             theme.gutter_foreground,
                             theme,
                             cx.listener(|this, _, window, cx| {
@@ -2312,14 +3352,11 @@ impl AeraApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let fallback_assembled;
-        let (pinned, groups): (&[PinnedAgentEntry], &[ProjectTreeGroup]) =
-            if let Some(ref cache) = self.projects_panel.tree_cache {
-                (&cache.pinned, &cache.groups)
-            } else {
-                fallback_assembled = self.build_projects_tree_with_count(cx).1;
-                (&fallback_assembled.pinned, &fallback_assembled.groups)
-            };
+        let is_empty = self
+            .projects_panel
+            .tree_cache
+            .as_ref()
+            .is_none_or(|cache| cache.rows.is_empty());
         let search_bar = self.render_projects_search_bar(panel_id, cx);
         let is_query_empty = !self.projects_panel.search_open
             || self
@@ -2330,7 +3367,7 @@ impl AeraApp {
                 .trim()
                 .is_empty();
 
-        let body = if groups.is_empty() && pinned.is_empty() {
+        let body = if is_empty {
             let msg = if is_query_empty {
                 "No projects yet"
             } else {
@@ -2447,30 +3484,22 @@ impl AeraApp {
             } else {
                 None
             };
-            let pinned_section = (!pinned.is_empty()).then(|| {
-                self.render_pinned_section(
-                    panel_id,
-                    pinned,
-                    !groups.is_empty(),
-                    is_query_empty,
-                    search_query_lower.as_deref(),
-                    &active_agent_views,
-                    suppress_hover,
-                    cx,
-                )
+            let list_state = self.projects_panel.tree_list_states[panel_id.index()].clone();
+            let scroll_width = f32::from(list_state.viewport_bounds().size.width);
+            let render_ctx = std::rc::Rc::new(ProjectsTreeRenderContext {
+                panel_id,
+                is_query_empty,
+                search_query_lower,
+                active_agent_views,
+                suppress_hover,
+                scroll_width,
+                now: now_unix_seconds(),
             });
-            let mut group_elements = Vec::with_capacity(groups.len());
-            for (ix, group) in groups.iter().enumerate() {
-                group_elements.push(self.render_project_group(
-                    panel_id,
-                    ix,
-                    group,
-                    search_query_lower.as_deref(),
-                    &active_agent_views,
-                    suppress_hover,
-                    cx,
-                ));
-            }
+            let app_entity = cx.entity().clone();
+            let app_entity_for_bar = app_entity.clone();
+            let list_state_for_bar = list_state.clone();
+            let list_state_for_scroll = list_state.clone();
+
             div()
                 .relative()
                 .flex_1()
@@ -2481,11 +3510,12 @@ impl AeraApp {
                         .id(("projects-tree-scroll", panel_id.index()))
                         .debug_selector(|| "projects-tree-scroll".to_string())
                         .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.projects_panel.scroll_handle)
                         .on_scroll(cx.listener(|this, _, _, cx| {
-                            if !this.projects_panel.suppress_hover_on_scroll {
+                            if !this.projects_panel.suppress_hover_on_scroll
+                                || this.projects_panel.hovered_agent_row.is_some()
+                            {
                                 this.projects_panel.suppress_hover_on_scroll = true;
+                                this.projects_panel.hovered_agent_row = None;
                                 cx.notify();
                             }
                         }))
@@ -2495,19 +3525,47 @@ impl AeraApp {
                                 cx.notify();
                             }
                         }))
-                        .px_1p5()
-                        .py_1p5()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .when_some(pinned_section, gpui::ParentElement::child)
-                        .children(group_elements),
+                        .child(
+                            gpui::list(list_state, move |ix, _window, cx| {
+                                let render_ctx = std::rc::Rc::clone(&render_ctx);
+                                app_entity.update(cx, |this, cx| {
+                                    this.render_projects_virtual_row(ix, &render_ctx, cx)
+                                })
+                            })
+                            .size_full()
+                            .px_1p5()
+                            .py_1p5(),
+                        ),
                 )
-                .child(OverlayScrollbar::scroll(
-                    ("projects-panel-scrollbar", panel_id.index()),
-                    self.projects_panel.scroll_handle.clone(),
-                    theme.foreground.alpha(0.30).into(),
-                ))
+                .child(
+                    OverlayScrollbar::custom(
+                        ("projects-panel-scrollbar", panel_id.index()),
+                        theme.foreground.alpha(0.30).into(),
+                        move || {
+                            let max_y = list_state_for_bar.max_offset_for_scrollbar().y.max(px(0.));
+                            let raw_y = -list_state_for_bar.scroll_px_offset_for_scrollbar().y;
+                            let cur_y = if f32::from(raw_y).is_finite() {
+                                raw_y.clamp(px(0.), max_y)
+                            } else {
+                                px(0.)
+                            };
+                            (f32::from(max_y), f32::from(cur_y))
+                        },
+                    )
+                    .on_scroll(move |next_y, _window, cx| {
+                        let max_y = list_state_for_scroll
+                            .max_offset_for_scrollbar()
+                            .y
+                            .max(px(0.));
+                        let target_y = if next_y >= f32::from(max_y) - 0.5 {
+                            px(-1_000_000.)
+                        } else {
+                            px(-next_y)
+                        };
+                        list_state_for_scroll.set_offset_from_scrollbar(point(px(0.), target_y));
+                        cx.notify(app_entity_for_bar.entity_id());
+                    }),
+                )
                 .into_any_element()
         };
 
@@ -2521,15 +3579,203 @@ impl AeraApp {
             .child(body)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_pinned_section(
+    fn render_projects_virtual_row(
+        &self,
+        ix: usize,
+        ctx: &ProjectsTreeRenderContext,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(cache) = self.projects_panel.tree_cache.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(row) = cache.rows.get(ix) else {
+            return div().into_any_element();
+        };
+        let row_gap = self
+            .settings
+            .projects_row_gap
+            .clamp(MIN_PROJECTS_ROW_GAP, MAX_PROJECTS_ROW_GAP);
+
+        match *row {
+            ProjectsTreeRow::PinnedHeader => self
+                .render_pinned_header_row(
+                    ctx.panel_id,
+                    cache.pinned.len(),
+                    ctx.is_query_empty,
+                    ctx.suppress_hover,
+                    cx,
+                )
+                .into_any_element(),
+            ProjectsTreeRow::PinnedAgent {
+                pinned_ix,
+                is_first_in_section,
+            } => {
+                let Some(entry) = cache.pinned.get(pinned_ix) else {
+                    return div().into_any_element();
+                };
+                let row_id = ctx.panel_id.index() * 10_000 + pinned_ix;
+                let top_gap = if is_first_in_section { 2.0 } else { row_gap };
+                div()
+                    .w_full()
+                    .pt(px(top_gap))
+                    .child(self.render_project_agent_row(
+                        row_id,
+                        &entry.project_kind,
+                        &entry.item,
+                        Some(&entry.project_name),
+                        true,
+                        ctx.search_query_lower.as_deref(),
+                        &ctx.active_agent_views,
+                        ctx.suppress_hover,
+                        ctx.now,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            ProjectsTreeRow::PinnedSubagent { pinned_ix, sub_ix } => {
+                let Some(entry) = cache.pinned.get(pinned_ix) else {
+                    return div().into_any_element();
+                };
+                let Some(sub) = entry.item.subagents.get(sub_ix) else {
+                    return div().into_any_element();
+                };
+                let row_id = ctx.panel_id.index() * 10_000 + pinned_ix;
+                self.render_project_subagent_row(
+                    row_id,
+                    sub_ix,
+                    &entry.project_kind,
+                    &entry.item,
+                    sub,
+                    true,
+                    &ctx.active_agent_views,
+                    ctx.suppress_hover,
+                    cx,
+                )
+                .into_any_element()
+            }
+            ProjectsTreeRow::PinnedDivider => div()
+                .w_full()
+                .pt(px(6.0))
+                .pb(px(2.0))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(self.theme.header_border.alpha(0.7)),
+                )
+                .into_any_element(),
+            ProjectsTreeRow::ProjectHeader {
+                group_ix,
+                is_first_section,
+            } => {
+                let Some(group) = cache.groups.get(group_ix) else {
+                    return div().into_any_element();
+                };
+                let header = self.render_project_header_row(
+                    ctx.panel_id,
+                    group_ix,
+                    group,
+                    ctx.search_query_lower.as_deref(),
+                    ctx.suppress_hover,
+                    ctx.scroll_width,
+                    cx,
+                );
+                if is_first_section {
+                    header.into_any_element()
+                } else {
+                    div().w_full().pt(px(4.0)).child(header).into_any_element()
+                }
+            }
+            ProjectsTreeRow::ProjectEmptyHint { .. } => div()
+                .w_full()
+                .pt(px(2.0))
+                .pl(px(28.0))
+                .pr(px(8.0))
+                .py(px(4.0))
+                .text_size(aera_ui::rem_px(11.0))
+                .text_color(self.theme.gutter_foreground.alpha(0.75))
+                .child("No agent sessions yet")
+                .into_any_element(),
+            ProjectsTreeRow::ProjectAgent {
+                group_ix,
+                agent_ix,
+                is_first_in_group,
+            } => {
+                let Some(group) = cache.groups.get(group_ix) else {
+                    return div().into_any_element();
+                };
+                let Some(item) = group.agents.get(agent_ix) else {
+                    return div().into_any_element();
+                };
+                let row_id_base = ctx.panel_id.index() * 10_000 + group_ix;
+                let top_gap = if is_first_in_group { 2.0 } else { row_gap };
+                div()
+                    .w_full()
+                    .pt(px(top_gap))
+                    .child(self.render_project_agent_row(
+                        row_id_base * 1000 + agent_ix,
+                        &group.kind,
+                        item,
+                        None,
+                        false,
+                        ctx.search_query_lower.as_deref(),
+                        &ctx.active_agent_views,
+                        ctx.suppress_hover,
+                        ctx.now,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            ProjectsTreeRow::ProjectSubagent {
+                group_ix,
+                agent_ix,
+                sub_ix,
+            } => {
+                let Some(group) = cache.groups.get(group_ix) else {
+                    return div().into_any_element();
+                };
+                let Some(item) = group.agents.get(agent_ix) else {
+                    return div().into_any_element();
+                };
+                let Some(sub) = item.subagents.get(sub_ix) else {
+                    return div().into_any_element();
+                };
+                let row_id_base = ctx.panel_id.index() * 10_000 + group_ix;
+                self.render_project_subagent_row(
+                    row_id_base * 1000 + agent_ix,
+                    sub_ix,
+                    &group.kind,
+                    item,
+                    sub,
+                    false,
+                    &ctx.active_agent_views,
+                    ctx.suppress_hover,
+                    cx,
+                )
+                .into_any_element()
+            }
+            ProjectsTreeRow::ProjectFooter { group_ix } => {
+                let Some(group) = cache.groups.get(group_ix) else {
+                    return div().into_any_element();
+                };
+                self.render_project_footer_row(
+                    ctx.panel_id,
+                    group_ix,
+                    group,
+                    row_gap,
+                    ctx.suppress_hover,
+                    cx,
+                )
+                .into_any_element()
+            }
+        }
+    }
+
+    fn render_pinned_header_row(
         &self,
         panel_id: PanelId,
-        pinned: &[PinnedAgentEntry],
-        has_projects_below: bool,
+        pinned_count: usize,
         is_query_empty: bool,
-        search_query_lower: Option<&str>,
-        active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -2541,7 +3787,7 @@ impl AeraApp {
             Icon::ChevronDown
         };
 
-        let header = div()
+        div()
             .id(("projects-pinned-header", panel_id.index()))
             .debug_selector(|| "projects-pinned-header".to_string())
             .group("projects-pinned-header")
@@ -2582,16 +3828,27 @@ impl AeraApp {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(aera_ui::rem_px(
+                                self.settings
+                                    .projects_font_size
+                                    .clamp(MIN_PROJECTS_FONT_SIZE, MAX_PROJECTS_FONT_SIZE),
+                            ))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.foreground.alpha(0.92))
                             .child("Pinned"),
                     )
                     .child(
                         div()
-                            .text_size(aera_ui::rem_px(10.0))
+                            .text_size(aera_ui::rem_px(
+                                (self
+                                    .settings
+                                    .projects_font_size
+                                    .clamp(MIN_PROJECTS_FONT_SIZE, MAX_PROJECTS_FONT_SIZE)
+                                    - 2.0)
+                                    .clamp(8.0, 18.0),
+                            ))
                             .text_color(theme.gutter_foreground)
-                            .child(pinned.len().to_string()),
+                            .child(pinned_count.to_string()),
                     ),
             )
             .child(
@@ -2611,57 +3868,18 @@ impl AeraApp {
                         11.0,
                         theme.gutter_foreground,
                     )),
-            );
-
-        let rows = (!collapsed).then(|| {
-            let mut items = Vec::with_capacity(pinned.len());
-            let row_base = panel_id.index() * 10_000;
-            for (ix, entry) in pinned.iter().enumerate() {
-                items.push(self.render_project_agent_row(
-                    row_base + ix,
-                    &entry.project_kind,
-                    &entry.item,
-                    Some(&entry.project_name),
-                    true,
-                    search_query_lower,
-                    active_agent_views,
-                    suppress_hover,
-                    cx,
-                ));
-            }
-            div().flex().flex_col().gap(px(1.5)).children(items)
-        });
-
-        div()
-            .id(("projects-pinned-section", panel_id.index()))
-            .debug_selector(|| "projects-pinned-section".to_string())
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(header)
-            .when_some(rows, gpui::ParentElement::child)
-            .when(has_projects_below, |section| {
-                section.child(
-                    div()
-                        .w_full()
-                        .h(px(1.0))
-                        .mt(px(4.0))
-                        .mb(px(2.0))
-                        .bg(theme.header_border.alpha(0.7)),
-                )
-            })
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_project_group(
+    fn render_project_header_row(
         &self,
         panel_id: PanelId,
         group_ix: usize,
         group: &ProjectTreeGroup,
         search_query_lower: Option<&str>,
-        active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
+        scroll_w: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme;
@@ -2671,16 +3889,46 @@ impl AeraApp {
         let kind_for_menu = Arc::clone(&group.kind);
         let kind_for_new = Arc::clone(&group.kind);
         let is_conversations = self.is_conversations_str(&group.key);
-        let folder_icon = if is_conversations {
-            Icon::Agent
-        } else if group.collapsed {
-            Icon::Folder
+        let folder_icon_style = self.settings.projects_folder_icon;
+        let folder_icon_on_right =
+            self.settings.projects_folder_icon_position == ProjectsAvatarPosition::Right;
+        let show_project_path = self.settings.projects_show_project_path;
+        let font_size = self
+            .settings
+            .projects_font_size
+            .clamp(MIN_PROJECTS_FONT_SIZE, MAX_PROJECTS_FONT_SIZE);
+        let sub_font_size = (font_size - 2.0).clamp(8.0, 18.0);
+        let badge_font_size = (font_size - 3.0).clamp(7.5, 16.0);
+        let single_line_h = (font_size + 2.0).max(12.0);
+        let folder_icon: Option<(Icon, f32)> = if is_conversations {
+            Some((Icon::Agent, 14.0))
         } else {
-            Icon::FolderOpen
+            match folder_icon_style {
+                ProjectsFolderIconStyle::Folder => {
+                    if group.collapsed {
+                        Some((Icon::Folder, 14.0))
+                    } else {
+                        Some((Icon::FolderOpen, 14.0))
+                    }
+                }
+                ProjectsFolderIconStyle::Chevron => {
+                    if group.collapsed {
+                        Some((Icon::ChevronRight, 12.0))
+                    } else {
+                        Some((Icon::ChevronDown, 12.0))
+                    }
+                }
+                ProjectsFolderIconStyle::Hidden => None,
+            }
+        };
+        let (left_folder_icon, right_folder_icon) = if folder_icon_on_right {
+            (None, folder_icon)
+        } else {
+            (folder_icon, None)
         };
         let folder_icon_color = theme.gutter_foreground;
         let remote_status_color = match group.kind.as_ref() {
-            ProjectNodeKind::Remote { host_id, .. } => Some(self.remote_host_status_color(host_id)),
+            ProjectNodeKind::Remote { host_id, .. } => self.remote_host_status_color(host_id),
             ProjectNodeKind::Local { .. } => None,
         };
         let remote_host_name = match group.kind.as_ref() {
@@ -2688,18 +3936,80 @@ impl AeraApp {
             ProjectNodeKind::Local { .. } => None,
         };
 
-        let project_row = div()
+        let drag_enabled = search_query_lower.is_none();
+        let accent = theme.accent;
+
+        div()
             .id(("project-tree-row", row_id_base))
             .debug_selector(move || format!("project-tree-row-{group_ix}"))
             .group("project-tree-row")
             .w_full()
-            .px(px(6.0))
-            .py(px(5.0))
+            .when(left_folder_icon.is_some(), |el| el.pl(px(0.0)).pr(px(6.0)))
+            .when(left_folder_icon.is_none(), |el| el.px(px(6.0)))
+            .py(px(if show_project_path { 5.0 } else { 4.0 }))
             .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(6.0))
+            .when(drag_enabled, |el| {
+                let ui_zoom = if self.settings.ui_zoom.is_finite() {
+                    self.settings.ui_zoom.clamp(0.5, 4.0)
+                } else {
+                    1.0
+                };
+                let row_pad_x = 6.0 * ui_zoom;
+                let row_width = if scroll_w.is_finite() && scroll_w > 0.0 {
+                    (scroll_w - row_pad_x * 2.0).max(120.0)
+                } else {
+                    240.0
+                };
+                let drag_key = SharedString::from(group.key.clone());
+                let drag_payload = DraggedProject {
+                    key: drag_key.clone(),
+                    name: group.name.clone(),
+                    subtitle: group.subtitle.clone(),
+                    show_subtitle: show_project_path,
+                    index: group_ix,
+                    row_width,
+                    icon: folder_icon,
+                    icon_on_right: folder_icon_on_right,
+                    font_size,
+                    sub_font_size,
+                    badge_font_size,
+                    single_line_h,
+                    remote_status_color,
+                    remote_host_name: remote_host_name.clone().map(SharedString::from),
+                };
+                let can_drop_key = drag_key.clone();
+                let drag_over_key = drag_key.clone();
+                let drop_target_key = drag_key;
+                el.on_drag(drag_payload, move |dragged, _, _, cx| {
+                    cx.new(|_| DraggedProjectPreview {
+                        project: dragged.clone(),
+                        theme,
+                    })
+                })
+                .can_drop(move |dragged, _, _| {
+                    dragged
+                        .downcast_ref::<DraggedProject>()
+                        .is_some_and(|d| d.key != can_drop_key)
+                })
+                .drag_over::<DraggedProject>(move |style, dragged, _, _| {
+                    if dragged.key == drag_over_key {
+                        style
+                    } else if dragged.index > group_ix {
+                        style.border_t_2().border_color(accent.alpha(0.85))
+                    } else {
+                        style.border_b_2().border_color(accent.alpha(0.85))
+                    }
+                })
+                .on_drop(cx.listener(
+                    move |this, dragged: &DraggedProject, _, cx| {
+                        this.reorder_project_in_tree(&dragged.key, &drop_target_key, cx);
+                    },
+                ))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_project_collapsed(&key_for_toggle, cx);
             }))
@@ -2722,32 +4032,35 @@ impl AeraApp {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .rounded(px(4.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .opacity(0.75)
-                            .when(!suppress_hover, |el| {
-                                el.group_hover("project-tree-row", |s| s.opacity(1.0))
-                            })
-                            .child(crate::icons::render_icon(
-                                folder_icon,
-                                14.0,
-                                folder_icon_color,
-                            )),
-                    )
+                    .gap_1p5()
+                    .when_some(left_folder_icon, |row, (icon, icon_size)| {
+                        row.child(
+                            div()
+                                .w(aera_ui::rem_px(22.0))
+                                .h(aera_ui::rem_px(18.0))
+                                .rounded(px(4.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.75)
+                                .when(!suppress_hover, |el| {
+                                    el.group_hover("project-tree-row", |s| s.opacity(1.0))
+                                })
+                                .child(crate::icons::render_icon(
+                                    icon,
+                                    icon_size,
+                                    folder_icon_color,
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .justify_center()
                             .child(
                                 div()
                                     .flex()
@@ -2755,7 +4068,10 @@ impl AeraApp {
                                     .gap(px(5.0))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(aera_ui::rem_px(font_size))
+                                            .when(!show_project_path, |el| {
+                                                el.line_height(aera_ui::rem_px(single_line_h))
+                                            })
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(if group.is_current {
                                                 theme.foreground
@@ -2785,7 +4101,7 @@ impl AeraApp {
                                                 .px(px(4.0))
                                                 .rounded(px(3.0))
                                                 .bg(theme.accent.alpha(0.14))
-                                                .text_size(aera_ui::rem_px(9.0))
+                                                .text_size(aera_ui::rem_px(badge_font_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.accent)
                                                 .flex_shrink_0()
@@ -2799,7 +4115,7 @@ impl AeraApp {
                                                         .px(px(4.0))
                                                         .rounded(px(3.0))
                                                         .bg(theme.accent.alpha(0.14))
-                                                        .text_size(aera_ui::rem_px(9.0))
+                                                        .text_size(aera_ui::rem_px(badge_font_size))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme.accent)
                                                         .flex_shrink_0()
@@ -2809,17 +4125,19 @@ impl AeraApp {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_size(aera_ui::rem_px(10.0))
-                                    .text_color(theme.gutter_foreground)
-                                    .overflow_hidden()
-                                    .text_overflow(gpui::TextOverflow::Truncate(
-                                        SharedString::new_static("…"),
-                                    ))
-                                    .whitespace_nowrap()
-                                    .child(group.subtitle.clone()),
-                            ),
+                            .when(show_project_path, |col| {
+                                col.child(
+                                    div()
+                                        .text_size(aera_ui::rem_px(sub_font_size))
+                                        .text_color(theme.gutter_foreground)
+                                        .overflow_hidden()
+                                        .text_overflow(gpui::TextOverflow::Truncate(
+                                            SharedString::new_static("…"),
+                                        ))
+                                        .whitespace_nowrap()
+                                        .child(group.subtitle.clone()),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -2853,79 +4171,139 @@ impl AeraApp {
                                 12.0,
                                 theme.gutter_foreground,
                             )),
-                    ),
-            );
-
-        let agents_list = (!group.collapsed).then(|| {
-            if group.agents.is_empty() {
-                div()
-                    .pl(px(28.0))
-                    .pr(px(8.0))
-                    .py(px(4.0))
-                    .text_size(aera_ui::rem_px(11.0))
-                    .text_color(theme.gutter_foreground.alpha(0.75))
-                    .child("No agent sessions yet")
-                    .into_any_element()
-            } else {
-                let shown_count = group.agents.len();
-                let mut agent_rows = Vec::with_capacity(shown_count);
-                for (a_ix, item) in group.agents.iter().enumerate() {
-                    agent_rows.push(self.render_project_agent_row(
-                        row_id_base * 1000 + a_ix,
-                        &group.kind,
-                        item,
-                        None,
-                        false,
-                        search_query_lower,
-                        active_agent_views,
-                        suppress_hover,
-                        cx,
-                    ));
-                }
-                let remaining = group.remaining_saved_count;
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.5))
-                    .children(agent_rows)
-                    .when(remaining > 0, |col| {
-                        let key_for_more = group.key.clone();
-                        let next_batch = remaining.min(SAVED_SESSIONS_PAGE_SIZE);
-                        let label = if remaining <= SAVED_SESSIONS_PAGE_SIZE {
-                            format!("Show {next_batch} more")
-                        } else {
-                            format!("Show {next_batch} more ({remaining} left)")
-                        };
-                        col.child(
+                    )
+                    .when_some(right_folder_icon, |row, (icon, icon_size)| {
+                        row.child(
                             div()
-                                .id(("project-show-more", row_id_base))
-                                .ml(px(20.0))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .text_size(aera_ui::rem_px(11.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.accent)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_more_saved_sessions(&key_for_more, shown_count, cx);
-                                }))
-                                .child(label),
+                                .justify_center()
+                                .opacity(0.75)
+                                .when(!suppress_hover, |el| {
+                                    el.group_hover("project-tree-row", |s| s.opacity(1.0))
+                                })
+                                .child(crate::icons::render_icon(
+                                    icon,
+                                    icon_size,
+                                    folder_icon_color,
+                                )),
                         )
-                    })
-                    .into_any_element()
-            }
-        });
+                    }),
+            )
+    }
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(project_row)
-            .when_some(agents_list, gpui::ParentElement::child)
+    fn render_project_footer_row(
+        &self,
+        panel_id: PanelId,
+        group_ix: usize,
+        group: &ProjectTreeGroup,
+        row_gap: f32,
+        suppress_hover: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let row_id_base = panel_id.index() * 10_000 + group_ix;
+        let shown_count = group.agents.len();
+        let remaining = group.remaining_saved_count;
+        let can_show_less = self
+            .projects_panel
+            .saved_limits
+            .get(&group.key)
+            .copied()
+            .is_some_and(|limit| limit > INITIAL_SAVED_SESSIONS_PER_PROJECT);
+        let font_size = self
+            .settings
+            .projects_font_size
+            .clamp(MIN_PROJECTS_FONT_SIZE, MAX_PROJECTS_FONT_SIZE);
+        let footer_font_size = (font_size - 1.5).clamp(8.5, 18.0);
+        let footer_ml = if self.settings.projects_folder_icon == ProjectsFolderIconStyle::Hidden {
+            6.0
+        } else {
+            20.0
+        };
+        let key_for_more = group.key.clone();
+        let key_for_less = group.key.clone();
+        div().w_full().pt(px(row_gap)).child(
+            div()
+                .ml(px(footer_ml))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .when(remaining > 0, |row| {
+                    row.child(
+                        div()
+                            .id(("project-show-more", row_id_base))
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor(if suppress_hover {
+                                CursorStyle::Arrow
+                            } else {
+                                CursorStyle::PointingHand
+                            })
+                            .text_size(aera_ui::rem_px(footer_font_size))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.gutter_foreground)
+                            .when(!suppress_hover, |el| {
+                                el.hover(move |s| {
+                                    s.bg(theme.button_hover_bg().alpha(0.55))
+                                        .text_color(theme.accent)
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.show_more_saved_sessions(&key_for_more, shown_count, cx);
+                            }))
+                            .child(crate::icons::render_icon(
+                                Icon::ChevronDown,
+                                11.0,
+                                theme.gutter_foreground,
+                            ))
+                            .child(format!("{remaining} left")),
+                    )
+                })
+                .when(can_show_less, |row| {
+                    row.child(
+                        div()
+                            .id(("project-show-less", row_id_base))
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor(if suppress_hover {
+                                CursorStyle::Arrow
+                            } else {
+                                CursorStyle::PointingHand
+                            })
+                            .text_size(aera_ui::rem_px(footer_font_size))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.gutter_foreground)
+                            .when(!suppress_hover, |el| {
+                                el.hover(move |s| {
+                                    s.bg(theme.button_hover_bg().alpha(0.55))
+                                        .text_color(theme.foreground)
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.collapse_saved_sessions(&key_for_less, cx);
+                            }))
+                            .child(crate::icons::render_icon(
+                                Icon::ChevronUp,
+                                11.0,
+                                theme.gutter_foreground,
+                            ))
+                            .child("Less"),
+                    )
+                }),
+        )
     }
 
     fn status_color(&self, status: ProjectAgentStatus) -> gpui::Rgba {
@@ -2937,22 +4315,103 @@ impl AeraApp {
                 self.theme.diff_modified_gutter
             }
             ProjectAgentStatus::Streaming => self.theme.accent,
-            ProjectAgentStatus::Live => self.theme.diff_added_gutter,
+            ProjectAgentStatus::FinishedUnread | ProjectAgentStatus::Live => {
+                self.theme.diff_added_gutter
+            }
             ProjectAgentStatus::Saved => self.theme.gutter_foreground.alpha(0.55),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_project_status_indicator(
         row_id: usize,
+        orb_identity: u64,
         in_pinned: bool,
         is_subagent: bool,
         status: ProjectAgentStatus,
         dot_color: gpui::Rgba,
+        indicator_size: f32,
+        indicator_style: ProjectsIndicatorStyle,
+        aura_style: AuraStyle,
+        aura_transition: AuraTransition,
+        aura_fps: AuraFps,
+        idle_indicator: ProjectsIdleIndicator,
+        chat_theme: &aera_agent_chat::ChatTheme,
         theme: &'static Theme,
     ) -> gpui::AnyElement {
-        let dot = ProjectStatusDotElement {
-            color: dot_color,
-            mode: StatusDotMode::from_status(status),
+        let use_aura_orb = indicator_style == ProjectsIndicatorStyle::Aura
+            && matches!(
+                status,
+                ProjectAgentStatus::Streaming
+                    | ProjectAgentStatus::NeedsApproval
+                    | ProjectAgentStatus::FinishedUnread
+                    | ProjectAgentStatus::Live
+            )
+            && !(status == ProjectAgentStatus::Live
+                && idle_indicator != ProjectsIdleIndicator::Hidden);
+        let indicator: gpui::AnyElement = if use_aura_orb {
+            let aura_active = status.has_aura();
+            let orb_key = (orb_identity & !(3_u64 << 62))
+                | (u64::from(in_pinned) << 62)
+                | (u64::from(is_subagent) << 63);
+            let show_unread_dot = status == ProjectAgentStatus::FinishedUnread;
+            let el = div()
+                .relative()
+                .w(px(indicator_size))
+                .h(px(indicator_size))
+                .flex_shrink_0()
+                .when(show_unread_dot, |el| {
+                    let ember_dia = (14.0 * chat_theme.zoom()).min(indicator_size);
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(render_agent_aura_ember(
+                                ember_dia,
+                                dot_color,
+                                chat_theme.is_dark,
+                            )),
+                    )
+                })
+                .child(render_agent_aura_orb_styled(
+                    orb_key,
+                    indicator_size,
+                    aura_active,
+                    aura_style,
+                    aura_transition,
+                    aura_fps,
+                    chat_theme,
+                ))
+                .into_any_element();
+            if status == ProjectAgentStatus::Live {
+                // Hidden idle state only stays mounted to let a disperse/fadeout finish cleanly;
+                // skip attaching a hover tooltip over an invisible settled slot.
+                return el;
+            }
+            el
+        } else {
+            let Some(mode) = StatusDotMode::from_status(status, indicator_style, idle_indicator)
+            else {
+                return div()
+                    .w(px(indicator_size))
+                    .h(px(indicator_size))
+                    .flex_shrink_0()
+                    .into_any_element();
+            };
+            let color = if mode == StatusDotMode::MutedDot {
+                theme.gutter_foreground.alpha(0.42)
+            } else {
+                dot_color
+            };
+            ProjectStatusDotElement {
+                color,
+                mode,
+                size: indicator_size,
+            }
+            .into_any_element()
         };
         if let Some(tip) = status.status_tooltip() {
             let dot_id = match (in_pinned, is_subagent) {
@@ -2964,11 +4423,108 @@ impl AeraApp {
             div()
                 .id(dot_id)
                 .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
                 .tooltip(move |_, cx| IconTooltip::new(SharedString::from(tip), theme, cx))
-                .child(dot)
+                .child(indicator)
                 .into_any_element()
         } else {
-            dot.into_any_element()
+            indicator
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_project_avatar_indicator(
+        &self,
+        row_id: usize,
+        in_pinned: bool,
+        target: &ProjectAgentTarget,
+        status: ProjectAgentStatus,
+        avatar_size: f32,
+        dot_color: gpui::Rgba,
+        dot_border: gpui::Rgba,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let store = self.agent_store.read(cx);
+        let chat_theme = store.theme();
+        let avatar = match target {
+            ProjectAgentTarget::Running(sid) => store
+                .sessions()
+                .iter()
+                .find(|s| s.id == *sid)
+                .and_then(|sess| sess.agent_avatar(cx)),
+            ProjectAgentTarget::RemoteLive(info) => store.agent_avatar(&info.agent_id),
+            ProjectAgentTarget::Saved(saved) => store.agent_avatar(&saved.agent_id),
+        };
+        let show_aura = status.has_aura();
+        let corner_color: Option<gpui::Rgba> = match status {
+            ProjectAgentStatus::Saved => None,
+            ProjectAgentStatus::Live => match self.settings.projects_idle_indicator {
+                ProjectsIdleIndicator::Hidden => None,
+                ProjectsIdleIndicator::MutedDot => Some(self.theme.gutter_foreground.alpha(0.55)),
+                ProjectsIdleIndicator::GreenDot => Some(self.theme.diff_added_gutter),
+            },
+            _ => Some(dot_color),
+        };
+        let is_saved = status == ProjectAgentStatus::Saved;
+        let corner_size = (avatar_size * 0.36).clamp(5.0, 13.0);
+        let corner_border = (avatar_size * 0.06).clamp(1.0, 1.5);
+        let avatar_el = div()
+            .relative()
+            .w(px(avatar_size))
+            .h(px(avatar_size))
+            .flex_shrink_0()
+            .when(show_aura, |d| {
+                let aura_prefix = if in_pinned {
+                    format!("proj-pin-aura-{row_id}")
+                } else {
+                    format!("proj-aura-{row_id}")
+                };
+                d.child(render_agent_aura(aura_prefix, avatar_size, chat_theme))
+            })
+            .child(
+                div()
+                    .w(px(avatar_size))
+                    .h(px(avatar_size))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .when(is_saved, |d| d.opacity(0.45))
+                    .child(render_agent_avatar(avatar, avatar_size, chat_theme)),
+            )
+            .when_some(corner_color, |d, color| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(-1.0))
+                        .bottom(px(-1.0))
+                        .w(px(corner_size))
+                        .h(px(corner_size))
+                        .rounded_full()
+                        .bg(color)
+                        .border(px(corner_border))
+                        .border_color(dot_border),
+                )
+            });
+
+        if let Some(tip) = status.status_tooltip() {
+            let theme = self.theme;
+            let dot_id = if in_pinned {
+                ("pinned-agent-avatar-status", row_id)
+            } else {
+                ("project-agent-avatar-status", row_id)
+            };
+            div()
+                .id(dot_id)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(move |_, cx| IconTooltip::new(SharedString::from(tip), theme, cx))
+                .child(avatar_el)
+                .into_any_element()
+        } else {
+            avatar_el.into_any_element()
         }
     }
 
@@ -2983,6 +4539,7 @@ impl AeraApp {
         search_query_lower: Option<&str>,
         active_agent_views: &[Option<(usize, Option<String>)>; 3],
         suppress_hover: bool,
+        now: i64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = self.theme;
@@ -2997,25 +4554,11 @@ impl AeraApp {
         let kind_for_menu = Arc::clone(project_kind);
         let is_renaming = self.is_project_session_renaming(&item.target, from_pinned_section);
         let has_subagents = !item.subagents.is_empty();
-        let search_matches_subagent = search_query_lower.is_some_and(|q| {
-            item.subagents.iter().any(|sub| {
-                contains_icase(&sub.title, q)
-                    || sub
-                        .model_label
-                        .as_deref()
-                        .is_some_and(|m| contains_icase(m, q))
-                    || sub
-                        .description
-                        .as_deref()
-                        .is_some_and(|d| contains_icase(d, q))
-            })
-        });
-        let is_subagents_expanded = has_subagents
-            && (search_matches_subagent
-                || self
-                    .projects_panel
-                    .expanded_subagent_parents
-                    .contains(item.pin_key.as_ref()));
+        let is_subagents_expanded = item_subagents_expanded(
+            item,
+            &self.projects_panel.expanded_subagent_parents,
+            search_query_lower,
+        );
         let is_active_in_agent_panel = match item.target {
             ProjectAgentTarget::Running(sid) => active_agent_views
                 .iter()
@@ -3028,26 +4571,135 @@ impl AeraApp {
             ("project-agent-row", row_id)
         };
         let pinned_project_label = pinned_project_name.cloned();
-        let expand_key_for_toggle = item.pin_key.to_string();
 
-        let left_indicator: gpui::AnyElement = if item.status.is_live() {
-            Self::render_project_status_indicator(
-                row_id,
-                from_pinned_section,
-                false,
-                item.status,
-                dot_color,
-                theme,
-            )
+        let indicator_style = self.settings.projects_indicator_style;
+        let idle_indicator = self.settings.projects_idle_indicator;
+        let indicator_on_right =
+            self.settings.projects_avatar_position == ProjectsAvatarPosition::Right;
+        let row_lines = self.settings.projects_row_lines;
+        let show_status_text = self.settings.projects_show_status_text;
+        let show_time = self.settings.projects_show_time;
+        let turn_diff = self
+            .settings
+            .projects_show_turn_diff
+            .then(|| {
+                if let ProjectAgentTarget::Running(sid) = item.target {
+                    self.agent_store
+                        .read(cx)
+                        .get(sid)
+                        .and_then(|sess| sess.last_turn_diff_labels(cx))
+                } else {
+                    None
+                }
+            })
+            .flatten();
+        let zoom = if self.settings.ui_zoom.is_finite() {
+            self.settings.ui_zoom.clamp(0.5, 4.0)
         } else {
+            1.0
+        };
+        let indicator_size = (self
+            .settings
+            .projects_avatar_size
+            .clamp(MIN_PROJECTS_AVATAR_SIZE, MAX_PROJECTS_AVATAR_SIZE)
+            * zoom)
+            .round();
+        let row_py = self
+            .settings
+            .projects_row_padding
+            .clamp(MIN_PROJECTS_ROW_PADDING, MAX_PROJECTS_ROW_PADDING);
+        let font_size = self
+            .settings
+            .projects_font_size
+            .clamp(MIN_PROJECTS_FONT_SIZE, MAX_PROJECTS_FONT_SIZE);
+        let sub_font_size = (font_size - 2.0).clamp(8.0, 18.0);
+        let badge_font_size = (font_size - 3.0).clamp(7.5, 16.0);
+        let single_line_h = (font_size + 2.0).max(12.0);
+        let dot_border = if is_active_in_agent_panel {
+            theme.row_selected_bg()
+        } else {
+            theme.panel_bg()
+        };
+        let slot_h = (single_line_h * zoom).round();
+        let slot_w = if !indicator_on_right && indicator_style != ProjectsIndicatorStyle::Avatar {
+            (22.0 * zoom).round()
+        } else {
+            indicator_size
+        };
+        let indicator_el: gpui::AnyElement = if item.status == ProjectAgentStatus::Saved
+            && indicator_style != ProjectsIndicatorStyle::Avatar
+        {
             div()
-                .w(px(STATUS_INDICATOR_SIZE))
-                .h(px(STATUS_INDICATOR_SIZE))
+                .w(px(slot_w))
+                .h(px(slot_h))
                 .flex_shrink_0()
                 .into_any_element()
+        } else {
+            let inner = if indicator_style == ProjectsIndicatorStyle::Avatar {
+                self.render_project_avatar_indicator(
+                    row_id,
+                    from_pinned_section,
+                    &item.target,
+                    item.status,
+                    indicator_size,
+                    dot_color,
+                    dot_border,
+                    cx,
+                )
+            } else {
+                let chat_theme = self.agent_store.read(cx).theme();
+                let orb_identity = {
+                    use std::hash::{Hash as _, Hasher as _};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    item.dedup_key.hash(&mut h);
+                    h.finish()
+                };
+                Self::render_project_status_indicator(
+                    row_id,
+                    orb_identity,
+                    from_pinned_section,
+                    false,
+                    item.status,
+                    dot_color,
+                    indicator_size,
+                    indicator_style,
+                    self.settings.projects_aura_style,
+                    self.settings.projects_aura_transition,
+                    self.settings.projects_aura_fps,
+                    idle_indicator,
+                    chat_theme,
+                    theme,
+                )
+            };
+            // Keep the row height fixed to text line height so larger indicators never stretch cells.
+            div()
+                .relative()
+                .w(px(slot_w))
+                .h(px(slot_h))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .absolute()
+                        .w(px(indicator_size))
+                        .h(px(indicator_size))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(inner),
+                )
+                .into_any_element()
+        };
+        let (left_indicator, right_avatar) = if indicator_on_right {
+            (None, Some(indicator_el))
+        } else {
+            (Some(indicator_el), None)
         };
 
         let right_subagent_chevron = has_subagents.then(|| {
+            let expand_key_for_toggle = item.pin_key.to_string();
             let chevron_icon = if is_subagents_expanded {
                 Icon::ChevronDown
             } else {
@@ -3069,8 +4721,14 @@ impl AeraApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor(CursorStyle::PointingHand)
-                .hover(move |s| s.bg(theme.button_hover_bg().alpha(0.75)))
+                .cursor(if suppress_hover {
+                    CursorStyle::Arrow
+                } else {
+                    CursorStyle::PointingHand
+                })
+                .when(!suppress_hover, |el| {
+                    el.hover(move |s| s.bg(theme.button_hover_bg().alpha(0.75)))
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -3083,6 +4741,18 @@ impl AeraApp {
                 ))
         });
 
+        let running_hover_id = match item.target {
+            ProjectAgentTarget::Running(sid) => Some(sid),
+            _ => None,
+        };
+        let is_row_hovered = !suppress_hover
+            && !is_renaming
+            && running_hover_id.is_some()
+            && self.projects_panel.hovered_agent_row == Some((from_pinned_section, row_id));
+        let show_hover_action = is_row_hovered
+            && running_hover_id.is_some()
+            && item.status == ProjectAgentStatus::Streaming;
+
         let parent_row = div()
             .id(row_id_pair)
             .debug_selector(move || {
@@ -3092,10 +4762,11 @@ impl AeraApp {
                     format!("project-agent-row-{row_id}")
                 }
             })
+            .relative()
             .w_full()
-            .pl(px(8.0))
+            .pl(px(if indicator_on_right { 6.0 } else { 0.0 }))
             .pr(px(if has_subagents { 4.0 } else { 6.0 }))
-            .py(px(4.5))
+            .py(px(row_py))
             .rounded(px(6.0))
             .bg(if is_active_in_agent_panel {
                 theme.row_selected_bg()
@@ -3105,10 +4776,27 @@ impl AeraApp {
             .when(!suppress_hover && !is_active_in_agent_panel, |el| {
                 el.hover(move |s| s.bg(theme.button_hover_bg().alpha(0.55)))
             })
+            .when(
+                running_hover_id.is_some() && item.status == ProjectAgentStatus::Streaming,
+                |el| {
+                    el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let key = (from_pinned_section, row_id);
+                        if *hovered {
+                            if this.projects_panel.hovered_agent_row != Some(key) {
+                                this.projects_panel.hovered_agent_row = Some(key);
+                                cx.notify();
+                            }
+                        } else if this.projects_panel.hovered_agent_row == Some(key) {
+                            this.projects_panel.hovered_agent_row = None;
+                            cx.notify();
+                        }
+                    }))
+                },
+            )
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(4.0))
+            .gap_1p5()
             .on_click(cx.listener(move |this, _, window, cx| {
                 if is_renaming {
                     this.commit_project_session_rename(cx);
@@ -3133,14 +4821,27 @@ impl AeraApp {
                     );
                 }),
             )
-            .child(div().mr(px(2.0)).flex_shrink_0().child(left_indicator))
+            .when_some(left_indicator, |row, ind| {
+                row.child(
+                    div()
+                        .when(indicator_style == ProjectsIndicatorStyle::Avatar, |d| {
+                            d.mr(px(4.0))
+                        })
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ind),
+                )
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(1.0))
+                    .justify_center()
+                    .when(row_lines != ProjectsRowLines::One, |col| col.gap(px(1.0)))
                     .child(if is_renaming {
                         let rename_id = if from_pinned_section {
                             ("pinned-session-rename", row_id)
@@ -3163,7 +4864,7 @@ impl AeraApp {
                             .bg(theme.row_alt_bg())
                             .border_1()
                             .border_color(theme.accent.alpha(0.65))
-                            .text_xs()
+                            .text_size(aera_ui::rem_px(font_size))
                             .text_color(theme.foreground)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -3178,16 +4879,19 @@ impl AeraApp {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_xs()
+                            .text_size(aera_ui::rem_px(font_size))
+                            .when(row_lines == ProjectsRowLines::One, |el| {
+                                el.line_height(aera_ui::rem_px(single_line_h))
+                            })
                             .font_weight(if item.status.is_live() {
                                 gpui::FontWeight::MEDIUM
                             } else {
                                 gpui::FontWeight::NORMAL
                             })
-                            .text_color(if item.status.is_live() {
-                                theme.foreground
+                            .text_color(if item.status == ProjectAgentStatus::Saved {
+                                theme.foreground.alpha(0.45)
                             } else {
-                                theme.foreground.alpha(0.84)
+                                theme.foreground
                             })
                             .overflow_hidden()
                             .text_overflow(gpui::TextOverflow::Truncate(SharedString::new_static(
@@ -3197,44 +4901,43 @@ impl AeraApp {
                             .child(item.title.clone())
                             .into_any_element()
                     })
-                    .child(if let Some(role_name) = item.role_name.clone() {
-                        let agent_part = if let Some(prof) = item.profile.as_deref() {
-                            format!("{} ({prof})", item.agent_name)
-                        } else {
-                            item.agent_name.to_string()
-                        };
-                        let rel = if item.last_turn_at > 0 {
-                            Some(format_relative_time_at(
-                                item.last_turn_at,
-                                now_unix_seconds(),
-                            ))
-                        } else {
-                            None
-                        };
-                        let where_when = match (item.worktree_branch.as_deref(), rel) {
-                            (Some(branch), Some(r)) => Some(format!("{branch} · {r}")),
-                            (Some(branch), None) => Some(branch.to_string()),
-                            (None, Some(r)) => Some(r.into_owned()),
-                            (None, None) => None,
-                        };
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .when_some(pinned_project_label, |row, proj_name| {
-                                        row.child(
+                    .when_some(
+                        match row_lines {
+                            ProjectsRowLines::One => None,
+                            ProjectsRowLines::Two => {
+                                let has_special_status = show_status_text
+                                    && !matches!(
+                                        item.status,
+                                        ProjectAgentStatus::Live | ProjectAgentStatus::Saved
+                                    );
+                                let line_text = if has_special_status {
+                                    item.subtitle.clone()
+                                } else if let Some(role_name) = item.role_name.as_deref() {
+                                    let rel = (show_time && item.last_turn_at > 0)
+                                        .then(|| format_relative_time_at(item.last_turn_at, now));
+                                    let mut s = item.subtitle_prefix.to_string();
+                                    s.push_str(" · ");
+                                    s.push_str(role_name);
+                                    if let Some(r) = rel {
+                                        s.push_str(" · ");
+                                        s.push_str(r.as_ref());
+                                    }
+                                    SharedString::from(s)
+                                } else {
+                                    item.subtitle.clone()
+                                };
+                                Some(if let Some(proj_name) = pinned_project_label {
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
                                             div()
                                                 .flex_shrink_0()
                                                 .max_w(px(110.0))
-                                                .text_size(aera_ui::rem_px(10.0))
+                                                .text_size(aera_ui::rem_px(sub_font_size))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.foreground.alpha(0.72))
                                                 .overflow_hidden()
@@ -3247,105 +4950,338 @@ impl AeraApp {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(aera_ui::rem_px(10.0))
+                                                .text_size(aera_ui::rem_px(sub_font_size))
                                                 .text_color(theme.gutter_foreground)
                                                 .child("·"),
                                         )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(aera_ui::rem_px(10.0))
-                                            .text_color(theme.gutter_foreground)
-                                            .child(agent_part),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(aera_ui::rem_px(10.0))
-                                            .text_color(theme.gutter_foreground)
-                                            .child("·"),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(aera_ui::rem_px(10.0))
-                                            .text_color(theme.gutter_foreground)
-                                            .overflow_hidden()
-                                            .text_overflow(gpui::TextOverflow::Truncate(
-                                                SharedString::new_static("…"),
-                                            ))
-                                            .whitespace_nowrap()
-                                            .child(role_name),
-                                    ),
-                            )
-                            .when_some(where_when, |col, line| {
-                                col.child(
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(aera_ui::rem_px(sub_font_size))
+                                                .text_color(theme.gutter_foreground)
+                                                .overflow_hidden()
+                                                .text_overflow(gpui::TextOverflow::Truncate(
+                                                    SharedString::new_static("…"),
+                                                ))
+                                                .whitespace_nowrap()
+                                                .child(line_text),
+                                        )
+                                        .into_any_element()
+                                } else {
                                     div()
-                                        .text_size(aera_ui::rem_px(10.0))
+                                        .text_size(aera_ui::rem_px(sub_font_size))
                                         .text_color(theme.gutter_foreground)
                                         .overflow_hidden()
                                         .text_overflow(gpui::TextOverflow::Truncate(
                                             SharedString::new_static("…"),
                                         ))
                                         .whitespace_nowrap()
-                                        .child(line),
+                                        .child(line_text)
+                                        .into_any_element()
+                                })
+                            }
+                            ProjectsRowLines::Three => {
+                                let agent_part = if let Some(prof) = item.profile.as_deref() {
+                                    format!("{} ({prof})", item.agent_name)
+                                } else {
+                                    item.agent_name.to_string()
+                                };
+                                let has_special_status = show_status_text
+                                    && !matches!(
+                                        item.status,
+                                        ProjectAgentStatus::Live | ProjectAgentStatus::Saved
+                                    );
+                                let where_when = if has_special_status {
+                                    match (
+                                        item.worktree_branch.as_deref(),
+                                        item.subtitle.is_empty(),
+                                    ) {
+                                        (Some(branch), true) => Some(branch.to_string()),
+                                        (Some(branch), false) => {
+                                            Some(format!("{branch} · {}", item.subtitle))
+                                        }
+                                        (None, true) => None,
+                                        (None, false) => Some(item.subtitle.to_string()),
+                                    }
+                                } else {
+                                    let rel = (show_time && item.last_turn_at > 0)
+                                        .then(|| format_relative_time_at(item.last_turn_at, now));
+                                    match (item.worktree_branch.as_deref(), rel) {
+                                        (Some(branch), Some(r)) => Some(format!("{branch} · {r}")),
+                                        (Some(branch), None) => Some(branch.to_string()),
+                                        (None, Some(r)) => Some(r.into_owned()),
+                                        (None, None) => None,
+                                    }
+                                };
+                                let role_name = item.role_name.clone();
+                                Some(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .when_some(
+                                                    pinned_project_label,
+                                                    |row, proj_name| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .max_w(px(110.0))
+                                                                .text_size(aera_ui::rem_px(
+                                                                    sub_font_size,
+                                                                ))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(
+                                                                    theme.foreground.alpha(0.72),
+                                                                )
+                                                                .overflow_hidden()
+                                                                .text_overflow(
+                                                                    gpui::TextOverflow::Truncate(
+                                                                        SharedString::new_static(
+                                                                            "…",
+                                                                        ),
+                                                                    ),
+                                                                )
+                                                                .whitespace_nowrap()
+                                                                .child(proj_name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(aera_ui::rem_px(
+                                                                    sub_font_size,
+                                                                ))
+                                                                .text_color(theme.gutter_foreground)
+                                                                .child("·"),
+                                                        )
+                                                    },
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(aera_ui::rem_px(sub_font_size))
+                                                        .text_color(theme.gutter_foreground)
+                                                        .child(agent_part),
+                                                )
+                                                .when_some(role_name, |row, role| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(aera_ui::rem_px(
+                                                                sub_font_size,
+                                                            ))
+                                                            .text_color(theme.gutter_foreground)
+                                                            .child("·"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .text_size(aera_ui::rem_px(
+                                                                sub_font_size,
+                                                            ))
+                                                            .text_color(theme.gutter_foreground)
+                                                            .overflow_hidden()
+                                                            .text_overflow(
+                                                                gpui::TextOverflow::Truncate(
+                                                                    SharedString::new_static("…"),
+                                                                ),
+                                                            )
+                                                            .whitespace_nowrap()
+                                                            .child(role),
+                                                    )
+                                                }),
+                                        )
+                                        .when_some(where_when, |col, line| {
+                                            col.child(
+                                                div()
+                                                    .text_size(aera_ui::rem_px(sub_font_size))
+                                                    .text_color(theme.gutter_foreground)
+                                                    .overflow_hidden()
+                                                    .text_overflow(gpui::TextOverflow::Truncate(
+                                                        SharedString::new_static("…"),
+                                                    ))
+                                                    .whitespace_nowrap()
+                                                    .child(line),
+                                            )
+                                        })
+                                        .into_any_element(),
                                 )
-                            })
-                            .into_any_element()
-                    } else if let Some(proj_name) = pinned_project_label {
+                            }
+                        },
+                        gpui::ParentElement::child,
+                    ),
+            )
+            .when_some(
+                show_hover_action.then_some(running_hover_id).flatten(),
+                |row, sid| {
+                    let id_prefix = if from_pinned_section {
+                        "pinned-agent-row-stop"
+                    } else {
+                        "project-agent-row-stop"
+                    };
+                    let btn_h = single_line_h.min(18.0);
+                    let stop_size = (btn_h * 0.62).clamp(7.0, 10.0);
+                    let stop_radius = (stop_size * 0.2).clamp(1.5, 2.0);
+                    let btn_w = (stop_size + 10.0).clamp(16.0, 22.0);
+                    row.child(
                         div()
-                            .w_full()
-                            .min_w_0()
+                            .id((id_prefix, row_id))
+                            .w(px(btn_w))
+                            .h(px(btn_h))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .opacity(0.85)
+                            .hover(|s| s.opacity(1.0))
+                            .tooltip(move |_, cx| {
+                                IconTooltip::new(SharedString::from("Stop turn"), theme, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(chat) =
+                                    this.agent_store.read(cx).get(sid).map(|s| s.chat.clone())
+                                {
+                                    chat.update(cx, |cv, cx| {
+                                        cv.cancel_turn(cx);
+                                    });
+                                }
+                            }))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .max_w(px(110.0))
-                                    .text_size(aera_ui::rem_px(10.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.foreground.alpha(0.72))
-                                    .overflow_hidden()
-                                    .text_overflow(gpui::TextOverflow::Truncate(
-                                        SharedString::new_static("…"),
+                                    .w(px(stop_size))
+                                    .h(px(stop_size))
+                                    .rounded(px(stop_radius))
+                                    .bg(theme.diff_deleted_gutter),
+                            ),
+                    )
+                },
+            )
+            .when_some(turn_diff, |row, (added_label, deleted_label)| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .text_size(aera_ui::rem_px(sub_font_size))
+                        .line_height(aera_ui::rem_px(single_line_h))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .when_some(added_label, |d, label| {
+                            d.child(div().text_color(theme.diff_added_gutter).child(label))
+                        })
+                        .when_some(deleted_label, |d, label| {
+                            d.child(div().text_color(theme.diff_deleted_gutter).child(label))
+                        }),
+                )
+            })
+            .when_some(
+                (row_lines == ProjectsRowLines::One
+                    && status_label.is_none()
+                    && (show_status_text || show_time)
+                    && !show_hover_action)
+                    .then(|| {
+                        let time_color = theme.gutter_foreground.alpha(0.8);
+                        if !show_status_text {
+                            let since = if item.status == ProjectAgentStatus::Streaming {
+                                item.streaming_started_at
+                                    .filter(|&t| t > 0)
+                                    .unwrap_or(item.last_turn_at)
+                            } else {
+                                item.last_turn_at
+                            };
+                            return (since > 0).then(|| {
+                                (
+                                    None,
+                                    Some(format_elapsed_shared(since, now)),
+                                    time_color,
+                                    time_color,
+                                )
+                            });
+                        }
+                        let show_label = self.settings.projects_show_working_label;
+                        match item.status {
+                            ProjectAgentStatus::Streaming
+                            | ProjectAgentStatus::FinishedUnread
+                            | ProjectAgentStatus::Error => {
+                                let since = if item.status == ProjectAgentStatus::Streaming {
+                                    item.streaming_started_at
+                                        .filter(|&t| t > 0)
+                                        .unwrap_or(item.last_turn_at)
+                                } else {
+                                    item.last_turn_at
+                                };
+                                let state = show_label
+                                    .then(|| static_state_label(item.status))
+                                    .flatten();
+                                let time = (show_time && since > 0)
+                                    .then(|| format_elapsed_shared(since, now));
+                                if state.is_none() && time.is_none() {
+                                    return None;
+                                }
+                                let color = if show_label {
+                                    dot_color.alpha(0.92)
+                                } else {
+                                    time_color
+                                };
+                                Some((state, time, color, time_color))
+                            }
+                            ProjectAgentStatus::Connecting
+                            | ProjectAgentStatus::Reconnecting(_) => {
+                                let state = static_state_label(item.status)?;
+                                Some((Some(state), None, theme.gutter_foreground, time_color))
+                            }
+                            ProjectAgentStatus::NeedsApproval
+                            | ProjectAgentStatus::Live
+                            | ProjectAgentStatus::Saved => {
+                                if show_time && item.last_turn_at > 0 {
+                                    Some((
+                                        None,
+                                        Some(format_elapsed_shared(item.last_turn_at, now)),
+                                        time_color,
+                                        time_color,
                                     ))
-                                    .whitespace_nowrap()
-                                    .child(proj_name),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(aera_ui::rem_px(10.0))
-                                    .text_color(theme.gutter_foreground)
-                                    .child("·"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(aera_ui::rem_px(10.0))
-                                    .text_color(theme.gutter_foreground)
-                                    .overflow_hidden()
-                                    .text_overflow(gpui::TextOverflow::Truncate(
-                                        SharedString::new_static("…"),
-                                    ))
-                                    .whitespace_nowrap()
-                                    .child(item.subtitle.clone()),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_size(aera_ui::rem_px(10.0))
-                            .text_color(theme.gutter_foreground)
-                            .overflow_hidden()
-                            .text_overflow(gpui::TextOverflow::Truncate(SharedString::new_static(
-                                "…",
-                            )))
-                            .whitespace_nowrap()
-                            .child(item.subtitle.clone())
-                            .into_any_element()
-                    }),
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    })
+                    .flatten(),
+                |row, (state_part, time_part, color, time_color)| {
+                    let el = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .text_size(aera_ui::rem_px(sub_font_size))
+                        .line_height(aera_ui::rem_px(single_line_h))
+                        .whitespace_nowrap();
+                    let el = match (state_part, time_part) {
+                        (Some(state), Some(time)) => el
+                            .child(div().text_color(color).child(state))
+                            .child(div().text_color(time_color).child(" · "))
+                            .child(div().text_color(time_color).child(time)),
+                        (Some(state), None) => el.child(div().text_color(color).child(state)),
+                        (None, Some(time)) => el.child(div().text_color(time_color).child(time)),
+                        (None, None) => el,
+                    };
+                    row.child(el)
+                },
             )
             .when_some(status_label, |row, label| {
                 row.child(
@@ -3357,8 +5293,8 @@ impl AeraApp {
                         .bg(dot_color.alpha(0.14))
                         .border_1()
                         .border_color(dot_color.alpha(0.32))
-                        .text_size(aera_ui::rem_px(10.0))
-                        .line_height(aera_ui::rem_px(12.0))
+                        .text_size(aera_ui::rem_px(sub_font_size))
+                        .line_height(aera_ui::rem_px((sub_font_size + 2.0).max(11.0)))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(dot_color)
                         .child(label),
@@ -3376,7 +5312,7 @@ impl AeraApp {
                             .py(px(1.0))
                             .rounded(px(4.0))
                             .bg(theme.gutter_foreground.alpha(0.12))
-                            .text_size(aera_ui::rem_px(9.0))
+                            .text_size(aera_ui::rem_px(badge_font_size))
                             .text_color(theme.gutter_foreground)
                             .child(
                                 item.host_label
@@ -3386,308 +5322,349 @@ impl AeraApp {
                     )
                 },
             )
+            .when_some(right_avatar, |row, ind| {
+                row.child(
+                    div()
+                        .ml(px(4.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ind),
+                )
+            })
             .when_some(right_subagent_chevron, gpui::ParentElement::child);
 
-        if !is_subagents_expanded {
-            return div().w_full().child(parent_row);
-        }
+        div().w_full().child(parent_row)
+    }
 
-        let mut child_rows = Vec::with_capacity(item.subagents.len());
+    #[allow(clippy::too_many_arguments)]
+    fn render_project_subagent_row(
+        &self,
+        row_id: usize,
+        sub_ix: usize,
+        project_kind: &Arc<ProjectNodeKind>,
+        item: &ProjectAgentItem,
+        sub: &SubagentSummary,
+        from_pinned_section: bool,
+        active_agent_views: &[Option<(usize, Option<String>)>; 3],
+        suppress_hover: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let zoom = if self.settings.ui_zoom.is_finite() {
+            self.settings.ui_zoom.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let font_size = self
+            .settings
+            .projects_font_size
+            .clamp(MIN_PROJECTS_FONT_SIZE, MAX_PROJECTS_FONT_SIZE);
+        let sub_font_size = (font_size - 2.0).clamp(8.0, 18.0);
+        let indicator_style = self.settings.projects_indicator_style;
+        let idle_indicator = self.settings.projects_idle_indicator;
         let running_root_id = match item.target {
             ProjectAgentTarget::Running(sid) => Some(sid),
             _ => None,
         };
-        for (sub_ix, sub) in item.subagents.iter().enumerate() {
-            let sub_row_id = {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                from_pinned_section.hash(&mut h);
-                row_id.hash(&mut h);
-                sub_ix.hash(&mut h);
-                sub.session_id.hash(&mut h);
-                usize::try_from(h.finish())
-                    .unwrap_or(row_id.wrapping_mul(1009).wrapping_add(sub_ix))
-            };
-            let is_sub_selected = running_root_id.is_some_and(|root_sid| {
-                active_agent_views.iter().any(|slot| {
-                    matches!(slot, Some((s, Some(active_sub))) if *s == root_sid && active_sub == &sub.session_id)
-                })
-            });
-            let sub_status: Option<(ProjectAgentStatus, gpui::Rgba)> =
-                if sub.has_pending_approval || sub.state.is_requires_action() {
-                    Some((
-                        ProjectAgentStatus::NeedsApproval,
-                        self.status_color(ProjectAgentStatus::NeedsApproval),
-                    ))
-                } else if sub.state.is_running() {
-                    Some((
-                        ProjectAgentStatus::Streaming,
-                        self.status_color(ProjectAgentStatus::Streaming),
-                    ))
-                } else if sub.state.is_error() {
-                    Some((ProjectAgentStatus::Error, theme.diff_deleted_gutter))
-                } else {
-                    None
-                };
-            let kind_open = Arc::clone(project_kind);
-            let target_open = item.target.clone();
-            let sub_sid_open = sub.session_id.clone();
-            let sub_sid_stop = sub.session_id.clone();
-            let can_stop = running_root_id.is_some() && sub.can_cancel && sub.state.is_active();
-            let group_name = if from_pinned_section {
-                SharedString::from(format!("pinned-subagent-tree-row-{sub_row_id}"))
-            } else {
-                SharedString::from(format!("project-subagent-tree-row-{sub_row_id}"))
-            };
-            let indent_px = 8.0 + f32::from(u16::try_from(sub.depth.min(8)).unwrap_or(8)) * 12.0;
-
-            let sub_model = sub
-                .model_label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let sub_desc = sub
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let sub_subtitle: Option<String> = match (sub_model, sub_desc) {
-                (Some(model), Some(desc)) => Some(format!("{model} · {desc}")),
-                (Some(model), None) => Some(model.to_string()),
-                (None, Some(desc)) => Some(desc.to_string()),
-                (None, None) => None,
-            };
-            let tooltip_sub = sub.clone();
-
-            let row_el = div()
-                .id((
-                    if from_pinned_section {
-                        "pinned-subagent-row"
-                    } else {
-                        "project-subagent-row"
-                    },
-                    sub_row_id,
+        let sub_row_id = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            from_pinned_section.hash(&mut h);
+            row_id.hash(&mut h);
+            sub_ix.hash(&mut h);
+            sub.session_id.hash(&mut h);
+            usize::try_from(h.finish()).unwrap_or(row_id.wrapping_mul(1009).wrapping_add(sub_ix))
+        };
+        let is_sub_selected = running_root_id.is_some_and(|root_sid| {
+            active_agent_views.iter().any(|slot| {
+                matches!(slot, Some((s, Some(active_sub))) if *s == root_sid && active_sub == &sub.session_id)
+            })
+        });
+        let sub_status: Option<(ProjectAgentStatus, gpui::Rgba)> =
+            if sub.has_pending_approval || sub.state.is_requires_action() {
+                Some((
+                    ProjectAgentStatus::NeedsApproval,
+                    self.status_color(ProjectAgentStatus::NeedsApproval),
                 ))
-                .group(group_name.clone())
-                .w_full()
-                .pl(px(indent_px))
-                .pr(px(6.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(if is_sub_selected {
-                    theme.row_selected_bg()
+            } else if sub.state.is_running() {
+                Some((
+                    ProjectAgentStatus::Streaming,
+                    self.status_color(ProjectAgentStatus::Streaming),
+                ))
+            } else if sub.state.is_error() {
+                Some((ProjectAgentStatus::Error, theme.diff_deleted_gutter))
+            } else {
+                None
+            };
+        let kind_open = Arc::clone(project_kind);
+        let target_open = item.target.clone();
+        let sub_sid_open = sub.session_id.clone();
+        let sub_sid_stop = sub.session_id.clone();
+        let can_stop = running_root_id.is_some() && sub.can_cancel && sub.state.is_active();
+        let group_name = if from_pinned_section {
+            SharedString::from(format!("pinned-subagent-tree-row-{sub_row_id}"))
+        } else {
+            SharedString::from(format!("project-subagent-tree-row-{sub_row_id}"))
+        };
+        let indent_px = 8.0 + f32::from(u16::try_from(sub.depth.min(8)).unwrap_or(8)) * 12.0;
+
+        let sub_model = sub
+            .model_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sub_desc = sub
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sub_subtitle: Option<String> = match (sub_model, sub_desc) {
+            (Some(model), Some(desc)) => Some(format!("{model} · {desc}")),
+            (Some(model), None) => Some(model.to_string()),
+            (None, Some(desc)) => Some(desc.to_string()),
+            (None, None) => None,
+        };
+        let tooltip_sub = sub.clone();
+
+        let row_el = div()
+            .id((
+                if from_pinned_section {
+                    "pinned-subagent-row"
                 } else {
-                    gpui::transparent_black().into()
-                })
-                .when(!suppress_hover && !is_sub_selected, |el| {
-                    el.hover(move |s| s.bg(theme.button_hover_bg().alpha(0.55)))
-                })
-                .cursor(CursorStyle::PointingHand)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .tooltip(move |_, cx| {
-                    let mut parts = vec![tooltip_sub.title.as_str()];
-                    if let Some(model) = tooltip_sub
-                        .model_label
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        parts.push(model);
-                    }
-                    if let Some(desc) = tooltip_sub
-                        .description
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        parts.push(desc);
-                    }
-                    let err_owned;
-                    if let Some(err) = tooltip_sub.state.error_message() {
-                        err_owned = format!("Error: {err}");
-                        parts.push(&err_owned);
-                    } else if tooltip_sub.state != SubagentWorkState::Unconfirmed {
-                        parts.push(tooltip_sub.state.short_label());
-                    }
-                    if let Some(ref cwd) = tooltip_sub.cwd {
-                        parts.push(cwd.as_str());
-                    }
-                    IconTooltip::new(SharedString::from(parts.join(" · ")), theme, cx)
-                })
-                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                    this.open_project_subagent_session(
-                        &kind_open,
-                        target_open.clone(),
-                        sub_sid_open.clone(),
-                        ev.modifiers().shift,
-                        window,
-                        cx,
-                    );
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            svg()
-                                .data(SUBAGENT_ROBOT_SVG)
-                                .size(px(13.0))
-                                .flex_shrink_0()
-                                .text_color(if is_sub_selected {
-                                    theme.foreground.alpha(0.9)
-                                } else {
-                                    theme.gutter_foreground.alpha(0.85)
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
+                    "project-subagent-row"
+                },
+                sub_row_id,
+            ))
+            .group(group_name.clone())
+            .w_full()
+            .pl(px(indent_px))
+            .pr(px(6.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(if is_sub_selected {
+                theme.row_selected_bg()
+            } else {
+                gpui::transparent_black().into()
+            })
+            .when(!suppress_hover && !is_sub_selected, |el| {
+                el.hover(move |s| s.bg(theme.button_hover_bg().alpha(0.55)))
+            })
+            .cursor(if suppress_hover {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::PointingHand
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .tooltip(move |_, cx| {
+                let mut parts = vec![tooltip_sub.title.as_str()];
+                if let Some(model) = tooltip_sub
+                    .model_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(model);
+                }
+                if let Some(desc) = tooltip_sub
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(desc);
+                }
+                let err_owned;
+                if let Some(err) = tooltip_sub.state.error_message() {
+                    err_owned = format!("Error: {err}");
+                    parts.push(&err_owned);
+                } else if tooltip_sub.state != SubagentWorkState::Unconfirmed {
+                    parts.push(tooltip_sub.state.short_label());
+                }
+                if let Some(ref cwd) = tooltip_sub.cwd {
+                    parts.push(cwd.as_str());
+                }
+                IconTooltip::new(SharedString::from(parts.join(" · ")), theme, cx)
+            })
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                this.open_project_subagent_session(
+                    &kind_open,
+                    target_open.clone(),
+                    sub_sid_open.clone(),
+                    ev.modifiers().shift,
+                    window,
+                    cx,
+                );
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        svg()
+                            .data(SUBAGENT_ROBOT_SVG)
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(if is_sub_selected {
+                                theme.foreground.alpha(0.9)
+                            } else {
+                                theme.gutter_foreground.alpha(0.85)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(aera_ui::rem_px(font_size))
+                                    .font_weight(if sub_status.is_some() || is_sub_selected {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_sub_selected || sub_status.is_some() {
+                                        theme.foreground
+                                    } else {
+                                        theme.foreground.alpha(0.82)
+                                    })
+                                    .overflow_hidden()
+                                    .text_overflow(gpui::TextOverflow::Truncate(
+                                        SharedString::new_static("…"),
+                                    ))
+                                    .whitespace_nowrap()
+                                    .child(sub.title.clone()),
+                            )
+                            .when_some(sub_subtitle, |col, subtitle| {
+                                col.child(
                                     div()
                                         .w_full()
                                         .min_w_0()
-                                        .text_xs()
-                                        .font_weight(if sub_status.is_some() || is_sub_selected {
-                                            gpui::FontWeight::MEDIUM
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_sub_selected || sub_status.is_some() {
-                                            theme.foreground
-                                        } else {
-                                            theme.foreground.alpha(0.82)
-                                        })
+                                        .text_size(aera_ui::rem_px(sub_font_size))
+                                        .text_color(theme.gutter_foreground)
                                         .overflow_hidden()
                                         .text_overflow(gpui::TextOverflow::Truncate(
                                             SharedString::new_static("…"),
                                         ))
                                         .whitespace_nowrap()
-                                        .child(sub.title.clone()),
+                                        .child(subtitle),
                                 )
-                                .when_some(sub_subtitle, |col, subtitle| {
-                                    col.child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .text_size(aera_ui::rem_px(10.0))
-                                            .text_color(theme.gutter_foreground)
-                                            .overflow_hidden()
-                                            .text_overflow(gpui::TextOverflow::Truncate(
-                                                SharedString::new_static("…"),
-                                            ))
-                                            .whitespace_nowrap()
-                                            .child(subtitle),
-                                    )
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .when(can_stop, |el| {
-                            let Some(root_sid) = running_root_id else {
-                                return el;
-                            };
-                            el.child(
-                                div()
-                                    .id((
-                                        if from_pinned_section {
-                                            "pinned-subagent-row-stop"
-                                        } else {
-                                            "project-subagent-row-stop"
-                                        },
-                                        sub_row_id,
-                                    ))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(0.0)
-                                    .group_hover(group_name.clone(), |s| s.opacity(0.9))
-                                    .hover(move |s| {
-                                        s.opacity(1.0).bg(theme.diff_deleted_gutter.alpha(0.18))
-                                    })
-                                    .tooltip(move |_, cx| {
-                                        IconTooltip::new(
-                                            SharedString::from("Stop subagent"),
-                                            theme,
-                                            cx,
-                                        )
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(chat) = this
-                                            .agent_store
-                                            .read(cx)
-                                            .get(root_sid)
-                                            .map(|s| s.chat.clone())
-                                        {
-                                            chat.update(cx, |cv, cx| {
-                                                cv.cancel_subagent(&sub_sid_stop, cx);
-                                            });
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded(px(1.5))
-                                            .bg(theme.diff_deleted_gutter),
-                                    ),
-                            )
-                        })
-                        .when_some(sub_status, |el, (st, color)| {
-                            el.child(Self::render_project_status_indicator(
-                                sub_row_id,
-                                from_pinned_section,
-                                true,
-                                st,
-                                color,
-                                theme,
-                            ))
-                        }),
-                );
-
-            child_rows.push(row_el);
-        }
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .child(parent_row)
-            .child(
-                div().w_full().min_w_0().pl(px(14.5)).child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .pl(px(4.0))
-                        .border_l_1()
-                        .border_color(theme.gutter_foreground.alpha(0.32))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .children(child_rows),
-                ),
+                            }),
+                    ),
             )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when(can_stop, |el| {
+                        let Some(root_sid) = running_root_id else {
+                            return el;
+                        };
+                        el.child(
+                            div()
+                                .id((
+                                    if from_pinned_section {
+                                        "pinned-subagent-row-stop"
+                                    } else {
+                                        "project-subagent-row-stop"
+                                    },
+                                    sub_row_id,
+                                ))
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.0)
+                                .group_hover(group_name.clone(), |s| s.opacity(0.9))
+                                .hover(move |s| {
+                                    s.opacity(1.0).bg(theme.diff_deleted_gutter.alpha(0.18))
+                                })
+                                .tooltip(move |_, cx| {
+                                    IconTooltip::new(SharedString::from("Stop subagent"), theme, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(chat) = this
+                                        .agent_store
+                                        .read(cx)
+                                        .get(root_sid)
+                                        .map(|s| s.chat.clone())
+                                    {
+                                        chat.update(cx, |cv, cx| {
+                                            cv.cancel_subagent(&sub_sid_stop, cx);
+                                        });
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded(px(1.5))
+                                        .bg(theme.diff_deleted_gutter),
+                                ),
+                        )
+                    })
+                    .when_some(sub_status, |el, (st, color)| {
+                        let chat_theme = self.agent_store.read(cx).theme();
+                        let sub_indicator_size = (self
+                            .settings
+                            .projects_avatar_size
+                            .clamp(MIN_PROJECTS_AVATAR_SIZE, 20.0)
+                            * zoom)
+                            .round();
+                        let sub_orb_identity = {
+                            use std::hash::{Hash as _, Hasher as _};
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            sub.session_id.hash(&mut h);
+                            h.finish()
+                        };
+                        el.child(Self::render_project_status_indicator(
+                            sub_row_id,
+                            sub_orb_identity,
+                            from_pinned_section,
+                            true,
+                            st,
+                            color,
+                            sub_indicator_size,
+                            indicator_style,
+                            self.settings.projects_aura_style,
+                            self.settings.projects_aura_transition,
+                            self.settings.projects_aura_fps,
+                            idle_indicator,
+                            chat_theme,
+                            theme,
+                        ))
+                    }),
+            );
+
+        div().w_full().min_w_0().pl(px(14.5)).child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pl(px(4.0))
+                .pt(px(1.0))
+                .border_l_1()
+                .border_color(theme.gutter_foreground.alpha(0.32))
+                .child(row_el),
+        )
     }
 
     pub(crate) fn render_project_session_context_menu(
@@ -3772,6 +5749,17 @@ impl AeraApp {
                         this.close_project_session_context_menu(cx);
                     }),
                 ));
+                if !self.projects_panel.project_order.is_empty() {
+                    card = card.child(menu_item(
+                        "project-ctx-reset-project-order",
+                        "Reset Project Order",
+                        theme.foreground,
+                        Box::new(move |this, _, cx| {
+                            this.close_project_session_context_menu(cx);
+                            this.reset_project_order(cx);
+                        }),
+                    ));
+                }
                 if !is_conv_target {
                     card = card
                         .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(border_color))
@@ -3855,6 +5843,15 @@ impl AeraApp {
                                         window,
                                         cx,
                                     );
+                                }),
+                            ))
+                            .child(menu_item(
+                                "project-ctx-restart-session",
+                                "Restart Session",
+                                theme.foreground,
+                                Box::new(move |this, window, cx| {
+                                    this.close_project_session_context_menu(cx);
+                                    this.restart_project_session(session_id, window, cx);
                                 }),
                             ))
                             .child(menu_item(
@@ -4049,25 +6046,750 @@ impl AeraApp {
                 .into_any_element(),
         )
     }
+
+    /// Renders a virtualized, hover-free quick-settings popup anchored near the `PROJECTS` header.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_projects_settings_popup(
+        &self,
+        popup: &ProjectsSettingsPopup,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let panel_state = self.workspace.panel(popup.panel);
+        if !panel_state.visible || panel_state.content != Some(PanelContent::Projects) {
+            return None;
+        }
+        let theme = self.theme;
+        let border_color = theme.gutter_foreground.alpha(0.28);
+        let position = popup.position;
+        let viewport_h = f32::from(window.viewport_size().height);
+        let body_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+            (viewport_h - 76.0).clamp(96.0, PROJECTS_SETTINGS_POPUP_MAX_BODY_H)
+        } else {
+            PROJECTS_SETTINGS_POPUP_MAX_BODY_H
+        };
+
+        let settings = self.settings.clone();
+        let active_preset = ProjectsPanelPreset::matching(&settings);
+        let app_entity = cx.entity().clone();
+        let list_state = self.projects_panel.settings_popup_list.clone();
+
+        let segmented_row =
+            |section_id: &'static str,
+             label: &'static str,
+             options: Vec<(&'static str, bool, Box<dyn Fn(&mut App)>)>| {
+                let mut pills = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .p(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(theme.panel_bg())
+                    .gap(px(2.0));
+                for (idx, (opt_label, active, on_click)) in options.into_iter().enumerate() {
+                    pills = pills.child(
+                        div()
+                            .id((section_id, idx))
+                            .flex_1()
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .when(active, |el| el.bg(theme.accent.alpha(0.18)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .on_click(move |_, _, cx| {
+                                on_click(cx);
+                            })
+                            .child(
+                                div()
+                                    .text_size(aera_ui::rem_px(11.0))
+                                    .font_weight(if active {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.foreground.alpha(0.76)
+                                    })
+                                    .whitespace_nowrap()
+                                    .child(opt_label),
+                            ),
+                    );
+                }
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .pt(px(6.0))
+                    .pb(px(2.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(aera_ui::rem_px(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.gutter_foreground)
+                            .child(label),
+                    )
+                    .child(pills)
+                    .into_any_element()
+            };
+
+        let toggle_row = |id: &'static str,
+                          label: &'static str,
+                          enabled: bool,
+                          on_click: Box<dyn Fn(&mut App)>| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .cursor(CursorStyle::PointingHand)
+                .on_click(move |_, _, cx| {
+                    on_click(cx);
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.foreground.alpha(0.9))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .w(px(30.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(if enabled {
+                            theme.accent
+                        } else {
+                            theme.gutter_foreground.alpha(0.28)
+                        })
+                        .flex()
+                        .items_center()
+                        .px(px(2.0))
+                        .when(enabled, gpui::Styled::justify_end)
+                        .child(
+                            div()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme.card_bg()),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let stepper_row = move |id_prefix: &'static str,
+                                label: &'static str,
+                                value: f32,
+                                min_val: f32,
+                                max_val: f32,
+                                default_val: f32,
+                                on_dec: Box<dyn Fn(&mut App)>,
+                                on_inc: Box<dyn Fn(&mut App)>,
+                                on_reset: Box<dyn Fn(&mut App)>| {
+            let can_dec = value > min_val;
+            let can_inc = value < max_val;
+            let is_custom = (value - default_val).abs() > 0.1;
+            let btn_bg = theme.panel_bg();
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.foreground.alpha(0.9))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(btn_bg)
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-dec")))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(if can_dec {
+                                    theme.foreground
+                                } else {
+                                    theme.gutter_foreground.alpha(0.4)
+                                })
+                                .when(can_dec, |el| {
+                                    el.cursor(CursorStyle::PointingHand)
+                                        .on_click(move |_, _, cx| on_dec(cx))
+                                })
+                                .child("−"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-value")))
+                                .min_w(px(40.0))
+                                .h(px(22.0))
+                                .px(px(4.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(aera_ui::rem_px(11.0))
+                                .font_weight(if is_custom {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if is_custom {
+                                    theme.accent
+                                } else {
+                                    theme.foreground.alpha(0.84)
+                                })
+                                .when(is_custom, |el| {
+                                    el.cursor(CursorStyle::PointingHand)
+                                        .on_click(move |_, _, cx| on_reset(cx))
+                                })
+                                .child(format!("{value:.0} px")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-inc")))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(if can_inc {
+                                    theme.foreground
+                                } else {
+                                    theme.gutter_foreground.alpha(0.4)
+                                })
+                                .when(can_inc, |el| {
+                                    el.cursor(CursorStyle::PointingHand)
+                                        .on_click(move |_, _, cx| on_inc(cx))
+                                })
+                                .child("+"),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let virtual_body = gpui::list(list_state, move |ix, _window, _cx| match ix {
+            0 => {
+                let options = ProjectsPanelPreset::ALL
+                    .into_iter()
+                    .map(|preset| {
+                        let entity = app_entity.clone();
+                        (
+                            preset.label(),
+                            active_preset == Some(preset),
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.apply_projects_panel_preset(preset, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-preset", "Preset", options)
+            }
+            1 => {
+                let options = ProjectsIndicatorStyle::ALL
+                    .into_iter()
+                    .map(|style| {
+                        let entity = app_entity.clone();
+                        (
+                            style.label(),
+                            settings.projects_indicator_style == style,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_indicator_style(style, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-indicator", "Indicator", options)
+            }
+            2 => {
+                let options = AuraStyle::ALL
+                    .into_iter()
+                    .map(|style| {
+                        let entity = app_entity.clone();
+                        (
+                            style.label(),
+                            settings.projects_aura_style == style,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_aura_style(style, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-aura-style", "Aura Animation", options)
+            }
+            3 => {
+                let options = AuraTransition::ALL
+                    .into_iter()
+                    .map(|effect| {
+                        let entity = app_entity.clone();
+                        (
+                            effect.label(),
+                            settings.projects_aura_transition == effect,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_aura_transition(effect, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-aura-transition", "Aura Effect", options)
+            }
+            4 => {
+                let options = AuraFps::ALL
+                    .into_iter()
+                    .map(|fps| {
+                        let entity = app_entity.clone();
+                        (
+                            fps.label(),
+                            settings.projects_aura_fps == fps,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_aura_fps(fps, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-aura-fps", "Aura FPS", options)
+            }
+            5 => {
+                let entity_dec = app_entity.clone();
+                let entity_inc = app_entity.clone();
+                let entity_reset = app_entity.clone();
+                stepper_row(
+                    "projects-popup-avatar",
+                    "Size",
+                    settings.projects_avatar_size,
+                    MIN_PROJECTS_AVATAR_SIZE,
+                    MAX_PROJECTS_AVATAR_SIZE,
+                    DEFAULT_PROJECTS_AVATAR_SIZE,
+                    Box::new(move |cx: &mut App| {
+                        entity_dec.update(cx, |this, cx| {
+                            this.step_projects_avatar_size(-PROJECTS_AVATAR_SIZE_STEP, cx);
+                        });
+                    }),
+                    Box::new(move |cx: &mut App| {
+                        entity_inc.update(cx, |this, cx| {
+                            this.step_projects_avatar_size(PROJECTS_AVATAR_SIZE_STEP, cx);
+                        });
+                    }),
+                    Box::new(move |cx: &mut App| {
+                        entity_reset.update(cx, AeraApp::reset_projects_avatar_size);
+                    }),
+                )
+            }
+            6 => {
+                let options = ProjectsAvatarPosition::ALL
+                    .into_iter()
+                    .map(|pos| {
+                        let entity = app_entity.clone();
+                        (
+                            pos.label(),
+                            settings.projects_avatar_position == pos,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_avatar_position(pos, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-avatar-position", "Position", options)
+            }
+            7 => {
+                let options = ProjectsFolderIconStyle::ALL
+                    .into_iter()
+                    .map(|style| {
+                        let entity = app_entity.clone();
+                        (
+                            style.label(),
+                            settings.projects_folder_icon == style,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_folder_icon(style, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-folder-icon", "Folder Icon", options)
+            }
+            8 => {
+                let options = ProjectsAvatarPosition::ALL
+                    .into_iter()
+                    .map(|pos| {
+                        let entity = app_entity.clone();
+                        (
+                            pos.label(),
+                            settings.projects_folder_icon_position == pos,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_folder_icon_position(pos, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row(
+                    "projects-popup-folder-icon-pos",
+                    "Folder Icon Position",
+                    options,
+                )
+            }
+            9 => {
+                let entity = app_entity.clone();
+                toggle_row(
+                    "projects-popup-show-project-path",
+                    "Show Project Path",
+                    settings.projects_show_project_path,
+                    Box::new(move |cx: &mut App| {
+                        entity.update(cx, AeraApp::toggle_projects_show_project_path);
+                    }),
+                )
+            }
+            10 => {
+                let entity = app_entity.clone();
+                toggle_row(
+                    "projects-popup-show-project-count",
+                    "Show Project Count",
+                    settings.projects_show_project_count,
+                    Box::new(move |cx: &mut App| {
+                        entity.update(cx, AeraApp::toggle_projects_show_project_count);
+                    }),
+                )
+            }
+            11 => {
+                let options = ProjectsIdleIndicator::ALL
+                    .into_iter()
+                    .map(|idle| {
+                        let entity = app_entity.clone();
+                        (
+                            idle.label(),
+                            settings.projects_idle_indicator == idle,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_idle_indicator(idle, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-idle", "Idle Sessions", options)
+            }
+            12 => {
+                let options = ProjectsRowLines::ALL
+                    .into_iter()
+                    .map(|lines| {
+                        let entity = app_entity.clone();
+                        (
+                            lines.label(),
+                            settings.projects_row_lines == lines,
+                            Box::new(move |cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.set_projects_row_lines(lines, cx);
+                                });
+                            }) as Box<dyn Fn(&mut App)>,
+                        )
+                    })
+                    .collect();
+                segmented_row("projects-popup-rows", "Rows", options)
+            }
+            13 => {
+                let entity_dec = app_entity.clone();
+                let entity_inc = app_entity.clone();
+                let entity_reset = app_entity.clone();
+                stepper_row(
+                    "projects-popup-row-padding",
+                    "Row Padding",
+                    settings.projects_row_padding,
+                    MIN_PROJECTS_ROW_PADDING,
+                    MAX_PROJECTS_ROW_PADDING,
+                    DEFAULT_PROJECTS_ROW_PADDING,
+                    Box::new(move |cx: &mut App| {
+                        entity_dec.update(cx, |this, cx| {
+                            this.step_projects_row_padding(-PROJECTS_ROW_PADDING_STEP, cx);
+                        });
+                    }),
+                    Box::new(move |cx: &mut App| {
+                        entity_inc.update(cx, |this, cx| {
+                            this.step_projects_row_padding(PROJECTS_ROW_PADDING_STEP, cx);
+                        });
+                    }),
+                    Box::new(move |cx: &mut App| {
+                        entity_reset.update(cx, AeraApp::reset_projects_row_padding);
+                    }),
+                )
+            }
+            14 => {
+                let entity_dec = app_entity.clone();
+                let entity_inc = app_entity.clone();
+                let entity_reset = app_entity.clone();
+                stepper_row(
+                    "projects-popup-row-gap",
+                    "Row Gap",
+                    settings.projects_row_gap,
+                    MIN_PROJECTS_ROW_GAP,
+                    MAX_PROJECTS_ROW_GAP,
+                    DEFAULT_PROJECTS_ROW_GAP,
+                    Box::new(move |cx: &mut App| {
+                        entity_dec.update(cx, |this, cx| {
+                            this.step_projects_row_gap(-PROJECTS_ROW_GAP_STEP, cx);
+                        });
+                    }),
+                    Box::new(move |cx: &mut App| {
+                        entity_inc.update(cx, |this, cx| {
+                            this.step_projects_row_gap(PROJECTS_ROW_GAP_STEP, cx);
+                        });
+                    }),
+                    Box::new(move |cx: &mut App| {
+                        entity_reset.update(cx, AeraApp::reset_projects_row_gap);
+                    }),
+                )
+            }
+            15 => {
+                let entity_dec = app_entity.clone();
+                let entity_inc = app_entity.clone();
+                let entity_reset = app_entity.clone();
+                stepper_row(
+                    "projects-popup-font-size",
+                    "Font Size",
+                    settings.projects_font_size,
+                    MIN_PROJECTS_FONT_SIZE,
+                    MAX_PROJECTS_FONT_SIZE,
+                    DEFAULT_PROJECTS_FONT_SIZE,
+                    Box::new(move |cx: &mut App| {
+                        entity_dec.update(cx, |this, cx| {
+                            this.step_projects_font_size(-PROJECTS_FONT_SIZE_STEP, cx);
+                        });
+                    }),
+                    Box::new(move |cx: &mut App| {
+                        entity_inc.update(cx, |this, cx| {
+                            this.step_projects_font_size(PROJECTS_FONT_SIZE_STEP, cx);
+                        });
+                    }),
+                    Box::new(move |cx: &mut App| {
+                        entity_reset.update(cx, AeraApp::reset_projects_font_size);
+                    }),
+                )
+            }
+            16 => {
+                let entity = app_entity.clone();
+                toggle_row(
+                    "projects-popup-status-text",
+                    "Status Text",
+                    settings.projects_show_status_text,
+                    Box::new(move |cx: &mut App| {
+                        entity.update(cx, AeraApp::toggle_projects_show_status_text);
+                    }),
+                )
+            }
+            17 => {
+                let entity = app_entity.clone();
+                toggle_row(
+                    "projects-popup-working-label",
+                    "Show Status Labels",
+                    settings.projects_show_working_label,
+                    Box::new(move |cx: &mut App| {
+                        entity.update(cx, AeraApp::toggle_projects_show_working_label);
+                    }),
+                )
+            }
+            18 => {
+                let entity = app_entity.clone();
+                toggle_row(
+                    "projects-popup-show-time",
+                    "Show Time",
+                    settings.projects_show_time,
+                    Box::new(move |cx: &mut App| {
+                        entity.update(cx, AeraApp::toggle_projects_show_time);
+                    }),
+                )
+            }
+            19 => {
+                let entity = app_entity.clone();
+                toggle_row(
+                    "projects-popup-show-turn-diff",
+                    "Show Turn Diff Stats",
+                    settings.projects_show_turn_diff,
+                    Box::new(move |cx: &mut App| {
+                        entity.update(cx, AeraApp::toggle_projects_show_turn_diff);
+                    }),
+                )
+            }
+            _ => {
+                let entity = app_entity.clone();
+                toggle_row(
+                    "projects-popup-sort-active",
+                    "Pin Active Agents to Top",
+                    settings.projects_sort_active_first,
+                    Box::new(move |cx: &mut App| {
+                        entity.update(cx, AeraApp::toggle_projects_sort_active_first);
+                    }),
+                )
+            }
+        })
+        .w_full()
+        .h(px(body_h));
+
+        let card = div()
+            .id("projects-settings-popup-card")
+            .debug_selector(|| "projects-settings-popup-card".to_string())
+            .w(px(PROJECTS_SETTINGS_POPUP_WIDTH))
+            .rounded(px(8.0))
+            .bg(theme.card_bg())
+            .border_1()
+            .border_color(border_color)
+            .shadow_lg()
+            .occlude()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(border_color)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Projects Panel"),
+                    )
+                    .child(
+                        div()
+                            .id("projects-settings-popup-close")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_projects_settings_popup(cx);
+                            }))
+                            .child(crate::icons::render_icon(
+                                Icon::Close,
+                                12.0,
+                                theme.gutter_foreground,
+                            )),
+                    ),
+            )
+            .child(div().w_full().py(px(4.0)).child(virtual_body));
+
+        Some(
+            div()
+                .id("projects-settings-popup-backdrop")
+                .debug_selector(|| "projects-settings-popup-backdrop".to_string())
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_projects_settings_popup(cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_projects_settings_popup(cx);
+                    }),
+                )
+                .child(gpui::deferred(
+                    gpui::anchored()
+                        .anchor(gpui::Anchor::TopLeft)
+                        .position(position)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(card),
+                ))
+                .into_any_element(),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusDotMode {
+    Spinner,
+    Aura,
     Ripple,
     Breathe,
     SolidLive,
+    MutedDot,
     SolidError,
     SolidSaved,
 }
 
 impl StatusDotMode {
-    const fn from_status(status: ProjectAgentStatus) -> Self {
+    const fn from_status(
+        status: ProjectAgentStatus,
+        indicator_style: ProjectsIndicatorStyle,
+        idle_indicator: ProjectsIdleIndicator,
+    ) -> Option<Self> {
         match status {
-            ProjectAgentStatus::Streaming | ProjectAgentStatus::NeedsApproval => Self::Ripple,
-            ProjectAgentStatus::Connecting | ProjectAgentStatus::Reconnecting(_) => Self::Breathe,
-            ProjectAgentStatus::Live => Self::SolidLive,
-            ProjectAgentStatus::Error => Self::SolidError,
-            ProjectAgentStatus::Saved => Self::SolidSaved,
+            ProjectAgentStatus::Streaming => match indicator_style {
+                ProjectsIndicatorStyle::Dot => Some(Self::Ripple),
+                ProjectsIndicatorStyle::Aura => Some(Self::Aura),
+                ProjectsIndicatorStyle::Spinner | ProjectsIndicatorStyle::Avatar => {
+                    Some(Self::Spinner)
+                }
+            },
+            ProjectAgentStatus::NeedsApproval => Some(Self::Ripple),
+            ProjectAgentStatus::Connecting | ProjectAgentStatus::Reconnecting(_) => {
+                Some(Self::Breathe)
+            }
+            ProjectAgentStatus::FinishedUnread => Some(Self::SolidLive),
+            ProjectAgentStatus::Live => match idle_indicator {
+                ProjectsIdleIndicator::Hidden => None,
+                ProjectsIdleIndicator::MutedDot => Some(Self::MutedDot),
+                ProjectsIdleIndicator::GreenDot => Some(Self::SolidLive),
+            },
+            ProjectAgentStatus::Error => Some(Self::SolidError),
+            ProjectAgentStatus::Saved => Some(Self::SolidSaved),
         }
     }
 }
@@ -4080,6 +6802,7 @@ impl StatusDotMode {
 struct ProjectStatusDotElement {
     color: gpui::Rgba,
     mode: StatusDotMode,
+    size: f32,
 }
 
 fn paint_centered_circle(
@@ -4127,10 +6850,15 @@ impl gpui::Element for ProjectStatusDotElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let dim = if self.size.is_finite() {
+            self.size.max(4.0)
+        } else {
+            STATUS_INDICATOR_SIZE
+        };
         let style = gpui::Style {
             size: gpui::Size {
-                width: px(STATUS_INDICATOR_SIZE).into(),
-                height: px(STATUS_INDICATOR_SIZE).into(),
+                width: px(dim).into(),
+                height: px(dim).into(),
             },
             flex_shrink: 0.0,
             ..Default::default()
@@ -4167,7 +6895,59 @@ impl gpui::Element for ProjectStatusDotElement {
             bounds.origin.y + bounds.size.height * 0.5,
         );
         let dot_color = self.color;
+        let dim = if self.size.is_finite() {
+            self.size.max(4.0)
+        } else {
+            STATUS_INDICATOR_SIZE
+        };
+        let scale = (dim / STATUS_INDICATOR_SIZE).max(0.5);
         match self.mode {
+            StatusDotMode::Aura => {}
+            StatusDotMode::Spinner => {
+                let delta = next_synced_pulse_delta(window, cx, Duration::from_millis(900));
+                let t = if delta.is_finite() {
+                    delta.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let radius = 4.8_f32 * scale;
+                let stroke_f = (1.35 * scale).clamp(1.0, 3.5);
+                let ring_d = radius * 2.0 + stroke_f;
+                let ring_r = px(ring_d * 0.5);
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(center.x - ring_r, center.y - ring_r),
+                        size(px(ring_d), px(ring_d)),
+                    ),
+                    Corners::all(ring_r),
+                    gpui::transparent_black(),
+                    Edges::all(px(stroke_f)),
+                    dot_color.alpha(0.14),
+                    BorderStyle::default(),
+                ));
+
+                // Fading comet tail drawn with pure GPU circle quads (zero path allocations).
+                let start_angle = t * TAU - std::f32::consts::FRAC_PI_2;
+                let sweep = TAU * 0.44;
+                let segments: u16 = 10;
+                for seg in 0_u16..segments {
+                    let frac = f32::from(seg + 1) / f32::from(segments);
+                    let angle = start_angle + frac * sweep;
+                    let pt = point(
+                        center.x + px(radius * angle.cos()),
+                        center.y + px(radius * angle.sin()),
+                    );
+                    let dot_dia = (stroke_f * (0.65 + 0.5 * frac)).clamp(1.0, 4.5);
+                    paint_centered_circle(
+                        window,
+                        pt,
+                        dot_dia,
+                        dot_color.alpha(frac * frac),
+                        0.0,
+                        gpui::Rgba::default(),
+                    );
+                }
+            }
             StatusDotMode::Ripple => {
                 let delta = next_synced_pulse_delta(
                     window,
@@ -4185,25 +6965,25 @@ impl gpui::Element for ProjectStatusDotElement {
                 let fade = inv * inv;
 
                 if t > 0.0 {
-                    let ripple_dia = 6.5 + 7.5 * eased;
+                    let ripple_dia = (6.5 + 7.5 * eased) * scale;
                     paint_centered_circle(
                         window,
                         center,
                         ripple_dia,
                         dot_color.alpha(0.16 * fade),
-                        1.1,
+                        (1.1 * scale).clamp(0.8, 3.0),
                         dot_color.alpha(0.55 * fade),
                     );
                 }
                 paint_centered_circle(
                     window,
                     center,
-                    10.5,
+                    10.5 * scale,
                     dot_color.alpha(0.20 + 0.12 * breathe),
                     0.0,
                     gpui::Rgba::default(),
                 );
-                let core_dia = 6.5 + 0.7 * breathe;
+                let core_dia = (6.5 + 0.7 * breathe) * scale;
                 paint_centered_circle(
                     window,
                     center,
@@ -4228,7 +7008,7 @@ impl gpui::Element for ProjectStatusDotElement {
                 paint_centered_circle(
                     window,
                     center,
-                    11.0,
+                    11.0 * scale,
                     dot_color.alpha(0.14 + 0.20 * breathe),
                     0.0,
                     gpui::Rgba::default(),
@@ -4236,18 +7016,130 @@ impl gpui::Element for ProjectStatusDotElement {
                 paint_centered_circle(
                     window,
                     center,
-                    6.5,
+                    6.5 * scale,
                     dot_color.alpha(0.65 + 0.35 * breathe),
                     0.0,
                     gpui::Rgba::default(),
                 );
             }
             StatusDotMode::SolidLive | StatusDotMode::SolidError => {
-                paint_centered_circle(window, center, 7.0, dot_color, 0.0, gpui::Rgba::default());
+                paint_centered_circle(
+                    window,
+                    center,
+                    7.0 * scale,
+                    dot_color,
+                    0.0,
+                    gpui::Rgba::default(),
+                );
+            }
+            StatusDotMode::MutedDot => {
+                paint_centered_circle(
+                    window,
+                    center,
+                    5.5 * scale,
+                    dot_color,
+                    0.0,
+                    gpui::Rgba::default(),
+                );
             }
             StatusDotMode::SolidSaved => {
-                paint_centered_circle(window, center, 6.5, dot_color, 0.0, gpui::Rgba::default());
+                paint_centered_circle(
+                    window,
+                    center,
+                    6.5 * scale,
+                    dot_color,
+                    0.0,
+                    gpui::Rgba::default(),
+                );
             }
+        }
+    }
+}
+
+fn item_subagents_expanded(
+    item: &ProjectAgentItem,
+    expanded_subagent_parents: &HashSet<String>,
+    search_query_lower: Option<&str>,
+) -> bool {
+    !item.subagents.is_empty()
+        && (search_query_lower.is_some_and(|q| {
+            item.subagents.iter().any(|sub| {
+                contains_icase(&sub.title, q)
+                    || sub
+                        .model_label
+                        .as_deref()
+                        .is_some_and(|m| contains_icase(m, q))
+                    || sub
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| contains_icase(d, q))
+            })
+        }) || expanded_subagent_parents.contains(item.pin_key.as_ref()))
+}
+
+fn sub_has_subtitle(sub: &SubagentSummary) -> bool {
+    sub.model_label
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || sub
+            .description
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn sync_projects_tree_list_state(
+    list_state: &gpui::ListState,
+    prev_keys: &[u64],
+    prev_layout_fp: u64,
+    prev_search_changed: bool,
+    new_keys: &[u64],
+    new_layout_fp: u64,
+    estimated_row_height: gpui::Pixels,
+) {
+    let new_len = new_keys.len();
+    if new_len == 0 {
+        if list_state.item_count() != 0 {
+            list_state.reset(0);
+        }
+        return;
+    }
+
+    if list_state.item_count() != prev_keys.len() || prev_keys.is_empty() || prev_search_changed {
+        list_state.reset_with_uniform_height(new_len, estimated_row_height);
+        return;
+    }
+
+    if prev_keys == new_keys {
+        if prev_layout_fp != new_layout_fp {
+            list_state.remeasure();
+        }
+        return;
+    }
+
+    let min_len = prev_keys.len().min(new_len);
+    let mut prefix = 0;
+    while prefix < min_len && prev_keys[prefix] == new_keys[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < (min_len - prefix)
+        && prev_keys[prev_keys.len() - 1 - suffix] == new_keys[new_len - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_end = prev_keys.len() - suffix;
+    let new_mid = new_len - prefix - suffix;
+    if old_end - prefix == new_mid {
+        if prev_layout_fp == new_layout_fp {
+            list_state.remeasure_items(prefix..old_end);
+        } else {
+            list_state.remeasure();
+        }
+    } else {
+        list_state.splice(prefix..old_end, new_mid);
+        if prev_layout_fp != new_layout_fp {
+            list_state.remeasure();
         }
     }
 }
@@ -4319,6 +7211,7 @@ mod tests {
             is_remote: false,
             host_label: None,
             last_turn_at: 500,
+            streaming_started_at: None,
             sort_at: 500,
             activity_seq: 9,
             subagents: Vec::new(),
@@ -4377,6 +7270,7 @@ mod tests {
             is_remote: false,
             host_label: None,
             last_turn_at: 0,
+            streaming_started_at: None,
             sort_at: 800,
             activity_seq: 2,
             subagents: Vec::new(),
@@ -4426,6 +7320,7 @@ mod tests {
                 is_remote: false,
                 host_label: None,
                 last_turn_at: 0,
+                streaming_started_at: None,
                 sort_at: 800,
                 activity_seq: 2,
                 subagents: Vec::new(),
@@ -4544,6 +7439,7 @@ mod tests {
                 is_remote: false,
                 host_label: None,
                 last_turn_at: 900,
+                streaming_started_at: None,
                 sort_at: 900,
                 activity_seq: 1,
                 subagents: Vec::new(),
@@ -4612,6 +7508,7 @@ mod tests {
             is_remote: false,
             host_label: None,
             last_turn_at: 900,
+            streaming_started_at: None,
             sort_at: 900,
             activity_seq: 3,
             subagents: Vec::new(),
@@ -4644,7 +7541,9 @@ mod tests {
             &collapsed,
             &HashMap::new(),
             &pinned_ids,
+            &[],
             "",
+            false,
         );
 
         // Pinned keeps exact pin order, includes collapsed project A (live, deduped) and
@@ -4673,7 +7572,9 @@ mod tests {
             &collapsed,
             &HashMap::new(),
             &pinned_ids,
+            &[],
             "beta",
+            false,
         );
         assert_eq!(filtered_by_proj.pinned.len(), 1);
         assert_eq!(filtered_by_proj.pinned[0].item.pin_key, "b-old");
@@ -4719,6 +7620,7 @@ mod tests {
                     div().mt(px(self.offset_y)).child(ProjectStatusDotElement {
                         color: gpui::rgb(0xffaa55),
                         mode: StatusDotMode::Ripple,
+                        size: STATUS_INDICATOR_SIZE,
                     }),
                 )
             }
@@ -4871,9 +7773,561 @@ mod tests {
 
         // Errored subagent status must be static (no 12fps ripple) and show "Error" tooltip.
         assert_eq!(
-            StatusDotMode::from_status(ProjectAgentStatus::Error),
-            StatusDotMode::SolidError
+            StatusDotMode::from_status(
+                ProjectAgentStatus::Error,
+                ProjectsIndicatorStyle::Spinner,
+                ProjectsIdleIndicator::Hidden,
+            ),
+            Some(StatusDotMode::SolidError)
         );
         assert_eq!(ProjectAgentStatus::Error.status_tooltip(), Some("Error"));
+    }
+
+    #[test]
+    fn indicator_modes_subtitles_and_active_first_sorting() {
+        assert_eq!(
+            StatusDotMode::from_status(
+                ProjectAgentStatus::Streaming,
+                ProjectsIndicatorStyle::Spinner,
+                ProjectsIdleIndicator::Hidden,
+            ),
+            Some(StatusDotMode::Spinner)
+        );
+        assert_eq!(
+            StatusDotMode::from_status(
+                ProjectAgentStatus::Streaming,
+                ProjectsIndicatorStyle::Dot,
+                ProjectsIdleIndicator::Hidden,
+            ),
+            Some(StatusDotMode::Ripple)
+        );
+        assert_eq!(
+            StatusDotMode::from_status(
+                ProjectAgentStatus::Streaming,
+                ProjectsIndicatorStyle::Aura,
+                ProjectsIdleIndicator::Hidden,
+            ),
+            Some(StatusDotMode::Aura)
+        );
+        assert_eq!(
+            StatusDotMode::from_status(
+                ProjectAgentStatus::FinishedUnread,
+                ProjectsIndicatorStyle::Spinner,
+                ProjectsIdleIndicator::Hidden,
+            ),
+            Some(StatusDotMode::SolidLive)
+        );
+        assert_eq!(
+            StatusDotMode::from_status(
+                ProjectAgentStatus::Live,
+                ProjectsIndicatorStyle::Spinner,
+                ProjectsIdleIndicator::Hidden,
+            ),
+            None
+        );
+        assert_eq!(
+            StatusDotMode::from_status(
+                ProjectAgentStatus::Live,
+                ProjectsIndicatorStyle::Spinner,
+                ProjectsIdleIndicator::MutedDot,
+            ),
+            Some(StatusDotMode::MutedDot)
+        );
+        assert_eq!(
+            StatusDotMode::from_status(
+                ProjectAgentStatus::Live,
+                ProjectsIndicatorStyle::Spinner,
+                ProjectsIdleIndicator::GreenDot,
+            ),
+            Some(StatusDotMode::SolidLive)
+        );
+
+        let prefix = SharedString::from("Google Antigravity");
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::Streaming,
+                1000,
+                Some(820),
+                1000,
+                true,
+                true,
+                true,
+            )
+            .as_ref(),
+            "Working · 3m"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::Streaming,
+                1000,
+                Some(990),
+                1000,
+                true,
+                true,
+                true,
+            )
+            .as_ref(),
+            "Working · now"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::Streaming,
+                1000,
+                Some(990),
+                1000,
+                true,
+                true,
+                false,
+            )
+            .as_ref(),
+            "Working"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::Streaming,
+                1000,
+                Some(990),
+                1000,
+                true,
+                false,
+                true,
+            )
+            .as_ref(),
+            "now"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::Streaming,
+                1000,
+                Some(990),
+                1000,
+                true,
+                false,
+                false,
+            )
+            .as_ref(),
+            ""
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::FinishedUnread,
+                940,
+                None,
+                1000,
+                true,
+                true,
+                true,
+            )
+            .as_ref(),
+            "Done · 1m"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::FinishedUnread,
+                940,
+                None,
+                1000,
+                true,
+                true,
+                false,
+            )
+            .as_ref(),
+            "Done"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::FinishedUnread,
+                760,
+                None,
+                1000,
+                true,
+                false,
+                true,
+            )
+            .as_ref(),
+            "4m"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::Error,
+                880,
+                None,
+                1000,
+                true,
+                true,
+                true,
+            )
+            .as_ref(),
+            "Failed · 2m"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::Streaming,
+                820,
+                Some(820),
+                1000,
+                false,
+                true,
+                true,
+            )
+            .as_ref(),
+            "Google Antigravity · 3m ago"
+        );
+        assert_eq!(
+            format_agent_status_subtitle(
+                &prefix,
+                ProjectAgentStatus::Live,
+                820,
+                None,
+                1000,
+                true,
+                true,
+                false,
+            )
+            .as_ref(),
+            "Google Antigravity"
+        );
+
+        let proj = "/tmp/repo-sort";
+        let running = vec![
+            RunningSessionSeed {
+                id: 1,
+                persistent_id: Some("idle-new".to_string()),
+                model_session_id: "idle-new".to_string(),
+                project_key: proj.to_string(),
+                worktree_branch: None,
+                agent_name: "Antigravity".to_string(),
+                profile: None,
+                role_name: None,
+                title: "Idle newer".to_string(),
+                status: ProjectAgentStatus::Live,
+                is_remote: false,
+                host_label: None,
+                last_turn_at: 900,
+                streaming_started_at: None,
+                sort_at: 900,
+                activity_seq: 3,
+                subagents: Vec::new(),
+            },
+            RunningSessionSeed {
+                id: 2,
+                persistent_id: Some("work-old".to_string()),
+                model_session_id: "work-old".to_string(),
+                project_key: proj.to_string(),
+                worktree_branch: None,
+                agent_name: "Antigravity".to_string(),
+                profile: None,
+                role_name: None,
+                title: "Working older".to_string(),
+                status: ProjectAgentStatus::Streaming,
+                is_remote: false,
+                host_label: None,
+                last_turn_at: 700,
+                streaming_started_at: Some(700),
+                sort_at: 700,
+                activity_seq: 2,
+                subagents: Vec::new(),
+            },
+            RunningSessionSeed {
+                id: 3,
+                persistent_id: Some("done-mid".to_string()),
+                model_session_id: "done-mid".to_string(),
+                project_key: proj.to_string(),
+                worktree_branch: None,
+                agent_name: "Antigravity".to_string(),
+                profile: None,
+                role_name: None,
+                title: "Done unread".to_string(),
+                status: ProjectAgentStatus::FinishedUnread,
+                is_remote: false,
+                host_label: None,
+                last_turn_at: 800,
+                streaming_started_at: None,
+                sort_at: 800,
+                activity_seq: 1,
+                subagents: Vec::new(),
+            },
+        ];
+
+        let mut collapsed = HashSet::new();
+        let active_first = assemble_projects_tree_with_pinned(
+            vec![sample_project(proj, "repo-sort", true)],
+            running.clone(),
+            Vec::new(),
+            Vec::new(),
+            &collapsed,
+            &HashMap::new(),
+            &[],
+            &[],
+            "",
+            true,
+        );
+        let titles: Vec<&str> = active_first.groups[0]
+            .agents
+            .iter()
+            .map(|a| a.title.as_ref())
+            .collect();
+        assert_eq!(titles, vec!["Working older", "Done unread", "Idle newer"]);
+        assert_eq!(
+            active_first.groups[0].rollup_status,
+            Some(ProjectAgentStatus::Streaming)
+        );
+
+        collapsed.insert(proj.to_string());
+        let collapsed_tree = assemble_projects_tree_with_pinned(
+            vec![sample_project(proj, "repo-sort", true)],
+            running,
+            Vec::new(),
+            Vec::new(),
+            &collapsed,
+            &HashMap::new(),
+            &[],
+            &[],
+            "",
+            true,
+        );
+        assert!(collapsed_tree.groups[0].collapsed);
+        assert!(collapsed_tree.groups[0].agents.is_empty());
+        assert_eq!(
+            collapsed_tree.groups[0].rollup_status,
+            Some(ProjectAgentStatus::Streaming)
+        );
+    }
+
+    #[gpui::test]
+    fn projects_settings_popup_lifecycle_and_mutual_dismissal(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "aera-proj-settings-popup-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let (app, mut cx) =
+            cx.add_window_view(|window, cx| AeraApp::new_for_test(root.clone(), window, cx));
+        let cx = &mut cx;
+        cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+            app.projects_panel.context_menu = Some(ProjectSessionContextMenu {
+                project_kind: Arc::new(ProjectNodeKind::Local {
+                    path: root.to_string_lossy().to_string(),
+                }),
+                target: ProjectContextMenuTarget::Project {
+                    key: root.to_string_lossy().to_string(),
+                },
+                position: gpui::point(px(10.0), px(10.0)),
+            });
+            app.settings_ui.popup_open = true;
+        });
+
+        // Opening the Projects settings popup clears competing menus/popovers.
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_projects_settings_popup(
+                    PanelId::Left,
+                    gpui::point(px(40.0), px(30.0)),
+                    window,
+                    cx,
+                );
+                assert!(app.projects_panel.settings_popup.is_some());
+                assert!(app.projects_panel.context_menu.is_none());
+                assert!(!app.settings_ui.popup_open);
+
+                // Changing preset inside keeps the popup open.
+                app.apply_projects_panel_preset(ProjectsPanelPreset::Pro, cx);
+                assert!(app.projects_panel.settings_popup.is_some());
+                assert_eq!(
+                    ProjectsPanelPreset::matching(&app.settings),
+                    Some(ProjectsPanelPreset::Pro)
+                );
+
+                // Closing explicitly clears popup state.
+                app.close_projects_settings_popup(cx);
+                assert!(app.projects_panel.settings_popup.is_none());
+            });
+        });
+
+        // Opening and then switching panel content away from Projects dismisses the popup.
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_projects_settings_popup(
+                    PanelId::Left,
+                    gpui::point(px(40.0), px(30.0)),
+                    window,
+                    cx,
+                );
+                assert!(app.projects_panel.settings_popup.is_some());
+                app.handle_panel_event(PanelEvent::ClearContent(PanelId::Left), cx);
+                assert!(app.projects_panel.settings_popup.is_none());
+            });
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_project_order_and_drag_reorder() {
+        let initial = vec![
+            "alpha".to_string(),
+            "beta".to_string(),
+            "gamma".to_string(),
+            "delta".to_string(),
+        ];
+        // Dragging bottom project up to the top moves it before `alpha`.
+        assert_eq!(
+            reorder_project_keys(&initial, "delta", "alpha"),
+            Some(vec![
+                "delta".to_string(),
+                "alpha".to_string(),
+                "beta".to_string(),
+                "gamma".to_string(),
+            ])
+        );
+        // Dragging top project down onto `gamma` places it right after `gamma`.
+        assert_eq!(
+            reorder_project_keys(&initial, "alpha", "gamma"),
+            Some(vec![
+                "beta".to_string(),
+                "gamma".to_string(),
+                "alpha".to_string(),
+                "delta".to_string(),
+            ])
+        );
+        assert_eq!(reorder_project_keys(&initial, "beta", "beta"), None);
+        assert_eq!(reorder_project_keys(&initial, "missing", "alpha"), None);
+
+        // Manual project_order takes precedence over latest-turn timestamps.
+        let saved = vec![
+            sample_saved_record("s-a", "/tmp/a", "Alpha", 100),
+            sample_saved_record("s-b", "/tmp/b", "Beta", 500),
+            sample_saved_record("s-c", "/tmp/c", "Gamma", 300),
+        ];
+        let manual_order = vec!["/tmp/a".to_string(), "/tmp/c".to_string()];
+        let assembled = assemble_projects_tree_with_pinned(
+            vec![
+                sample_project("/tmp/a", "a", false),
+                sample_project("/tmp/b", "b", false),
+                sample_project("/tmp/c", "c", false),
+            ],
+            Vec::new(),
+            Vec::new(),
+            saved_seeds(&saved),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            &manual_order,
+            "",
+            false,
+        );
+        let keys: Vec<&str> = assembled.groups.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(keys, vec!["/tmp/a", "/tmp/c", "/tmp/b"]);
+    }
+
+    #[gpui::test]
+    fn projects_panel_virtualizes_large_project_tree_and_preserves_scroll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::{AeraApp, PanelContent, PanelId, init};
+        cx.update(init);
+
+        let base = std::env::temp_dir().join(format!(
+            "aera-projects-virt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("temp base dir");
+        let mut recent = Vec::with_capacity(60);
+        let mut saved = Vec::with_capacity(180);
+        for i in 0..60usize {
+            let p = base.join(format!("proj-{i:02}"));
+            std::fs::create_dir_all(&p).expect("project dir");
+            let p_str = p.to_string_lossy().to_string();
+            for j in 0..3usize {
+                let offset = i64::try_from(i * 10 + j).expect("small test index");
+                saved.push(sample_saved_record(
+                    &format!("sess-{i:02}-{j}"),
+                    &p_str,
+                    &format!("Session {i}-{j}"),
+                    10_000 - offset,
+                ));
+            }
+            recent.push(p_str);
+        }
+
+        let (app, mut cx) = cx
+            .add_window_view(|window, cx| AeraApp::new_for_test(base.join("proj-00"), window, cx));
+        let cx = &mut cx;
+        cx.run_until_parked();
+
+        app.update(cx, |app, cx| {
+            app.select_panel_content(PanelId::Left, PanelContent::Projects, cx);
+            app.project_popover.recent_projects = recent.clone();
+            app.projects_panel.saved_sessions_loaded = true;
+            app.projects_panel.saved_sessions_cache = saved;
+            app.projects_panel.saved_cache_revision += 1;
+            app.projects_panel.ui_revision += 1;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let total_rows = app.read_with(cx, |a, _| {
+            a.projects_panel
+                .tree_cache
+                .as_ref()
+                .map_or(0, |c| c.rows.len())
+        });
+        // 60 projects * (1 header + 3 agents) = 240 rows.
+        assert_eq!(total_rows, 240);
+        assert_eq!(
+            app.read_with(cx, |a, _| a.projects_panel.tree_list_states[0].item_count()),
+            240
+        );
+
+        // Top project is mounted; far-offscreen last project is NOT mounted by virtualized list.
+        assert!(cx.debug_bounds("project-tree-row-0").is_some());
+        assert!(cx.debug_bounds("project-tree-row-59").is_none());
+
+        // Scroll down to row 120 and verify mid-tree project renders while top unmounts.
+        app.update(cx, |app, cx| {
+            app.projects_panel.tree_list_states[0].scroll_to(gpui::ListOffset {
+                item_ix: 120,
+                offset_in_item: px(0.0),
+            });
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("project-tree-row-0").is_none());
+        assert!(cx.debug_bounds("project-tree-row-30").is_some());
+
+        // Collapsing a project below the viewport preserves the logical scroll anchor.
+        let scroll_before = app.read_with(cx, |a, _| {
+            a.projects_panel.tree_list_states[0]
+                .logical_scroll_top()
+                .item_ix
+        });
+        app.update(cx, |app, cx| {
+            app.toggle_project_collapsed(&recent[55], cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let scroll_after = app.read_with(cx, |a, _| {
+            a.projects_panel.tree_list_states[0]
+                .logical_scroll_top()
+                .item_ix
+        });
+        assert_eq!(scroll_before, scroll_after);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

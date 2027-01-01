@@ -260,19 +260,30 @@ impl ChatView {
     }
 
     fn prune_inline_videos_after_list_prepaint(&mut self, cx: &mut Context<Self>) {
-        if self.render_cache.inline_videos.borrow().is_empty() {
-            return;
-        }
         let mut visible_item_ids: HashSet<u64> = HashSet::new();
+        let composer_row_ix = self.model.items.len();
+        let mut composer_visible = false;
         for &(ix, _) in self.selection_state.rendered_row_bounds.borrow().iter() {
-            if let Some(item) = self.model.items.get(ix) {
+            if ix == composer_row_ix {
+                composer_visible = true;
+            } else if let Some(item) = self.model.items.get(ix) {
                 visible_item_ids.insert(item.id);
             }
+        }
+
+        if !composer_visible {
+            self.input_state.update(cx, |input, cx| {
+                input.pause_and_release_inline_videos(cx);
+            });
+        }
+
+        if self.render_cache.inline_videos.borrow().is_empty() {
+            return;
         }
         let active_queue_ids: HashSet<u64> =
             self.queue.queued_prompts.iter().map(|q| q.id).collect();
 
-        let mut to_pause: Vec<Entity<crate::inline_video::InlineVideoView>> = Vec::new();
+        let mut to_release: Vec<Entity<crate::inline_video::InlineVideoView>> = Vec::new();
         let mut to_remove: Vec<crate::inline_video::InlineVideoSlotKey> = Vec::new();
         {
             let videos = self.render_cache.inline_videos.borrow();
@@ -280,8 +291,8 @@ impl ChatView {
                 match key {
                     crate::inline_video::InlineVideoSlotKey::Sent { item_id, .. } => {
                         if !visible_item_ids.contains(&item_id) {
-                            if entity.read(cx).is_playing() {
-                                to_pause.push(entity.clone());
+                            if entity.read(cx).has_player() {
+                                to_release.push(entity.clone());
                             }
                             if videos.len() > 24 {
                                 to_remove.push(key);
@@ -291,13 +302,18 @@ impl ChatView {
                     crate::inline_video::InlineVideoSlotKey::Queued { queue_id, .. } => {
                         if !active_queue_ids.contains(&queue_id) {
                             to_remove.push(key);
+                        } else if !composer_visible && entity.read(cx).has_player() {
+                            to_release.push(entity.clone());
                         }
                     }
                 }
             }
         }
-        for entity in to_pause {
-            entity.update(cx, crate::inline_video::InlineVideoView::pause_if_playing);
+        for entity in to_release {
+            entity.update(
+                cx,
+                crate::inline_video::InlineVideoView::pause_and_release_player,
+            );
         }
         if !to_remove.is_empty() {
             let mut videos = self.render_cache.inline_videos.borrow_mut();
@@ -709,6 +725,10 @@ impl ChatView {
         self.scroll.restore_tail_on_inline_quote_dismiss = false;
         let total = self.model.items.len() + 1;
         if self.list_state.viewport_bounds().size.height > px(1.) {
+            // Switch alignment synchronously so a message crossing the overflow threshold
+            // renders bottom-aligned on frame 0 instead of snapping up on the next frame.
+            self.list_state.set_alignment(ListAlignment::Bottom);
+            self.scroll.is_top_aligned = false;
             // For `ListAlignment::Bottom`, setting scrollbar offset to bottom clears
             // `logical_scroll_top` (`None`), enabling native single-frame tail following.
             self.list_state

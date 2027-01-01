@@ -20,7 +20,6 @@ struct RunningRowInfo {
     id: usize,
     avatar: Option<Arc<Image>>,
     streaming: bool,
-    connecting: bool,
 }
 
 impl AgentPanel {
@@ -244,7 +243,7 @@ impl AgentPanel {
                 "saved-live-remote-aura",
                 36.0,
                 theme.bg,
-                info.status.is_busy(),
+                info.status.has_aura(),
                 theme,
             ))
             .child(
@@ -428,7 +427,7 @@ impl AgentPanel {
             remote_live.map(|info| (info.host_id.clone(), info.session_id.clone()));
         let remote_badge = remote_live.map(Self::remote_live_badge_label);
         let remote_avatar_info =
-            remote_live.map(|info| (info.session_id.clone(), info.status.is_busy()));
+            remote_live.map(|info| (info.session_id.clone(), info.status.has_aura()));
         let id_for_delete = item.id.clone();
         let is_close_armed = running_session_id
             .is_some_and(|sid| armed_action == Some(&ArmedSessionAction::CloseRunning(sid)));
@@ -497,7 +496,7 @@ impl AgentPanel {
                     "saved-session-aura",
                     36.0,
                     theme.bg,
-                    info.streaming || info.connecting,
+                    info.streaming,
                     theme,
                 ))
             })
@@ -819,12 +818,10 @@ impl AgentPanel {
         for s in store_ref.sessions() {
             let avatar = s.chat.read(cx).avatars.agent_avatar.clone();
             let streaming = s.is_streaming(cx) || s.has_running_subagents(cx);
-            let connecting = s.connecting_tick(cx).is_some();
             let info = RunningRowInfo {
                 id: s.id,
                 avatar,
                 streaming,
-                connecting,
             };
             if let Some(pid) = s.persistent_id.as_deref() {
                 running_by_pid.insert(pid.to_string(), info.clone());

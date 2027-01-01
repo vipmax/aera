@@ -260,7 +260,15 @@ fn main() {
         })
         .detach_and_log_err(cx);
         if let Some(db) = db_for_migration {
-            db.migrate_search_text_async();
+            // Defer one-time startup migrations slightly so initial session list loads and
+            // immediate user interactions are not blocked behind a full-DB scan or `VACUUM`.
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                db.run_startup_migrations_async();
+            })
+            .detach();
         }
         cx.activate(true);
     });

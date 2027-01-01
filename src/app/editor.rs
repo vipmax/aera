@@ -1590,7 +1590,7 @@ impl AeraApp {
         {
             let video_path = full_path.to_path_buf();
             let root_gen = self.files.tree.root_generation();
-            cx.spawn(async move |this, cx| {
+            let task = cx.spawn(async move |this, cx| {
                 let probe_path = video_path.clone();
                 let playable = cx
                     .background_executor()
@@ -1599,6 +1599,7 @@ impl AeraApp {
                     })
                     .await;
                 let _ = this.update(cx, |app, cx| {
+                    app.video_open_task = None;
                     if app.files.tree.root_generation() != root_gen {
                         return;
                     }
@@ -1608,8 +1609,8 @@ impl AeraApp {
                         cx.open_with_system(&video_path);
                     }
                 });
-            })
-            .detach();
+            });
+            self.video_open_task = Some(task);
             return;
         }
         cx.open_with_system(full_path);

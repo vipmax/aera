@@ -45,6 +45,11 @@ unsafe extern "C" {
     fn CACurrentMediaTime() -> f64;
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFGetRetainCount(cf: *const c_void) -> isize;
+}
+
 #[repr(C)]
 struct CGImage {
     _opaque: [u8; 0],
@@ -331,12 +336,15 @@ pub(crate) fn nv12_full_range_to_rgba(
     src_h: usize,
     rotation_degrees: u16,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if src_w == 0 || src_h == 0 || y_stride < src_w || uv_stride < (src_w / 2).saturating_mul(2) {
+    if src_w == 0 || src_h == 0 || y_stride < src_w {
         return None;
     }
     let y_needed = (src_h - 1).checked_mul(y_stride)?.checked_add(src_w)?;
     let uv_h = src_h.div_ceil(2);
     let uv_w_bytes = src_w.div_ceil(2).checked_mul(2)?;
+    if uv_stride < uv_w_bytes {
+        return None;
+    }
     let uv_needed = (uv_h - 1).checked_mul(uv_stride)?.checked_add(uv_w_bytes)?;
     if y_plane.len() < y_needed || uv_plane.len() < uv_needed {
         return None;
@@ -403,7 +411,10 @@ fn rotate_nv12_pixel_buffer(
     };
 
     let needs_alloc = slot.as_ref().is_none_or(|existing| {
-        CVPixelBufferGetWidth(existing) != dst_w
+        // SAFETY: `existing` is a valid retained CoreFoundation `CVPixelBufferRef`.
+        let retain_count = unsafe { CFGetRetainCount(ptr::from_ref(&**existing).cast::<c_void>()) };
+        retain_count > 1
+            || CVPixelBufferGetWidth(existing) != dst_w
             || CVPixelBufferGetHeight(existing) != dst_h
             || CVPixelBufferGetPixelFormatType(existing)
                 != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -463,52 +474,69 @@ fn rotate_nv12_pixel_buffer(
     let copy_ok = {
         let src_y = CVPixelBufferGetBaseAddressOfPlane(src, 0).cast::<u8>();
         let dst_y = CVPixelBufferGetBaseAddressOfPlane(dst, 0).cast::<u8>();
-        let src_uv = CVPixelBufferGetBaseAddressOfPlane(src, 1).cast::<u16>();
-        let dst_uv = CVPixelBufferGetBaseAddressOfPlane(dst, 1).cast::<u16>();
+        let src_uv = CVPixelBufferGetBaseAddressOfPlane(src, 1).cast::<u8>();
+        let dst_uv = CVPixelBufferGetBaseAddressOfPlane(dst, 1).cast::<u8>();
 
         if src_y.is_null() || dst_y.is_null() || src_uv.is_null() || dst_uv.is_null() {
             false
         } else {
+            let src_y_w = CVPixelBufferGetWidthOfPlane(src, 0).min(src_w);
+            let src_y_h = CVPixelBufferGetHeightOfPlane(src, 0).min(src_h);
+            let dst_y_w = CVPixelBufferGetWidthOfPlane(dst, 0).min(dst_w);
+            let dst_y_h = CVPixelBufferGetHeightOfPlane(dst, 0).min(dst_h);
             let src_y_stride = CVPixelBufferGetBytesPerRowOfPlane(src, 0);
             let dst_y_stride = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
             let src_uv_w = CVPixelBufferGetWidthOfPlane(src, 1);
             let src_uv_h = CVPixelBufferGetHeightOfPlane(src, 1);
             let dst_uv_w = CVPixelBufferGetWidthOfPlane(dst, 1);
             let dst_uv_h = CVPixelBufferGetHeightOfPlane(dst, 1);
-            let src_uv_stride_u16 = CVPixelBufferGetBytesPerRowOfPlane(src, 1) / 2;
-            let dst_uv_stride_u16 = CVPixelBufferGetBytesPerRowOfPlane(dst, 1) / 2;
+            let src_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(src, 1);
+            let dst_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
 
-            // SAFETY: Both buffers are locked and indices stay strictly within plane dimensions.
-            unsafe {
-                for sy in 0..src_h {
-                    for sx in 0..src_w {
-                        let (dx, dy) = match rotation_degrees {
-                            90 => (src_h - 1 - sy, sx),
-                            180 => (src_w - 1 - sx, src_h - 1 - sy),
-                            270 => (sy, src_w - 1 - sx),
-                            _ => (sx, sy),
-                        };
-                        if dx < dst_w && dy < dst_h {
-                            *dst_y.add(dy * dst_y_stride + dx) = *src_y.add(sy * src_y_stride + sx);
+            let valid_strides = src_y_stride >= src_y_w
+                && dst_y_stride >= dst_y_w
+                && src_uv_w.checked_mul(2).is_some_and(|b| src_uv_stride >= b)
+                && dst_uv_w.checked_mul(2).is_some_and(|b| dst_uv_stride >= b);
+
+            if valid_strides {
+                // SAFETY: Both buffers are locked, strides cover plane widths, UV pairs are
+                // copied byte-by-byte (no alignment requirement), and indices stay within bounds.
+                unsafe {
+                    for sy in 0..src_y_h {
+                        for sx in 0..src_y_w {
+                            let (dx, dy) = match rotation_degrees {
+                                90 => (src_y_h - 1 - sy, sx),
+                                180 => (src_y_w - 1 - sx, src_y_h - 1 - sy),
+                                270 => (sy, src_y_w - 1 - sx),
+                                _ => (sx, sy),
+                            };
+                            if dx < dst_y_w && dy < dst_y_h {
+                                *dst_y.add(dy * dst_y_stride + dx) =
+                                    *src_y.add(sy * src_y_stride + sx);
+                            }
+                        }
+                    }
+                    for sy in 0..src_uv_h {
+                        for sx in 0..src_uv_w {
+                            let (dx, dy) = match rotation_degrees {
+                                90 => (src_uv_h - 1 - sy, sx),
+                                180 => (src_uv_w - 1 - sx, src_uv_h - 1 - sy),
+                                270 => (sy, src_uv_w - 1 - sx),
+                                _ => (sx, sy),
+                            };
+                            if dx < dst_uv_w && dy < dst_uv_h {
+                                let src_off = sy * src_uv_stride + sx * 2;
+                                let dst_off = dy * dst_uv_stride + dx * 2;
+                                *dst_uv.add(dst_off) = *src_uv.add(src_off);
+                                *dst_uv.add(dst_off + 1) = *src_uv.add(src_off + 1);
+                            }
                         }
                     }
                 }
-                for sy in 0..src_uv_h {
-                    for sx in 0..src_uv_w {
-                        let (dx, dy) = match rotation_degrees {
-                            90 => (src_uv_h - 1 - sy, sx),
-                            180 => (src_uv_w - 1 - sx, src_uv_h - 1 - sy),
-                            270 => (sy, src_uv_w - 1 - sx),
-                            _ => (sx, sy),
-                        };
-                        if dx < dst_uv_w && dy < dst_uv_h {
-                            *dst_uv.add(dy * dst_uv_stride_u16 + dx) =
-                                *src_uv.add(sy * src_uv_stride_u16 + sx);
-                        }
-                    }
-                }
+                true
+            } else {
+                false
             }
-            true
         }
     };
 
@@ -529,8 +557,9 @@ pub(crate) struct MacVideoPlayer {
     current_frame: Option<CFRetained<CVPixelBuffer>>,
     /// Unrotated source buffer kept for frame capture when rotation is applied during display.
     raw_frame: Option<CFRetained<CVPixelBuffer>>,
-    /// Double-buffered reusable surfaces for rotated frames to avoid per-frame allocations.
-    rotated_pool: [Option<CFRetained<CVPixelBuffer>>; 2],
+    /// Triple-buffered reusable surfaces for rotated frames to avoid per-frame allocations
+    /// and prevent overwriting an `IOSurface` still in flight on Metal.
+    rotated_pool: [Option<CFRetained<CVPixelBuffer>>; 3],
     rotated_pool_idx: usize,
     metadata: VideoMetadata,
     width: u32,
@@ -546,6 +575,7 @@ pub(crate) struct MacVideoPlayer {
     loop_enabled: bool,
     ab_loop: Option<(f64, f64)>,
     verified_tracks: bool,
+    failed: bool,
     pending_seek: Option<(f64, Instant)>,
 }
 
@@ -595,29 +625,31 @@ impl MacVideoPlayer {
     /// `AVFoundation` can play it and it contains at least one video or audio track.
     #[must_use]
     pub(crate) fn is_playable_media(path: &Path) -> bool {
-        let Some(path_str) = path.to_str() else {
-            return false;
-        };
-        let Some(asset_cls) = AnyClass::get(c"AVURLAsset") else {
-            return false;
-        };
-        let ns_path = NSString::from_str(path_str);
-        let url = NSURL::fileURLWithPath(&ns_path);
-        let nil_opts: *const AnyObject = ptr::null();
-        // SAFETY: `url` is a valid `NSURL` and `nil_opts` passes nil options to `AVURLAsset`.
-        let asset: Option<Retained<AnyObject>> =
-            unsafe { msg_send![asset_cls, URLAssetWithURL: &*url, options: nil_opts] };
-        let Some(asset) = asset else {
-            return false;
-        };
-        // SAFETY: `asset` is a valid retained `AVURLAsset`.
-        let playable: Bool = unsafe { msg_send![&*asset, isPlayable] };
-        if !playable.as_bool() {
-            return false;
-        }
-        let has_video = Self::track_count(&asset, "vide") > 0;
-        let has_audio = Self::track_count(&asset, "soun") > 0;
-        has_video || has_audio
+        objc2::rc::autoreleasepool(|_| {
+            let Some(path_str) = path.to_str() else {
+                return false;
+            };
+            let Some(asset_cls) = AnyClass::get(c"AVURLAsset") else {
+                return false;
+            };
+            let ns_path = NSString::from_str(path_str);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let nil_opts: *const AnyObject = ptr::null();
+            // SAFETY: `url` is a valid `NSURL` and `nil_opts` passes nil options to `AVURLAsset`.
+            let asset: Option<Retained<AnyObject>> =
+                unsafe { msg_send![asset_cls, URLAssetWithURL: &*url, options: nil_opts] };
+            let Some(asset) = asset else {
+                return false;
+            };
+            // SAFETY: `asset` is a valid retained `AVURLAsset`.
+            let playable: Bool = unsafe { msg_send![&*asset, isPlayable] };
+            if !playable.as_bool() {
+                return false;
+            }
+            let has_video = Self::track_count(&asset, "vide") > 0;
+            let has_audio = Self::track_count(&asset, "soun") > 0;
+            has_video || has_audio
+        })
     }
 
     fn track_count(asset: &AnyObject, media_type: &str) -> usize {
@@ -719,7 +751,7 @@ impl MacVideoPlayer {
             video_output,
             current_frame: None,
             raw_frame: None,
-            rotated_pool: [None, None],
+            rotated_pool: [None, None, None],
             rotated_pool_idx: 0,
             metadata,
             width: 0,
@@ -739,6 +771,7 @@ impl MacVideoPlayer {
             loop_enabled,
             ab_loop: None,
             verified_tracks: false,
+            failed: false,
             pending_seek: None,
         })
     }
@@ -1083,7 +1116,7 @@ impl MacVideoPlayer {
             let rotated =
                 rotate_nv12_pixel_buffer(&buf, rotation, &mut self.rotated_pool[slot_idx]);
             if rotated.is_some() {
-                self.rotated_pool_idx ^= 1;
+                self.rotated_pool_idx = (self.rotated_pool_idx + 1) % self.rotated_pool.len();
             }
             rotated.unwrap_or_else(|| buf.clone())
         } else {
@@ -1110,10 +1143,11 @@ impl MacVideoPlayer {
             _ => VideoPlayerStatus::Loading,
         };
 
-        if status == VideoPlayerStatus::Failed {
+        if self.failed || status == VideoPlayerStatus::Failed {
+            self.failed = true;
             self.playing_intent = false;
             return VideoPlaybackSnapshot {
-                status,
+                status: VideoPlayerStatus::Failed,
                 current_secs: self.current_secs,
                 duration_secs: self.duration_secs,
                 is_playing: false,
@@ -1129,6 +1163,7 @@ impl MacVideoPlayer {
                 self.verified_tracks = true;
                 self.inspect_tracks();
                 if !self.metadata.has_video && !self.metadata.has_audio {
+                    self.failed = true;
                     self.pause();
                     return VideoPlaybackSnapshot {
                         status: VideoPlayerStatus::Failed,
@@ -1252,7 +1287,7 @@ impl Drop for MacVideoPlayer {
         }
         self.raw_frame = None;
         self.current_frame = None;
-        self.rotated_pool = [None, None];
+        self.rotated_pool = [None, None, None];
     }
 }
 
@@ -1293,6 +1328,10 @@ impl Drop for OwnedCgContext {
 /// `AVAssetImageGenerator`, returning upright dimensions, duration, and premultiplied `BGRA8`
 /// pixels for the first frame.
 pub(crate) fn extract_video_poster(path: &Path) -> Option<InlineVideoProbeResult> {
+    objc2::rc::autoreleasepool(|_| extract_video_poster_inner(path))
+}
+
+fn extract_video_poster_inner(path: &Path) -> Option<InlineVideoProbeResult> {
     if !path.is_file() {
         return None;
     }
